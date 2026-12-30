@@ -372,9 +372,9 @@ edit_carry: std.ArrayList(Carried) = .empty,
 /// Another window's frame was shown, or one closed: screen readers hear
 /// it once the turn of every window is done.
 a11y_others: bool = false,
-/// A value a screen reader set for a widget, for the next frame built
-/// with events (`Frame.requestedValue`).
-value_request: ?ValueRequest = null,
+/// Values screen readers set for widgets, for the next frame built with
+/// events (`Frame.requestedValue`).
+value_requests: ValueRequests = .{},
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
 /// `run`'s Io while it runs (`Frame.io`).
@@ -911,7 +911,7 @@ const PerWindow = struct {
     drags: drag.Drags,
     text_area: ?Event.Area = null,
     close_asked: bool = false,
-    value_request: ?ValueRequest = null,
+    value_requests: ValueRequests = .{},
     popup_damage: PopupDamage = .empty,
     keep_awake: Inhibit = .{},
     awake_reason: []const u8 = "",
@@ -1392,9 +1392,9 @@ pub const Frame = struct {
     semantics: Semantics.Tree = .{},
     /// The fonts widgets draw text with (`Ui.faces`).
     faces: []const Face = &.{},
-    /// A value asked for a widget from outside the app (a screen reader
+    /// Values asked for widgets from outside the app (a screen reader
     /// setting a slider): read with `requestedValue`.
-    value_request: ?ValueRequest = null,
+    value_requests: ValueRequests = .{},
     /// Names of the actions surfaces chose this frame (`fire`), oldest
     /// first, until `action.dispatch` takes them.
     fired: std.ArrayList([]const u8) = .empty,
@@ -1629,8 +1629,7 @@ pub const Frame = struct {
     /// takes it as if the user had set it (clamped, snapped, reported as
     /// changed). Null when none was asked.
     pub fn requestedValue(f: *const Frame, widget: Id) ?f64 {
-        const r = f.value_request orelse return null;
-        return if (widget != .none and r.id == widget) r.value else null;
+        return if (widget == .none) null else f.value_requests.get(widget);
     }
 
     /// Appends a draw command to the frame's list (the current layer's).
@@ -3705,7 +3704,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         }
         break;
     };
-    f.value_request = if (ui.hold_events) null else ui.value_request;
+    f.value_requests = if (ui.hold_events) .{} else ui.value_requests;
     f.close_requested = ui.close_asked and !ui.hold_events;
     // Its actions and messages follow its input (`noteFrame`).
     if (ui.debug) |d| d.hold();
@@ -3714,7 +3713,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     if (f.zoom_to) |z| {
         if (ui.building == .main) ui.zoom = z else ui.window_zoom = z;
     }
-    if (!ui.hold_events) ui.value_request = null;
+    if (!ui.hold_events) ui.value_requests = .{};
     // An Edit menu's requests reach the field as its keys, next frame.
     var edits = f.edits.iterator();
     while (edits.next()) |op| ui.addEvent(editKey(op));
@@ -3932,7 +3931,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// Whether frame `f` took input or an answer that can change the app's
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
-    return actsOn(f.events) or f.debug_fired or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or f.launch_tokens.len > 0 or
+    return actsOn(f.events) or f.debug_fired or f.value_requests.len > 0 or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or f.launch_tokens.len > 0 or
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
@@ -5357,6 +5356,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         var kept: event.Queue = .{ .dropped = ui.pending.dropped };
         while (ui.pending.pop()) |e| if (!isInput(e)) kept.push(e);
         ui.pending = kept;
+        // So are values a screen reader set before it (review of #331).
+        ui.value_requests = .{};
         ui.touches.cancel(&ui.pending);
         // A press held lets go: its release won't come through (no click).
         if (ui.input.active != .none) {
@@ -5586,6 +5587,31 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
 /// A value asked for a widget (`Frame.requestedValue`).
 pub const ValueRequest = struct { id: Id, value: f64 };
 
+/// Values screen readers set, a widget each (review of #331: two sliders set before a frame takes them each get
+/// theirs): a widget's later value replaces its earlier one.
+pub const ValueRequests = struct {
+    items: [max]ValueRequest = undefined,
+    len: u8 = 0,
+
+    /// ponytail: past this many widgets in one frame the rest are dropped; a list if a client sets more.
+    pub const max = 16;
+
+    pub fn put(v: *ValueRequests, r: ValueRequest) void {
+        for (v.items[0..v.len]) |*it| if (it.id == r.id) {
+            it.value = r.value;
+            return;
+        };
+        if (v.len == max) return;
+        v.items[v.len] = r;
+        v.len += 1;
+    }
+
+    pub fn get(v: *const ValueRequests, id: Id) ?f64 {
+        for (v.items[0..v.len]) |it| if (it.id == id) return it.value;
+        return null;
+    }
+};
+
 /// Does what a screen reader asked (`Bridge.Request`) through the app's
 /// input, as a user would: a click as pointer events, focus as
 /// `Frame.focus` does it, a value for the next frame's widget.
@@ -5602,7 +5628,7 @@ fn applyRequest(ui: *Ui, request: anytype) void {
             ui.input.focused = id;
             ui.input.focus_by_key = false;
         },
-        .value => |v| ui.value_request = .{ .id = v.id, .value = v.to },
+        .value => |v| ui.value_requests.put(.{ .id = v.id, .value = v.to }),
     }
 }
 
@@ -14303,4 +14329,19 @@ test "#943 review: a frame whose build fails still lets go of the notes it held"
     defer out.deinit(testing.allocator);
     try testing.expectEqual(1, try testNotes(&server, "action", "boom", &out));
     try testing.expect(!server.held);
+}
+
+test "review of #331: values screen readers set for two widgets before a frame each reach their widget; a later one replaces" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const a: Id = @fromBackingInt(@intCast(41));
+    const b: Id = @fromBackingInt(@intCast(42));
+    ui.applyRequest(@import("../platform/win32/uia.zig").Request{ .value = .{ .id = a, .to = 10 } });
+    ui.applyRequest(@import("../platform/win32/uia.zig").Request{ .value = .{ .id = b, .to = 20 } });
+    ui.applyRequest(@import("../platform/win32/uia.zig").Request{ .value = .{ .id = a, .to = 30 } });
+    try testing.expectEqual(@as(?f64, 30), ui.value_requests.get(a));
+    try testing.expectEqual(@as(?f64, 20), ui.value_requests.get(b));
+    var many: ValueRequests = .{};
+    for (0..ValueRequests.max + 3) |i| many.put(.{ .id = @fromBackingInt(@intCast(100 + i)), .value = 1 });
+    try testing.expectEqual(@as(u8, ValueRequests.max), many.len);
 }

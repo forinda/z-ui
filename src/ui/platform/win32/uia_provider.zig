@@ -309,7 +309,8 @@ fn unknownOf(comptime T: type, comptime of: fn (*T) *Element) type {
 fn bstr(text: []const u8) ?[*:0]u16 {
     var buf: [512]u16 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(std.mem.sliceAsBytes(&buf));
-    const wide = clipboard.textToWide(fba.allocator(), text) catch clipboard.textToWide(heap, text) catch return null;
+    // Review of #331: line endings as they are (the clipboard's own CR LF isn't UI Automation's).
+    const wide = uia.wide(fba.allocator(), text) catch uia.wide(heap, text) catch return null;
     defer if (wide.ptr != &buf) heap.free(wide);
     return SysAllocStringLen(wide.ptr, @intCast(wide.len));
 }
@@ -384,7 +385,7 @@ fn simpleProperty(s: *ISimple, id: i32, out: *VARIANT) callconv(.winapi) HRESULT
         prop_accelerator => if (n.shortcut.len > 0) textOf(n.shortcut) else .{},
         prop_automation_id => if (n.id != .none) textOf(std.fmt.bufPrint(&id_buf, "{x:0>16}", .{@backingInt(n.id)}) catch unreachable) else .{},
         prop_enabled => boolOf(!n.state.disabled),
-        prop_has_focus => boolOf(n.state.focused),
+        prop_has_focus => boolOf(n.state.focused and p.active),
         prop_focusable => boolOf(n.state.takes_focus or n.state.focused),
         prop_offscreen => boolOf(n.state.clipped),
         prop_password => boolOf(n.role == .password_input),
@@ -413,11 +414,12 @@ const fragment_vt: FragmentVt = blk: {
     break :blk .{ .QueryInterface = u.qi, .AddRef = u.add, .Release = u.rel, .Navigate = fragmentNavigate, .GetRuntimeId = fragmentRuntimeId, .get_BoundingRectangle = fragmentBounds, .GetEmbeddedFragmentRoots = fragmentEmbedded, .SetFocus = fragmentFocus, .get_FragmentRoot = fragmentRoot };
 };
 
-/// `out` the element for node `i` (null: none), one reference the caller's.
+/// `out` the element for node `i` (null: none) as the `IRawElementProviderFragment` Navigate,
+/// ElementProviderFromPoint and GetFocus return (review of #331), one reference the caller's.
 fn give(p: *Provider, i: ?u32, out: *?*anyopaque) HRESULT {
     const at = i orelse return S_OK;
     const e = p.elementFor(p.snap.keys[at]) catch return E_OUTOFMEMORY;
-    out.* = &e.simple;
+    out.* = &e.fragment;
     return S_OK;
 }
 
@@ -434,7 +436,7 @@ fn fragmentNavigate(s: *IFragment, dir: i32, out: *?*anyopaque) callconv(.winapi
     return switch (dir) {
         0 => if (snap.nodes[i].parent) |parent| give(p, parent, out) else blk: {
             _ = p.root.addRef();
-            out.* = &p.root.simple;
+            out.* = &p.root.fragment;
             break :blk S_OK;
         },
         1 => give(p, snap.next[i], out),
@@ -494,7 +496,7 @@ fn fragmentRoot(s: *IFragment, out: *?*anyopaque) callconv(.winapi) HRESULT {
     const e = ofFragment(s);
     const p, _ = e.live() catch return UIA_E_ELEMENTNOTAVAILABLE;
     _ = p.root.addRef();
-    out.* = &p.root.simple;
+    out.* = &p.root.root;
     return S_OK;
 }
 
@@ -515,7 +517,7 @@ fn rootAt(s: *IRoot, x: f64, y: f64, out: *?*anyopaque) callconv(.winapi) HRESUL
 fn rootFocus(s: *IRoot, out: *?*anyopaque) callconv(.winapi) HRESULT {
     out.* = null;
     const p, _ = ofRoot(s).live() catch return UIA_E_ELEMENTNOTAVAILABLE;
-    return give(p, p.snap.focused(), out);
+    return give(p, if (p.active) p.snap.focused() else null, out);
 }
 
 const invoke_vt: InvokeVt = blk: {
@@ -548,7 +550,7 @@ fn toggleToggle(s: *IToggle) callconv(.winapi) HRESULT {
 fn toggleState(s: *IToggle, out: *i32) callconv(.winapi) HRESULT {
     out.* = 0;
     const n = ofToggle(s).node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
-    out.* = @intFromBool(n.state.checked); // ToggleState_Off 0, On 1
+    out.* = @intFromBool(uia.isOn(n)); // ToggleState_Off 0, On 1
     return S_OK;
 }
 
@@ -652,6 +654,8 @@ pub const Provider = struct {
     focus_key: u64 = 0,
     /// A frame's tree came: events may be raised from then on.
     fed: bool = false,
+    /// Its window has the keyboard: only then is a focused node the keyboard's focus.
+    active: bool = true,
 
     /// A provider for `hwnd`'s client area; null when the thread's COM isn't single-threaded (UI Automation
     /// would call from its own threads) or out of memory.
@@ -751,7 +755,7 @@ pub const Provider = struct {
             const c = uia.changeOf(a, b);
             if (c.name) changed(e, prop_name, textOf(a.label), textOf(b.label));
             if (c.value and uia.patternsOf(b).value) changed(e, prop_value_value, textOf(a.value), textOf(b.value));
-            if (c.toggle and uia.patternsOf(b).toggle) changed(e, prop_toggle_state, intOf(@intFromBool(a.state.checked)), intOf(@intFromBool(b.state.checked)));
+            if (c.toggle and uia.patternsOf(b).toggle) changed(e, prop_toggle_state, intOf(@intFromBool(uia.isOn(a))), intOf(@intFromBool(uia.isOn(b))));
             if (c.range) if (a.range) |ra| if (b.range) |rb| changed(e, prop_range_value, realOf(ra.value), realOf(rb.value));
             if (c.enabled) changed(e, prop_enabled, boolOf(!a.state.disabled), boolOf(!b.state.disabled));
         }
@@ -807,14 +811,17 @@ test "#331: elements answer from the tree, navigate it, and their patterns' requ
     p.update(&nodes, "Test");
     var out: ?*anyopaque = null;
     try std.testing.expectEqual(S_OK, p.root.fragment.vt.Navigate(&p.root.fragment, 3, &out));
-    const main: *ISimple = @ptrCast(@alignCast(out.?));
+    // Review of #331: Navigate gives the fragment interface, whose vtable is the fragment's.
+    const main_fragment: *IFragment = @ptrCast(@alignCast(out.?));
+    try std.testing.expectEqual(&fragment_vt, main_fragment.vt);
+    const main = &ofFragment(main_fragment).simple;
     defer _ = main.vt.Release(main);
     var v: VARIANT = .{};
     try std.testing.expectEqual(S_OK, main.vt.GetPropertyValue(main, prop_control_type, &v));
     try std.testing.expectEqual(@as(i32, 50026), v.v.i);
     const me = ofSimple(main);
     try std.testing.expectEqual(S_OK, me.fragment.vt.Navigate(&me.fragment, 3, &out));
-    const ok: *ISimple = @ptrCast(@alignCast(out.?));
+    const ok = &ofFragment(@ptrCast(@alignCast(out.?))).simple;
     defer _ = ok.vt.Release(ok);
     try std.testing.expectEqual(S_OK, ok.vt.GetPropertyValue(ok, prop_name, &v));
     try std.testing.expectEqual(VT_BSTR, v.vt);
@@ -830,7 +837,22 @@ test "#331: elements answer from the tree, navigate it, and their patterns' requ
     try std.testing.expectEqual(@as(?*anyopaque, null), pat);
     const ue = ofSimple(ok);
     try std.testing.expectEqual(S_OK, ue.fragment.vt.Navigate(&ue.fragment, 1, &out));
-    const slider: *ISimple = @ptrCast(@alignCast(out.?));
+    const slider = &ofFragment(@ptrCast(@alignCast(out.?))).simple;
+    // Its fragment root is the root's FragmentRoot interface.
+    try std.testing.expectEqual(S_OK, ue.fragment.vt.get_FragmentRoot(&ue.fragment, &out));
+    try std.testing.expectEqual(@as(?*anyopaque, &p.root.root), out);
+    _ = p.root.release();
+    // A focused node, its window in the background: no keyboard focus (review of #331).
+    nodes[1].state.focused = true;
+    p.update(&nodes, "Test");
+    p.active = false;
+    try std.testing.expectEqual(S_OK, ok.vt.GetPropertyValue(ok, prop_has_focus, &v));
+    try std.testing.expectEqual(@as(i16, 0), v.v.b);
+    try std.testing.expectEqual(S_OK, p.root.root.vt.GetFocus(&p.root.root, &out));
+    try std.testing.expectEqual(@as(?*anyopaque, null), out);
+    p.active = true;
+    try std.testing.expectEqual(S_OK, ok.vt.GetPropertyValue(ok, prop_has_focus, &v));
+    try std.testing.expectEqual(@as(i16, -1), v.v.b);
     defer _ = slider.vt.Release(slider);
     try std.testing.expectEqual(S_OK, slider.vt.GetPatternProvider(slider, pattern_range, &pat));
     const range: *IRange = @ptrCast(@alignCast(pat.?));

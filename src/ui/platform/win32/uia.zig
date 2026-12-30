@@ -13,6 +13,7 @@
 //! https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-automation-element-propids
 
 const std = @import("std");
+const utf8 = @import("../../text/utf8.zig");
 const semantics = @import("../../core/semantics.zig");
 const Node = semantics.Node;
 const Role = semantics.Role;
@@ -133,6 +134,29 @@ pub fn pressOf(s: *const Snapshot, i: u32) ?Request {
         if (hit == i) return c;
     }
     return null;
+}
+
+/// Review of #331: a toggle's state: a toggle button's in `pressed`, the rest's in `checked`.
+pub fn isOn(n: *const Node) bool {
+    return if (n.role == .toggle_button) n.state.pressed else n.state.checked;
+}
+
+/// UTF-8 (bad bytes U+FFFD) as UTF-16, line endings as they are: the text elements and ranges give.
+pub fn wide(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u16 {
+    var out: std.ArrayList(u16) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, text.len);
+    var i: usize = 0;
+    while (i < text.len) {
+        const d = utf8.decode(text[i..]);
+        i += d.len;
+        if (d.cp >= 0x10000) {
+            const v = d.cp - 0x10000;
+            try out.append(gpa, @intCast(0xD800 + (v >> 10)));
+            try out.append(gpa, @intCast(0xDC00 + (v & 0x3FF)));
+        } else try out.append(gpa, @intCast(d.cp));
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 /// What `n` offers. A toggle and Invoke are never both on one element (Windows' own check boxes offer Toggle alone).
@@ -291,10 +315,9 @@ pub const Snapshot = struct {
             if (n.state.clipped) continue;
             const r = n.shown orelse n.bounds;
             if (!(x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h)) continue;
-            if (best) |b| {
-                const o = s.nodes[b];
-                if (n.layer < o.layer or (n.layer == o.layer and n.depth < o.depth)) continue;
-            }
+            // Review of #331: within a layer the later built is painted over the earlier (a child after its
+            // parent, a sibling branch after another), as input routing takes the last region registered.
+            if (best) |b| if (n.layer < s.nodes[b].layer) continue;
             best = @intCast(i);
         }
         return best;
@@ -316,7 +339,7 @@ pub fn changeOf(was: *const Node, now: *const Node) Change {
     return .{
         .name = !std.mem.eql(u8, was.label, now.label),
         .value = !std.mem.eql(u8, was.value, now.value),
-        .toggle = was.state.checked != now.state.checked,
+        .toggle = isOn(was) != isOn(now),
         .range = if (was.range) |a| (if (now.range) |b| a.value != b.value else true) else now.range != null,
         .enabled = was.state.disabled != now.state.disabled,
         .expanded = was.state.expanded != now.state.expanded,
@@ -480,4 +503,42 @@ test "#331 review: a press lands only where the node is on top: covered, clipped
     const free = pressOf(&s, 2).?;
     try testing.expectEqual(@as(f32, 110), free.click.x);
     try testing.expectEqual(@as(?Request, null), pressOf(&s, 4));
+}
+
+test "review of #331: a later sibling branch over an earlier one is hit, as input routing finds it" {
+    const gpa = testing.allocator;
+    var s: Snapshot = .init(gpa);
+    defer s.deinit();
+    var nodes = [_]Node{
+        node(.group, 1, null, 0, "Group"),
+        node(.button, 2, 0, 1, "A"),
+        node(.button, 3, null, 0, "B"),
+    };
+    nodes[0].bounds = .{ .x = 0, .y = 0, .w = 50, .h = 50 };
+    nodes[1].bounds = .{ .x = 0, .y = 0, .w = 50, .h = 50 };
+    nodes[2].bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    try s.take(&nodes, "");
+    try testing.expectEqual(@as(?u32, 2), s.at(15, 15));
+    try testing.expectEqual(@as(?u32, 1), s.at(40, 40));
+    // A press of A where B lies over its middle is refused.
+    try testing.expectEqual(@as(?Request, null), pressOf(&s, 1));
+}
+
+test "review of #331: a toggle button's state is its pressed; a checkbox's its checked" {
+    var t = node(.toggle_button, 1, null, 0, "Bold");
+    t.state.pressed = true;
+    try testing.expect(isOn(&t));
+    var was = t;
+    was.state.pressed = false;
+    try testing.expect(changeOf(&was, &t).toggle);
+    var c = node(.checkbox, 2, null, 0, "Agree");
+    c.state.checked = true;
+    try testing.expect(isOn(&c));
+}
+
+test "review of #331: text as UTF-16 keeps its line endings; bad bytes U+FFFD" {
+    const gpa = testing.allocator;
+    const w = try wide(gpa, "first\nsecond\xff\u{1F600}");
+    defer gpa.free(w);
+    try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("first\nsecond\u{FFFD}\u{1F600}"), w);
 }

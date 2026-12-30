@@ -991,8 +991,8 @@ const box: Rect = .{ .x = 10, .y = 10, .w = 240, .h = 300 };
 fn picker(t: *t_ui.TestUi, v: *Color, opts: Options) !struct { Ui.Frame, Result } {
     var f = try t.frame(300, 340, 1);
     // A screen reader's value, as `Ui.run` hands it to the frame.
-    f.value_request = t.ui.value_request;
-    t.ui.value_request = null;
+    f.value_requests = t.ui.value_requests;
+    t.ui.value_requests = .{};
     const r = try colorPicker(&f, @src(), box, v, opts);
     return .{ f, r };
 }
@@ -1214,7 +1214,7 @@ test "#430: what it says to screen readers, and a screen reader's values set it"
     // Values asked for, one per frame.
     const asks = [_]struct { []const u8, f64 }{ .{ "Hue", 0 }, .{ "Saturation", 100 }, .{ "Opacity", 100 } };
     for (asks) |ask| {
-        t.ui.value_request = .{ .id = nodeNamed(f, ask[0]).?.id, .value = ask[1] };
+        t.ui.value_requests.put(.{ .id = nodeNamed(f, ask[0]).?.id, .value = ask[1] });
         got = try picker(&t, &v, opts);
         f = &got[0];
         try testing.expect(got[1].changed);
@@ -1391,7 +1391,7 @@ test "#430 review: the area is two sliders, one Tab stop: arrows put the focus o
     got = try picker(&t, &v, .{});
     try testing.expectEqualStrings("Hue", focusedLabel(&got[0]));
     // Each takes a screen reader's value.
-    t.ui.value_request = .{ .id = nodeNamed(&got[0], "Brightness").?.id, .value = 50 };
+    t.ui.value_requests.put(.{ .id = nodeNamed(&got[0], "Brightness").?.id, .value = 50 });
     got = try picker(&t, &v, .{});
     try testing.expectEqual(50, nodeNamed(&got[0], "Brightness").?.range.?.value);
     try testing.expectEqual(76, nodeNamed(&got[0], "Saturation").?.range.?.value);
@@ -1763,7 +1763,7 @@ test "review of #569: a pick comes before the frame's edits: a screen reader's h
     try PickDesktop.answer(&t, 1, .picked, .hex(0xff0000));
     // A screen reader sets the hue in the frame that hears the pick (no
     // events: its edit is at index 0).
-    t.ui.value_request = .{ .id = nodeNamed(&f, "Hue").?.id, .value = 180 };
+    t.ui.value_requests.put(.{ .id = nodeNamed(&f, "Hue").?.id, .value = 180 });
     f, _ = try picker(&t, &v, .{});
     try testing.expectApproxEqAbs(180, v.toHsv().h, 2);
 }
