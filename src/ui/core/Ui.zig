@@ -2403,9 +2403,10 @@ pub const Frame = struct {
     /// draw the pages at its `page_setup.pageSize()` (`beginPage`) and
     /// send them with `printPages`. `InvalidOptions` when a string isn't
     /// UTF-8 without NULs (nothing sent); `NoPortal` without
-    /// `Ui.connectDesktop` or off Linux.
+    /// `Ui.connectDesktop` or off Linux and Windows (#1063: Windows'
+    /// print dialog, the pages drawn on its printer).
     pub fn print(f: *Frame, options: PrintOptions) print_portal.Error!u32 {
-        if (builtin.os.tag != .linux) return error.NoPortal;
+        if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.NoPortal; // #1063: Windows' own dialog
         const d = f.desktop orelse return error.NoPortal;
         return d.preparePrint(options);
     }
@@ -2423,7 +2424,7 @@ pub const Frame = struct {
     // Every page goes: the printer applies the ranges, copies and
     // layout the user chose.
     pub fn printPages(f: *Frame, token: ?u32, title: []const u8, pages: []const pdf_writer.Page) PrintError!u32 {
-        if (builtin.os.tag != .linux) return error.NoPortal;
+        if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         const glyphs = f.glyphs orelse return error.NoPortal;
         if (pages.len == 0) return error.InvalidOptions;

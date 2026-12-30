@@ -254,6 +254,8 @@ pub const media = struct {
     pub const load = @import("media/load.zig").load;
     /// An image shrunk within a side, as the renderer shrinks it (#1024).
     pub const thumbnail = @import("media/thumbnail.zig").thumbnail;
+    /// #470: a picture or an SVG drawn into a square icon of a side.
+    pub const iconAt = @import("media/thumbnail.zig").iconAt;
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
     /// PNG files decoded to premultiplied pixels (`png.decode`).
@@ -546,6 +548,7 @@ test {
     _ = @import("platform/win32/instance.zig");
     _ = @import("platform/win32/services.zig");
     _ = @import("platform/win32/tray.zig");
+    _ = @import("platform/win32/print.zig");
     if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/Desktop.zig");
     if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/ole.zig");
     _ = @import("platform/x11/auth.zig");

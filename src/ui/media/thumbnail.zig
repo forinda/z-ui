@@ -57,7 +57,70 @@ pub fn thumbnail(gpa: std.mem.Allocator, image: Image, max_side: u32) Error!Imag
     return .{ .width = size.w, .height = size.h, .pixels = px };
 }
 
+/// #470: an icon of `side` × `side` pixels from a picture or an SVG (`load`'s image or vector; an
+/// animation's first frame): drawn fitted and centred, up or down, transparent around it. New pixels
+/// from `gpa`. Another kind (a PDF, a sound) or a side of 0: `error.InvalidSize`.
+pub fn iconAt(gpa: std.mem.Allocator, media: *const @import("load.zig").Media, side: u32) Error!Image {
+    const DrawList = @import("../render/DrawList.zig");
+    if (side == 0 or side > 4096) return error.InvalidSize;
+    const s: f32 = @floatFromInt(side);
+    const size = media.size();
+    if (!(size.w > 0 and size.h > 0)) return error.InvalidSize;
+    const k = @min(s / size.w, s / size.h);
+    const w = size.w * k;
+    const h = size.h * k;
+    const bounds: DrawList.Rect = .{ .x = (s - w) / 2, .y = (s - h) / 2, .w = w, .h = h };
+    var list: DrawList = .{};
+    defer list.deinit(gpa);
+    switch (media.value) {
+        .image => |i| try list.add(gpa, .{ .image = .{ .bounds = bounds, .pixel_width = i.width, .pixel_height = i.height, .pixels = i.pixels } }),
+        .animation => |a| {
+            if (a.frames.len == 0) return error.InvalidSize;
+            try list.add(gpa, .{ .image = .{ .bounds = bounds, .pixel_width = a.width, .pixel_height = a.height, .pixels = a.frames[0].pixels } });
+        },
+        .vector => |*v| {
+            const Sink = struct {
+                list: *DrawList,
+                gpa: std.mem.Allocator,
+                pub fn draw(sink: @This(), c: DrawList.Command) !void {
+                    try sink.list.add(sink.gpa, c);
+                }
+            };
+            v.draw(bounds, Sink{ .list = &list, .gpa = gpa }) catch return error.OutOfMemory;
+        },
+        else => return error.InvalidSize,
+    }
+    const px = try gpa.alloc(u32, @as(usize, side) * side);
+    errdefer gpa.free(px);
+    @memset(px, 0);
+    var target: Bitmap = .{ .pixels = px, .width = @intCast(side), .height = @intCast(side), .stride = side };
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var glyphs: GlyphCache = .init(gpa, 1 << 20);
+    defer glyphs.deinit();
+    software.render(gpa, list.commands.items, &target, &r, &glyphs) catch return error.OutOfMemory;
+    return .{ .width = side, .height = side, .pixels = px };
+}
+
 const testing = std.testing;
+
+test "#470: an icon from an SVG and a wide picture: square, centred, transparent around" {
+    const load = @import("load.zig");
+    var m = try load.load(testing.allocator, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><rect width='10' height='10' fill='red'/></svg>", .{});
+    defer m.deinit(testing.allocator);
+    const icon = try iconAt(testing.allocator, &m, 44);
+    defer icon.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 44), icon.width);
+    try testing.expectEqual(@as(u32, 0xffff0000), icon.pixels[22 * 44 + 22]);
+    // A 4 × 2 picture into 8 × 8: rows 2..6 drawn, the rest transparent.
+    var px: [8]u32 = @splat(0xff0000ff);
+    var wide: load.Media = .{ .kind = .png, .value = .{ .image = .{ .width = 4, .height = 2, .pixels = &px } } };
+    const w = try iconAt(testing.allocator, &wide, 8);
+    defer w.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), w.pixels[0]);
+    try testing.expectEqual(@as(u32, 0xff0000ff), w.pixels[4 * 8 + 4]);
+    try testing.expectError(error.InvalidSize, iconAt(testing.allocator, &wide, 0));
+}
 
 test "#1024: fit keeps the proportion, the longer side at the limit, never under 1" {
     try testing.expectEqual(@as(u32, 10), fit(100, 50, 10).w);
