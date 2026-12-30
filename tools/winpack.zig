@@ -137,6 +137,15 @@ fn deflate(arena: std.mem.Allocator, data: []const u8) Error![]u8 {
 fn plainName(s: []const u8) bool {
     if (s.len == 0 or s.len > 255 or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
     for (s) |c| if (c < 0x20 or std.mem.indexOfScalar(u8, "<>:\"/\\|?*", c) != null) return false;
+    if (s[s.len - 1] == ' ' or s[s.len - 1] == '.') return false;
+    // Windows' device names, whatever follows their first period: CON, PRN, AUX, NUL, COM1–9, LPT1–9, COM¹–³, LPT¹–³.
+    const stem = s[0 .. std.mem.indexOfScalar(u8, s, '.') orelse s.len];
+    for ([_][]const u8{ "con", "prn", "aux", "nul" }) |d| if (std.ascii.eqlIgnoreCase(stem, d)) return false;
+    if (stem.len >= 4 and (std.ascii.eqlIgnoreCase(stem[0..3], "com") or std.ascii.eqlIgnoreCase(stem[0..3], "lpt"))) {
+        const digit = stem[3..];
+        if (digit.len == 1 and digit[0] >= '1' and digit[0] <= '9') return false;
+        for ([_][]const u8{ "\u{b9}", "\u{b2}", "\u{b3}" }) |sup| if (std.mem.eql(u8, digit, sup)) return false;
+    }
     return true;
 }
 
@@ -411,4 +420,9 @@ test "#470: MSIX refuses what Windows would: ids, versions, no publisher, no ico
     bad = hello;
     bad.title = "a\x01<b>";
     try testing.expect(std.mem.indexOf(u8, try manifest(a, bad), "<DisplayName>a&lt;b&gt;</DisplayName>") != null);
+}
+
+test "#1079 review: names Windows reserves, or ending in a space or a period, refused" {
+    for ([_][]const u8{ "CON", "con.txt", "Nul", "COM1", "lpt9.exe", "COM\u{b9}", "LPT\u{b3}.log", "app.", "app " }) |n| try std.testing.expect(!plainName(n));
+    for ([_][]const u8{ "CONSOLE", "COM0", "COM10", "notes", "aux1", "my.app" }) |n| try std.testing.expect(plainName(n));
 }
