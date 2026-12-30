@@ -119,6 +119,26 @@ pub fn build(b: *std.Build) void {
         b.step("hello-appimage", "Package the hello example as an AppImage").dependOn(&install.step);
     }
 
+    // #470: `zig build hello-windows -Dtarget=x86_64-windows`: the hello
+    // example as zig-out/hello-windows.zip and an MSIX layout,
+    // zig-out/hello-msix/ (`makeappx pack /d zig-out\hello-msix /p hello.msix`).
+    {
+        const hello_exe = b.addExecutable(.{ .name = "hello", .root_module = examples[0] });
+        const pack: WindowsPackage = .{
+            .app_id = "org.forinda.zui.Hello",
+            .title = "Hello",
+            .description = "zui's hello example",
+            .publisher = "CN=zui",
+            .publisher_name = "zui",
+            .version = zonVersion(b),
+            .icon = b.path("examples/hello.svg"),
+        };
+        const tool = winPackTool(b, b.graph.host);
+        const step = b.step("hello-windows", "Package the hello example for Windows: a .zip and an MSIX layout");
+        step.dependOn(&b.addInstallFile(windowsZipWith(b, tool, hello_exe, notices.getDirectory()), "hello-windows.zip").step);
+        step.dependOn(&b.addInstallDirectory(.{ .source_dir = msixLayoutWith(b, tool, hello_exe, notices.getDirectory(), pack), .install_dir = .prefix, .install_subdir = "hello-msix" }).step);
+    }
+
     const test_step = b.step("test", "Run tests");
     // -Dtest-filter=<text>: only the tests whose names hold it (several allowed).
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
@@ -337,6 +357,12 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "zui", .module = zui }},
     }), .filters = test_filters })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/winpack.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }), .filters = test_filters })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gen_assets.zig"),
         .target = target,
         .optimize = optimize,
@@ -395,6 +421,80 @@ fn appImageWith(b: *std.Build, tool: *std.Build.Step.Compile, exe: *std.Build.St
     run.addArgs(&.{ "--name", exe.name, "--id", opts.app_id, "--title", opts.title, "--comment", opts.comment, "--categories", opts.categories, "--licenses" });
     run.addDirectoryArg(licenses);
     return run.addOutputFileArg(b.fmt("{s}.AppImage", .{exe.name}));
+}
+
+/// What an MSIX layout says of the app (#470).
+pub const WindowsPackage = struct {
+    /// Reverse DNS (`zui.app_id.valid`), the package's identity: letters, digits, `.` and `-`, 3 to 50.
+    app_id: []const u8,
+    /// What people see in the Start menu.
+    title: []const u8,
+    description: []const u8 = "",
+    /// The X.500 name of who signs it (`CN=Example, O=Example`): the signing certificate's subject.
+    publisher: []const u8,
+    /// Who people see as its publisher; empty: `publisher`.
+    publisher_name: []const u8 = "",
+    /// `major.minor.patch` (a prerelease dropped), or four parts.
+    version: []const u8,
+    /// A PNG or an SVG, drawn square for the logos (44, 50 and 150 px).
+    icon: std.Build.LazyPath,
+};
+
+/// For an app's build.zig (#470): `exe` (built for Windows) in a `.zip`, `<name>/<name>.exe` and zui's
+/// notices under `<name>/licenses/`, made by tools/winpack.zig.
+///
+///     const zip = @import("z_ui").windowsZip(b, zui_dep, exe);
+///     b.getInstallStep().dependOn(&b.addInstallFile(zip, "App-windows.zip").step);
+pub fn windowsZip(b: *std.Build, zui_dep: *std.Build.Dependency, exe: *std.Build.Step.Compile) std.Build.LazyPath {
+    return windowsZipWith(b, winPackTool(zui_dep.builder, b.graph.host), exe, zui_dep.namedLazyPath("licenses"));
+}
+
+/// For an app's build.zig (#470): an MSIX layout of `exe`, the folder `makeappx pack` makes a package of:
+/// `AppxManifest.xml` (a full-trust desktop app, Windows 10 1809 and later), `Assets/` logos drawn from
+/// the icon, the program and zui's notices. Sign the package with a certificate whose subject is
+/// `publisher`:
+///
+///     makeappx pack /d zig-out\msix /p App.msix
+///     signtool sign /fd SHA256 /f cert.pfx /p <password> App.msix
+pub fn msixLayout(b: *std.Build, zui_dep: *std.Build.Dependency, exe: *std.Build.Step.Compile, opts: WindowsPackage) std.Build.LazyPath {
+    return msixLayoutWith(b, winPackTool(zui_dep.builder, b.graph.host), exe, zui_dep.namedLazyPath("licenses"), opts);
+}
+
+fn winPackTool(b: *std.Build, host: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const host_zui = b.createModule(.{ .root_source_file = b.path("src/ui/root.zig"), .target = host });
+    host_zui.addOptions("build_options", buildOptions(b));
+    return b.addExecutable(.{ .name = "winpack", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/winpack.zig"),
+        .target = host,
+        .imports = &.{.{ .name = "zui", .module = host_zui }},
+    }) });
+}
+
+fn windowsZipWith(b: *std.Build, tool: *std.Build.Step.Compile, exe: *std.Build.Step.Compile, licenses: std.Build.LazyPath) std.Build.LazyPath {
+    const run = b.addRunArtifact(tool);
+    run.addArg("--binary");
+    run.addArtifactArg(exe);
+    run.addArgs(&.{ "--name", exe.name, "--licenses" });
+    run.addDirectoryArg(licenses);
+    run.addArg("--zip");
+    return run.addOutputFileArg(b.fmt("{s}-windows.zip", .{exe.name}));
+}
+
+fn msixLayoutWith(b: *std.Build, tool: *std.Build.Step.Compile, exe: *std.Build.Step.Compile, licenses: std.Build.LazyPath, opts: WindowsPackage) std.Build.LazyPath {
+    const run = b.addRunArtifact(tool);
+    run.addArg("--binary");
+    run.addArtifactArg(exe);
+    run.addArg("--icon");
+    run.addFileArg(opts.icon);
+    const arch: []const u8 = switch (exe.rootModuleTarget().cpu.arch) {
+        .aarch64 => "arm64",
+        .x86 => "x86",
+        else => "x64",
+    };
+    run.addArgs(&.{ "--name", exe.name, "--id", opts.app_id, "--title", opts.title, "--description", opts.description, "--publisher", opts.publisher, "--publisher-name", opts.publisher_name, "--version", opts.version, "--arch", arch, "--licenses" });
+    run.addDirectoryArg(licenses);
+    run.addArg("--msix");
+    return run.addOutputDirectoryArg("msix");
 }
 
 /// zui's module (src/ui/root.zig) for `target`, built with `optimize`.
@@ -475,7 +575,8 @@ fn buildOptions(b: *std.Build) *std.Build.Step.Options {
     return buildOptionsWith(b, &.{});
 }
 
-fn buildOptionsWith(b: *std.Build, locales: []const []const u8) *std.Build.Step.Options {
+/// zui's version, as build.zig.zon says.
+fn zonVersion(b: *std.Build) []const u8 {
     var zon_diagnostics: std.zon.parse.Diagnostics = undefined;
     const zon = std.zon.parse.fromSlice(struct { version: []const u8 }, .{
         .gpa = b.allocator,
@@ -484,8 +585,12 @@ fn buildOptionsWith(b: *std.Build, locales: []const []const u8) *std.Build.Step.
         .diagnostics = &zon_diagnostics,
         .ignore_unknown_fields = true,
     }) catch @panic("build.zig.zon: no version");
+    return zon.version;
+}
+
+fn buildOptionsWith(b: *std.Build, locales: []const []const u8) *std.Build.Step.Options {
     const options = b.addOptions();
-    options.addOption([]const u8, "version", zon.version);
+    options.addOption([]const u8, "version", zonVersion(b));
     options.addOption([]const []const u8, "cldr_locales", locales);
     return options;
 }
