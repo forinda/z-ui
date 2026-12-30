@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: MIT
+
+//! #331: the semantic tree as Microsoft UI Automation sees it, the parts that build everywhere (tested on any
+//! system): each node's control type and patterns, stable keys for its elements (`Snapshot`), the tree's walks
+//! (parent, siblings, children) and hit testing. `uia_provider.zig` hands these out as COM objects on Windows.
+//!
+//! A node's key is its widget id; one without an id is its nearest keyed ancestor's key and its place among that
+//! one's children, hashed: so an element a screen reader holds is found again in the next frame's tree while
+//! that node is built there, and gone (`UIA_E_ELEMENTNOTAVAILABLE`) once it isn't.
+//!
+//! Spec: https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-controltypesoverview,
+//! https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-controlpatternsoverview,
+//! https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-automation-element-propids
+
+const std = @import("std");
+const semantics = @import("../../core/semantics.zig");
+const Node = semantics.Node;
+const Role = semantics.Role;
+
+/// What a screen reader asked of an element, done by `Ui.run` through the app's input, as AT-SPI's requests are.
+pub const Request = union(enum) {
+    /// Invoke, Toggle: a left click at this point, in the window's pixels.
+    click: struct { x: f32, y: f32 },
+    /// SetFocus: the keyboard focus to this widget (`Frame.focus`).
+    focus: semantics.Id,
+    /// RangeValue's SetValue: the widget takes this value in the next frame (`Frame.requestedValue`).
+    value: struct { id: semantics.Id, to: f64 },
+};
+
+/// A click at the middle of a node as it's shown.
+pub fn clickOf(n: *const Node) Request {
+    const r = n.shown orelse n.bounds;
+    return .{ .click = .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 } };
+}
+
+/// UI Automation's control type ids (`UIA_*ControlTypeId`).
+pub const ControlType = enum(i32) {
+    button = 50000,
+    check_box = 50002,
+    combo_box = 50003,
+    edit = 50004,
+    hyperlink = 50005,
+    image = 50006,
+    list_item = 50007,
+    list = 50008,
+    menu = 50009,
+    menu_bar = 50010,
+    menu_item = 50011,
+    progress_bar = 50012,
+    radio_button = 50013,
+    scroll_bar = 50014,
+    slider = 50015,
+    spinner = 50016,
+    status_bar = 50017,
+    tab = 50018,
+    tab_item = 50019,
+    text = 50020,
+    tool_bar = 50021,
+    tool_tip = 50022,
+    tree = 50023,
+    tree_item = 50024,
+    group = 50026,
+    data_grid = 50028,
+    data_item = 50029,
+    document = 50030,
+    window = 50032,
+    pane = 50033,
+    header_item = 50035,
+    separator = 50038,
+};
+
+/// A role's control type, as Windows' own controls are typed (and Chromium maps ARIA's roles).
+pub fn controlTypeOf(role: Role) ControlType {
+    return switch (role) {
+        .window, .dialog => .window,
+        .group, .region, .radio_group, .alert => .group,
+        .label, .heading, .status => .text,
+        .button, .toggle_button => .button,
+        .checkbox, .@"switch" => .check_box,
+        .text_input, .password_input, .search_input => .edit,
+        .document => .document,
+        .scroll_view, .tab_panel => .pane,
+        .scrollbar => .scroll_bar,
+        .list => .list,
+        .list_item => .list_item,
+        .image => .image,
+        .separator => .separator,
+        .radio => .radio_button,
+        .slider => .slider,
+        .progressbar => .progress_bar,
+        .tab_list => .tab,
+        .tab => .tab_item,
+        .menubar => .menu_bar,
+        .menu => .menu,
+        .menuitem => .menu_item,
+        .combobox => .combo_box,
+        .tooltip => .tool_tip,
+        .spinbutton => .spinner,
+        .grid => .data_grid,
+        .row => .data_item,
+        .columnheader => .header_item,
+        .gridcell => .data_item,
+        .tree => .tree,
+        .treeitem => .tree_item,
+        .link => .hyperlink,
+        .toolbar => .tool_bar,
+    };
+}
+
+/// The control patterns a node offers.
+pub const Patterns = struct {
+    /// `IInvokeProvider`: pressed, as a click at its middle.
+    invoke: bool = false,
+    /// `IToggleProvider`: turned, as a click.
+    toggle: bool = false,
+    /// `IValueProvider`: its value as text.
+    value: bool = false,
+    /// `IRangeValueProvider`: a number in a range, set as a screen reader's value (`Frame.requestedValue`).
+    range: bool = false,
+};
+
+/// What `n` offers. A toggle and Invoke are never both on one element (Windows' own check boxes offer Toggle alone).
+pub fn patternsOf(n: *const Node) Patterns {
+    const toggles = n.state.checkable or switch (n.role) {
+        .checkbox, .@"switch", .toggle_button => true,
+        else => false,
+    };
+    const presses = switch (n.role) {
+        .button, .link, .menuitem, .tab, .list_item, .treeitem, .radio => true,
+        .gridcell => n.id != .none,
+        else => false,
+    };
+    return .{
+        .toggle = toggles,
+        .invoke = presses and !toggles,
+        .value = switch (n.role) {
+            .text_input, .password_input, .search_input, .combobox => true,
+            else => false,
+        },
+        .range = n.range != null,
+    };
+}
+
+/// A node's Value pattern can't be set: zui takes text only from the keyboard and input methods.
+// ponytail: no `SetValue` of text yet; a text request (`Frame` typing a value in) if screen readers need it.
+pub fn valueReadOnly(n: *const Node) bool {
+    _ = n;
+    return true;
+}
+
+/// Its range can't be set by a screen reader: a progress bar's, a scrollbar's.
+pub fn rangeReadOnly(n: *const Node) bool {
+    return n.state.disabled or n.state.read_only or switch (n.role) {
+        .progressbar, .scrollbar => true,
+        else => false,
+    };
+}
+
+/// Text Narrator reads as the element's name: its label, else a label's or heading's value.
+pub fn nameOf(n: *const Node) []const u8 {
+    return n.label;
+}
+
+/// The key of a node without an id: its nearest keyed ancestor's and its place among that one's children.
+fn mixKey(parent: u64, place: u32) u64 {
+    var h: std.hash.Wyhash = .init(0x2a);
+    h.update(std.mem.asBytes(&parent));
+    h.update(std.mem.asBytes(&place));
+    const k = h.final();
+    return if (k == 0) 1 else k;
+}
+
+/// A frame's tree, copied so it outlives the frame, with each node's key and its relatives' indexes.
+pub const Snapshot = struct {
+    arena: std.heap.ArenaAllocator,
+    nodes: []Node = &.{},
+    keys: []u64 = &.{},
+    first_child: []?u32 = &.{},
+    last_child: []?u32 = &.{},
+    next: []?u32 = &.{},
+    prev: []?u32 = &.{},
+    by_key: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// The window's title, the root element's name.
+    title: []const u8 = "",
+    /// The tops: nodes with no parent.
+    first_top: ?u32 = null,
+    last_top: ?u32 = null,
+
+    pub fn init(gpa: std.mem.Allocator) Snapshot {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(s: *Snapshot) void {
+        s.arena.deinit();
+    }
+
+    /// `nodes` (in tree order, parents before children) and `title` copied in, replacing what it held.
+    pub fn take(s: *Snapshot, nodes: []const Node, title: []const u8) error{OutOfMemory}!void {
+        _ = s.arena.reset(.retain_capacity);
+        s.by_key = .empty;
+        const a = s.arena.allocator();
+        const n = nodes.len;
+        s.nodes = try a.alloc(Node, n);
+        s.keys = try a.alloc(u64, n);
+        s.first_child = try a.alloc(?u32, n);
+        s.last_child = try a.alloc(?u32, n);
+        s.next = try a.alloc(?u32, n);
+        s.prev = try a.alloc(?u32, n);
+        s.title = try a.dupe(u8, title);
+        s.first_top = null;
+        s.last_top = null;
+        @memset(s.first_child, null);
+        @memset(s.last_child, null);
+        @memset(s.next, null);
+        @memset(s.prev, null);
+        try s.by_key.ensureTotalCapacity(a, @intCast(n));
+        // How many children each node (and the tops, at `n`) has had so far: an id-less node's place.
+        const places = try a.alloc(u32, n + 1);
+        @memset(places, 0);
+        for (nodes, 0..) |src, i| {
+            var c = src;
+            c.label = try a.dupe(u8, src.label);
+            c.value = try a.dupe(u8, src.value);
+            c.description = try a.dupe(u8, src.description);
+            c.shortcut = try a.dupe(u8, src.shortcut);
+            c.window = null; // a large text's part: the Text pattern's (#1080)
+            // A parent that isn't an earlier node (a hostile or broken tree): a top.
+            const parent: ?u32 = if (src.parent) |p| (if (p < i) p else null) else null;
+            c.parent = parent;
+            s.nodes[i] = c;
+            const slot: usize = parent orelse n;
+            const place = places[slot];
+            places[slot] += 1;
+            var key: u64 = @backingInt(src.id);
+            if (key == 0 or s.by_key.contains(key)) key = mixKey(if (parent) |p| s.keys[p] else 0, place);
+            while (s.by_key.contains(key)) key = mixKey(key, place);
+            s.keys[i] = key;
+            s.by_key.putAssumeCapacity(key, @intCast(i));
+            const idx: u32 = @intCast(i);
+            if (parent) |p| {
+                if (s.last_child[p]) |l| {
+                    s.next[l] = idx;
+                    s.prev[i] = l;
+                } else s.first_child[p] = idx;
+                s.last_child[p] = idx;
+            } else {
+                if (s.last_top) |l| {
+                    s.next[l] = idx;
+                    s.prev[i] = l;
+                } else s.first_top = idx;
+                s.last_top = idx;
+            }
+        }
+    }
+
+    /// The node an element names, if it's still in the tree.
+    pub fn find(s: *const Snapshot, key: u64) ?u32 {
+        return s.by_key.get(key);
+    }
+
+    /// The node focused, if any.
+    pub fn focused(s: *const Snapshot) ?u32 {
+        var found: ?u32 = null;
+        for (s.nodes, 0..) |n, i| if (n.state.focused) {
+            found = @intCast(i);
+        };
+        return found;
+    }
+
+    /// The node at a point in the window's pixels: the topmost layer's, deepest there, the later of equals; a
+    /// node wholly clipped is never hit.
+    pub fn at(s: *const Snapshot, x: f32, y: f32) ?u32 {
+        var best: ?u32 = null;
+        for (s.nodes, 0..) |n, i| {
+            if (n.state.clipped) continue;
+            const r = n.shown orelse n.bounds;
+            if (!(x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h)) continue;
+            if (best) |b| {
+                const o = s.nodes[b];
+                if (n.layer < o.layer or (n.layer == o.layer and n.depth < o.depth)) continue;
+            }
+            best = @intCast(i);
+        }
+        return best;
+    }
+};
+
+/// The changes between two frames UI Automation hears of for one element.
+pub const Change = struct {
+    name: bool = false,
+    value: bool = false,
+    toggle: bool = false,
+    range: bool = false,
+    enabled: bool = false,
+    expanded: bool = false,
+};
+
+/// What changed for an element in both trees (`was` the last frame's node, `now` this one's).
+pub fn changeOf(was: *const Node, now: *const Node) Change {
+    return .{
+        .name = !std.mem.eql(u8, was.label, now.label),
+        .value = !std.mem.eql(u8, was.value, now.value),
+        .toggle = was.state.checked != now.state.checked,
+        .range = if (was.range) |a| (if (now.range) |b| a.value != b.value else true) else now.range != null,
+        .enabled = was.state.disabled != now.state.disabled,
+        .expanded = was.state.expanded != now.state.expanded,
+    };
+}
+
+/// Whether the two trees hold the same elements in the same places: else the root's children are invalidated.
+pub fn sameShape(a: *const Snapshot, b: *const Snapshot) bool {
+    if (a.nodes.len != b.nodes.len) return false;
+    for (a.keys, b.keys, a.nodes, b.nodes) |ka, kb, na, nb| {
+        if (ka != kb or na.parent != nb.parent or na.role != nb.role) return false;
+    }
+    return true;
+}
+
+const testing = std.testing;
+
+fn node(role: Role, id: u64, parent: ?u32, depth: u16, label: []const u8) Node {
+    return .{ .id = @fromBackingInt(@intCast(id)), .role = role, .label = label, .value = "", .state = .{}, .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .parent = parent, .depth = depth };
+}
+
+test "#331: roles as UI Automation's control types; patterns by role and state" {
+    try testing.expectEqual(ControlType.button, controlTypeOf(.button));
+    try testing.expectEqual(ControlType.check_box, controlTypeOf(.checkbox));
+    try testing.expectEqual(ControlType.edit, controlTypeOf(.password_input));
+    try testing.expectEqual(ControlType.tab_item, controlTypeOf(.tab));
+    try testing.expectEqual(ControlType.hyperlink, controlTypeOf(.link));
+    try testing.expectEqual(ControlType.text, controlTypeOf(.heading));
+    var b = node(.button, 1, null, 0, "OK");
+    try testing.expect(patternsOf(&b).invoke and !patternsOf(&b).toggle);
+    var t = node(.toggle_button, 2, null, 0, "Bold");
+    try testing.expect(patternsOf(&t).toggle and !patternsOf(&t).invoke);
+    var m = node(.menuitem, 3, null, 0, "Wrap");
+    m.state.checkable = true;
+    try testing.expect(patternsOf(&m).toggle and !patternsOf(&m).invoke);
+    var s = node(.slider, 4, null, 0, "Volume");
+    s.range = .{ .min = 0, .max = 100, .value = 40 };
+    try testing.expect(patternsOf(&s).range and !rangeReadOnly(&s));
+    var p = node(.progressbar, 0, null, 0, "Loading");
+    p.range = .{ .min = 0, .max = 1, .value = 0.5 };
+    try testing.expect(rangeReadOnly(&p));
+    var f = node(.text_input, 5, null, 0, "Name");
+    try testing.expect(patternsOf(&f).value and !patternsOf(&f).invoke);
+    var l = node(.label, 0, null, 0, "Hi");
+    try testing.expectEqual(Patterns{}, patternsOf(&l));
+}
+
+test "#331: a snapshot's walks, keys found again in the next frame, an id-less node by its place" {
+    const gpa = testing.allocator;
+    var s: Snapshot = .init(gpa);
+    defer s.deinit();
+    const first = [_]Node{
+        node(.group, 10, null, 0, "Main"),
+        node(.label, 0, 0, 1, "Title"),
+        node(.button, 11, 0, 1, "OK"),
+        node(.button, 12, 0, 1, "Cancel"),
+        node(.status, 0, null, 0, "Ready"),
+    };
+    try s.take(&first, "Window");
+    try testing.expectEqualStrings("Window", s.title);
+    try testing.expectEqual(@as(?u32, 0), s.first_top);
+    try testing.expectEqual(@as(?u32, 4), s.last_top);
+    try testing.expectEqual(@as(?u32, 4), s.next[0]);
+    try testing.expectEqual(@as(?u32, 1), s.first_child[0]);
+    try testing.expectEqual(@as(?u32, 3), s.last_child[0]);
+    try testing.expectEqual(@as(?u32, 2), s.next[1]);
+    try testing.expectEqual(@as(?u32, 2), s.prev[3]);
+    try testing.expectEqual(@as(u64, 11), s.keys[2]);
+    const title_key = s.keys[1];
+    // The next frame drops Cancel and adds a label after OK: the title keeps its key, OK its id, Cancel is gone.
+    const second = [_]Node{
+        node(.group, 10, null, 0, "Main"),
+        node(.label, 0, 0, 1, "Title changed"),
+        node(.button, 11, 0, 1, "OK"),
+        node(.label, 0, 0, 1, "Note"),
+    };
+    var t: Snapshot = .init(gpa);
+    defer t.deinit();
+    try t.take(&second, "Window");
+    try testing.expectEqual(@as(?u32, 1), t.find(title_key));
+    try testing.expectEqual(@as(?u32, 2), t.find(11));
+    try testing.expectEqual(@as(?u32, null), t.find(12));
+    try testing.expect(!sameShape(&s, &t));
+    try testing.expect(changeOf(&s.nodes[1], &t.nodes[1]).name);
+    try testing.expect(!changeOf(&s.nodes[2], &t.nodes[2]).name);
+}
+
+test "#331: hostile trees: a parent not before its child is a top; ids twice keep apart; strings copied" {
+    const gpa = testing.allocator;
+    var s: Snapshot = .init(gpa);
+    defer s.deinit();
+    var label_buf = "OK".*;
+    const nodes = [_]Node{
+        node(.button, 7, 5, 1, &label_buf),
+        node(.button, 7, 0, 1, "Again"),
+        node(.button, 0, 1, 2, "Inside"),
+    };
+    try s.take(&nodes, "");
+    label_buf[0] = 'X';
+    try testing.expectEqualStrings("OK", s.nodes[0].label);
+    try testing.expectEqual(@as(?u32, null), s.nodes[0].parent);
+    try testing.expect(s.keys[0] != s.keys[1]);
+    try testing.expectEqual(@as(?u32, 1), s.find(s.keys[1]));
+    try testing.expectEqual(@as(?u32, 2), s.first_child[1]);
+}
+
+test "#331: hit testing: the topmost layer, the deepest node, never a clipped one" {
+    const gpa = testing.allocator;
+    var s: Snapshot = .init(gpa);
+    defer s.deinit();
+    var nodes = [_]Node{
+        node(.group, 1, null, 0, "Base"),
+        node(.button, 2, 0, 1, "Under"),
+        node(.dialog, 3, null, 0, "Dialog"),
+        node(.button, 4, 2, 1, "Hidden"),
+    };
+    nodes[0].bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 };
+    nodes[1].bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    nodes[2].bounds = .{ .x = 50, .y = 50, .w = 40, .h = 40 };
+    nodes[2].layer = 1;
+    nodes[3].bounds = .{ .x = 60, .y = 60, .w = 10, .h = 10 };
+    nodes[3].layer = 1;
+    nodes[3].state.clipped = true;
+    try s.take(&nodes, "");
+    try testing.expectEqual(@as(?u32, 1), s.at(15, 15));
+    try testing.expectEqual(@as(?u32, 2), s.at(65, 65));
+    try testing.expectEqual(@as(?u32, 0), s.at(40, 5));
+    try testing.expectEqual(@as(?u32, null), s.at(200, 5));
+}
+
+test "#331: a snapshot out of memory leaves no leak" {
+    const nodes = [_]Node{ node(.group, 1, null, 0, "A"), node(.button, 0, 0, 1, "B") };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, ns: []const Node) !void {
+            var s: Snapshot = .init(gpa);
+            defer s.deinit();
+            try s.take(ns, "T");
+        }
+    }.run, .{@as([]const Node, &nodes)});
+}

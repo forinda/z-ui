@@ -4645,12 +4645,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             a11y_busy = try a.poll(ui.accessibleViews(main.focused, &views));
             for (a.takeRequests()) |r| {
                 if (r.window == 0) {
-                    ui.applyRequest(r);
+                    ui.applyRequest(r.request);
                     main.touch();
                 } else for (ui.windows.open.items) |x| if (@backingInt(x.id) == r.window) {
                     // Done in that window: its input and pending events.
                     ui.swapWindow(&x.state);
-                    ui.applyRequest(r);
+                    ui.applyRequest(r.request);
                     ui.swapWindow(&x.state);
                     x.loop.touch();
                 };
@@ -5342,6 +5342,12 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         loop.touch();
         if (e == .close) closing = true;
     }
+    // #331: what UI Automation's clients asked of this window's elements, done as its input.
+    if (@hasDecl(W, "takeAccessRequests")) for (window.takeAccessRequests()) |r| {
+        if (!blocked) ui.applyRequest(r);
+        loop.touch();
+    };
+    if (@hasDecl(W, "accessWantsFrame") and window.accessWantsFrame()) loop.touch();
     // A fling's step, and another frame while it goes on; none under a
     // modal dialog (one going on as it opens stops there).
     if (blocked) {
@@ -5510,6 +5516,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             try window.present(px, shown[0..region.len]);
         } else if (f.redraw) try window.requestFrame();
         if (@hasDecl(W, "syncPopups")) try ui.showPopups(window, &f);
+        // #331: UI Automation answers from the frame shown (every window its own provider).
+        if (@hasDecl(W, "setSemantics")) window.setSemantics(ui.semantics, ui.title.items);
         // Screen readers hear what this frame changed: the main window's
         // now, with the others' trees as sent; another's once every
         // window's state is back in place (`run`).
@@ -5580,8 +5588,10 @@ pub const ValueRequest = struct { id: Id, value: f64 };
 /// Does what a screen reader asked (`Bridge.Request`) through the app's
 /// input, as a user would: a click as pointer events, focus as
 /// `Frame.focus` does it, a value for the next frame's widget.
-fn applyRequest(ui: *Ui, asked: Bridge.Asked) void {
-    switch (asked.request) {
+/// A screen reader's request (AT-SPI's `Bridge.Request`, UI Automation's `uia.Request`: the same shape) done
+/// through the app's input.
+fn applyRequest(ui: *Ui, request: anytype) void {
+    switch (request) {
         .click => |p| {
             ui.addEvent(.{ .pointer_motion = .{ .x = p.x, .y = p.y } });
             ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = p.x, .y = p.y } });
