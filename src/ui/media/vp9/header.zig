@@ -150,6 +150,9 @@ pub const Header = struct {
     header_size: u16 = 0,
     /// The uncompressed header's bytes.
     uncompressed_size: usize = 0,
+    /// The type of the frame decoded before this one (§8.4.3's LastFrameType; libvpx's, a shown existing frame
+    /// not counted).
+    last_frame_type: FrameType = .key,
 
     pub fn isIntra(h: *const Header) bool {
         return h.frame_type == .key or h.intra_only;
@@ -271,6 +274,7 @@ fn read(st: *State, r: *bits.Reader) Error!Header {
     // trailing_bits: the header ends on a byte.
     while (r.pos & 7 != 0) if (try f(r, 1) != 0) return error.Malformed;
     if (h.header_size > r.bytes.len - h.uncompressed_size) return error.Malformed;
+    h.last_frame_type = st.last_frame_type;
     st.last_frame_type = h.frame_type;
     if (h.isIntra()) {
         st.bit_depth = h.bit_depth;

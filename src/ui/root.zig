@@ -679,6 +679,12 @@ test {
     _ = @import("media/jpeg2000/dwt.zig");
     _ = @import("media/vp9/header.zig");
     _ = @import("media/vp9/probs.zig");
+    _ = @import("media/vp9/transform.zig");
+    _ = @import("media/vp9/intra.zig");
+    _ = @import("media/vp9/tile.zig");
+    _ = @import("media/vp9/loopfilter.zig");
+    _ = @import("media/vp9/adapt.zig");
+    _ = @import("media/vp9/decode.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/action.zig");
     _ = @import("core/theme.zig");

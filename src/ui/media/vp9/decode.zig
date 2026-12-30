@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MIT
+
+//! A VP9 decoder (VP9 Bitstream & Decoding Process Specification v0.6), profiles 0 and 2: frame by frame
+//! (`Decoder.decode`, one frame of a superframe at a time, `header.frames`), each through its uncompressed
+//! header, the frame context it loads and its compressed header's updates, its tiles, the loop filter, the
+//! probability adaptation saved for later frames (§6.1.2), the eight reference slots (§8.10) and the frame it
+//! shows (§8.9). Frames are kept in a pool of buffers shared by the slots that hold them; a frame that fails
+//! after its header drops every reference, so the next decodes only from a key frame.
+
+const std = @import("std");
+const header = @import("header.zig");
+const probs = @import("probs.zig");
+const tile = @import("tile.zig");
+const intra = @import("intra.zig");
+const loopfilter = @import("loopfilter.zig");
+const adapt = @import("adapt.zig");
+
+pub const Error = error{ Malformed, Unsupported, OutOfMemory };
+
+/// A decoded frame: its visible size and its planes (decoded to whole superblocks; the visible part is the
+/// first `width` × `height`, the chroma planes' that subsampled, rounded up).
+pub const Picture = struct {
+    width: u16 = 0,
+    height: u16 = 0,
+    bit_depth: u8 = 8,
+    subsampling_x: u1 = 1,
+    subsampling_y: u1 = 1,
+    planes: [3]intra.Plane = undefined,
+    data: []u16 = &.{},
+
+    /// A plane's visible width and height.
+    pub fn planeSize(p: *const Picture, plane: usize) [2]usize {
+        if (plane == 0) return .{ p.width, p.height };
+        return .{ (@as(usize, p.width) + p.subsampling_x) >> p.subsampling_x, (@as(usize, p.height) + p.subsampling_y) >> p.subsampling_y };
+    }
+};
+
+const pool_size = 10;
+
+const Buffer = struct {
+    pic: Picture = .{},
+    /// Reference slots holding it.
+    refs: u8 = 0,
+};
+
+pub const Decoder = struct {
+    gpa: std.mem.Allocator,
+    st: header.State = .{},
+    contexts: [4]probs.Probs = @splat(probs.Probs.defaults),
+    pool: [pool_size]Buffer = @splat(.{}),
+    slots: [8]?u8 = @splat(null),
+    /// The buffer last shown: kept until the next call.
+    shown: ?u8 = null,
+    mi: []tile.ModeInfo = &.{},
+    prev_mi: []tile.ModeInfo = &.{},
+    prev_segment_ids: []u3 = &.{},
+    mi_size: [2]u32 = .{ 0, 0 },
+    above: []u8 = &.{},
+    counts: tile.Counts = .{},
+
+    pub fn init(gpa: std.mem.Allocator) Decoder {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(d: *Decoder) void {
+        for (&d.pool) |*b| d.gpa.free(b.pic.data);
+        d.gpa.free(d.mi);
+        d.gpa.free(d.prev_mi);
+        d.gpa.free(d.prev_segment_ids);
+        d.gpa.free(d.above);
+        d.* = undefined;
+    }
+
+    /// Decodes one frame (of a superframe, `header.frames`); the frame to show, valid until the next call, or
+    /// null for a hidden one.
+    pub fn decode(d: *Decoder, frame: []const u8) Error!?*const Picture {
+        d.shown = null;
+        const h = try header.parse(&d.st, frame);
+        if (h.show_existing_frame) {
+            const k = d.slots[h.frame_to_show] orelse return error.Malformed;
+            d.shown = k;
+            return &d.pool[k].pic;
+        }
+        errdefer d.dropReferences();
+        const cur = try d.decodeFrame(&h, frame);
+        header.refresh(&d.st, &h);
+        for (0..8) |k| if (h.refresh_frame_flags >> @intCast(k) & 1 == 1) {
+            if (d.slots[k]) |old| d.pool[old].refs -= 1;
+            d.slots[k] = cur;
+            d.pool[cur].refs += 1;
+        };
+        if (!h.show_frame) return null;
+        d.shown = cur;
+        return &d.pool[cur].pic;
+    }
+
+    fn dropReferences(d: *Decoder) void {
+        for (&d.slots) |*s| if (s.*) |k| {
+            d.pool[k].refs -= 1;
+            s.* = null;
+        };
+        d.st.slots = @splat(null);
+    }
+
+    fn freeBuffer(d: *const Decoder) u8 {
+        for (d.pool, 0..) |b, k| if (b.refs == 0) return @intCast(k);
+        unreachable; // eight slots hold at most eight of the ten
+    }
+
+    /// The frame's planes, zeroed, in a free buffer: superblocks whole.
+    fn picture(d: *Decoder, h: *const header.Header) Error!u8 {
+        const k = d.freeBuffer();
+        const b = &d.pool[k];
+        const w: usize = @as(usize, h.sb64Cols()) * 64;
+        const hh: usize = @as(usize, h.sb64Rows()) * 64;
+        const cw = w >> h.subsampling_x;
+        const ch = hh >> h.subsampling_y;
+        const total = w * hh + 2 * cw * ch;
+        if (b.pic.data.len != total) {
+            d.gpa.free(b.pic.data);
+            b.pic.data = &.{};
+            b.pic.data = try d.gpa.alloc(u16, total);
+        }
+        @memset(b.pic.data, 0);
+        const mi_w = h.miCols() * 8;
+        const mi_h = h.miRows() * 8;
+        b.pic = .{
+            .width = h.width,
+            .height = h.height,
+            .bit_depth = h.bit_depth,
+            .subsampling_x = h.subsampling_x,
+            .subsampling_y = h.subsampling_y,
+            .data = b.pic.data,
+            .planes = .{
+                .{ .data = b.pic.data[0 .. w * hh], .stride = w, .max_x = mi_w - 1, .max_y = mi_h - 1 },
+                .{ .data = b.pic.data[w * hh ..][0 .. cw * ch], .stride = cw, .max_x = (mi_w >> h.subsampling_x) - 1, .max_y = (mi_h >> h.subsampling_y) - 1 },
+                .{ .data = b.pic.data[w * hh + cw * ch ..][0 .. cw * ch], .stride = cw, .max_x = (mi_w >> h.subsampling_x) - 1, .max_y = (mi_h >> h.subsampling_y) - 1 },
+            },
+        };
+        return k;
+    }
+
+    /// The per-8×8 arrays, made again (zeroed) when the frame's size in 8×8s changes.
+    fn sizeArrays(d: *Decoder, h: *const header.Header) Error!void {
+        const size = [2]u32{ h.miCols(), h.miRows() };
+        if (size[0] == d.mi_size[0] and size[1] == d.mi_size[1]) return;
+        const n: usize = @as(usize, size[0]) * size[1];
+        const mi = try d.gpa.alloc(tile.ModeInfo, n);
+        errdefer d.gpa.free(mi);
+        const prev = try d.gpa.alloc(tile.ModeInfo, n);
+        errdefer d.gpa.free(prev);
+        const seg = try d.gpa.alloc(u3, n);
+        errdefer d.gpa.free(seg);
+        // Above contexts: three planes of Sb64Cols × 16, Sb64Cols × 8 partitions, MiCols segment predictions.
+        const sb: usize = h.sb64Cols();
+        const above = try d.gpa.alloc(u8, 3 * sb * 16 + sb * 8 + size[0]);
+        d.gpa.free(d.mi);
+        d.gpa.free(d.prev_mi);
+        d.gpa.free(d.prev_segment_ids);
+        d.gpa.free(d.above);
+        @memset(mi, .{});
+        @memset(prev, .{});
+        @memset(seg, 0);
+        d.mi = mi;
+        d.prev_mi = prev;
+        d.prev_segment_ids = seg;
+        d.above = above;
+        d.mi_size = size;
+    }
+
+    fn decodeFrame(d: *Decoder, h: *const header.Header, frame: []const u8) Error!u8 {
+        try d.sizeArrays(h);
+        if (h.past_independence) @memset(d.prev_segment_ids, 0);
+        // §7.2: setup_past_independence's defaults saved into the contexts the header names.
+        switch (h.reset_contexts) {
+            .none => {},
+            .one => d.contexts[h.reset_context_idx] = probs.Probs.defaults,
+            .all => d.contexts = @splat(probs.Probs.defaults),
+        }
+        var p = d.contexts[h.frame_context_idx];
+        const rest = frame[h.uncompressed_size..];
+        const c = try probs.readCompressed(rest[0..h.header_size], h, &p);
+        const k = try d.picture(h);
+        d.counts = .{};
+        const sb: usize = h.sb64Cols();
+        var f: tile.Frame = .{
+            .h = h,
+            .c = &c,
+            .p = &p,
+            .counts = &d.counts,
+            .mi_cols = d.mi_size[0],
+            .mi_rows = d.mi_size[1],
+            .mi = d.mi,
+            .prev_segment_ids = d.prev_segment_ids,
+            .planes = d.pool[k].pic.planes,
+            .above_nonzero = .{ d.above[0 .. sb * 16], d.above[sb * 16 ..][0 .. sb * 16], d.above[2 * sb * 16 ..][0 .. sb * 16] },
+            .above_partition = d.above[3 * sb * 16 ..][0 .. sb * 8],
+            .above_seg_pred = d.above[3 * sb * 16 + sb * 8 ..],
+        };
+        try tile.decodeTiles(&f, rest[h.header_size..]);
+        loopfilter.apply(d.pool[k].pic.planes, d.mi, d.mi_size[0], d.mi_size[1], h);
+        // §6.1.2.
+        if (!h.error_resilient and !h.frame_parallel) {
+            const saved = &d.contexts[h.frame_context_idx];
+            var next = saved.*;
+            next.tx = p.tx;
+            next.skip = p.skip;
+            adapt.coefs(&next, &d.counts, h.isIntra(), h.last_frame_type == .key);
+            if (!h.isIntra()) {
+                next.tx = saved.tx;
+                next.skip = saved.skip;
+                adapt.nonCoefs(&next, &d.counts, h.interp_filter == .switchable, c.tx_mode == .select, h.allow_high_precision_mv);
+            }
+            p = next;
+        }
+        if (h.refresh_frame_context) d.contexts[h.frame_context_idx] = p;
+        // §8.1 step 3; §8.10 step 2's previous motion vectors.
+        if (h.segmentation.enabled and h.segmentation.update_map) {
+            for (d.prev_segment_ids, d.mi) |*s, m| s.* = m.segment_id;
+        }
+        std.mem.swap([]tile.ModeInfo, &d.mi, &d.prev_mi);
+        return k;
+    }
+};
+
+const testing = std.testing;
+const mkv = @import("../mkv.zig");
+
+/// Test-only: a fixture's video packets.
+fn fixture(name: []const u8) !mkv.Demuxed {
+    const all = .{
+        .{ "intra", @embedFile("../testdata/vp9/intra.webm") },
+        .{ "motion", @embedFile("../testdata/vp9/motion.webm") },
+        .{ "altref", @embedFile("../testdata/vp9/altref.webm") },
+        .{ "tiles", @embedFile("../testdata/vp9/tiles.webm") },
+        .{ "lossless", @embedFile("../testdata/vp9/lossless.webm") },
+        .{ "resilient", @embedFile("../testdata/vp9/resilient.webm") },
+        .{ "segments", @embedFile("../testdata/vp9/segments.webm") },
+        .{ "deep", @embedFile("../testdata/vp9/deep.webm") },
+        .{ "odd", @embedFile("../testdata/vp9/odd.webm") },
+    };
+    inline for (all) |e| if (std.mem.eql(u8, e[0], name)) return mkv.parse(testing.allocator, e[1], .{});
+    return error.TestUnexpectedResult;
+}
+
+/// Test-only: a picture's MD5 as ffmpeg's framemd5 sums it: each plane's visible samples, a byte each at 8
+/// bits, else two little-endian.
+fn md5Hex(pic: *const Picture) [32]u8 {
+    var md: std.crypto.hash.Md5 = .init(.{});
+    for (0..3) |plane| {
+        const sz = pic.planeSize(plane);
+        const pl = pic.planes[plane];
+        for (0..sz[1]) |y| for (0..sz[0]) |x| {
+            const v = pl.at(x, y);
+            if (pic.bit_depth == 8) md.update(&.{@intCast(v)}) else md.update(&.{ @truncate(v), @intCast(v >> 8) });
+        };
+    }
+    var sum: [16]u8 = undefined;
+    md.final(&sum);
+    return std.fmt.bytesToHex(sum, .lower);
+}
+
+/// Test-only: the MD5 ffmpeg lists for a fixture's shown frame `n`.
+fn wantMd5(name: []const u8, n: usize) ?[]const u8 {
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("../testdata/vp9/frames.txt"), '\n');
+    while (lines.next()) |l| {
+        var it = std.mem.tokenizeScalar(u8, l, ' ');
+        if (!std.mem.eql(u8, it.next().?, name)) continue;
+        if (std.fmt.parseInt(usize, it.next().?, 10) catch continue != n) continue;
+        return it.next();
+    }
+    return null;
+}
+
+/// Test-only: decodes a fixture's first `limit` shown frames, each checked against ffmpeg's MD5.
+fn expectFixture(name: []const u8, limit: usize) !void {
+    var dm = try fixture(name);
+    defer dm.deinit(testing.allocator);
+    var d: Decoder = .init(testing.allocator);
+    defer d.deinit();
+    var shown: usize = 0;
+    for (dm.packets) |pk| {
+        var buf: [header.max_frames][]const u8 = undefined;
+        for (try header.frames(pk.data, &buf)) |fr| {
+            const pic = try d.decode(fr) orelse continue;
+            const want = wantMd5(name, shown) orelse return error.TestUnexpectedResult;
+            const got = md5Hex(pic);
+            testing.expectEqualStrings(want, &got) catch |e| {
+                std.debug.print("{s} frame {d}\n", .{ name, shown });
+                return e;
+            };
+            shown += 1;
+            if (shown == limit) return;
+        }
+    }
+}
+
+test "#986: key frames decode as ffmpeg decodes them: intra prediction, transforms, the loop filter" {
+    try expectFixture("intra", 4);
+}
+
+test "#986: every fixture's first frame: odd sizes, two tile columns, lossless, segments, 10 bits" {
+    for ([_][]const u8{ "odd", "tiles", "lossless", "segments", "deep", "motion", "altref", "resilient" }) |name| {
+        expectFixture(name, 1) catch |e| {
+            std.debug.print("fixture {s}\n", .{name});
+            return e;
+        };
+    }
+}
