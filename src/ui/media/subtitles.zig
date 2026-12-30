@@ -24,6 +24,7 @@ pub const Error = error{ Malformed, TooLarge, OutOfMemory };
 
 /// What a track may hold before it is cut or refused.
 pub const Limits = struct {
+    /// A file's bytes, or the text a track's packets give together (`fromPackets`).
     max_bytes: usize = 8 << 20,
     max_cues: usize = 1 << 16,
     /// A cue's text, bytes.
@@ -661,6 +662,10 @@ pub const PacketText = enum { srt, webvtt, webvtt_text };
 /// ponytail). One with no duration lasts until the next starts (the last, `default_last_ns`).
 pub fn fromPackets(gpa: std.mem.Allocator, packets: []const Packet, kind: PacketText, limits: Limits) Error!Track {
     if (packets.len > limits.max_cues) return error.TooLarge;
+    // Review of #1083: the text copied, each packet's as cropped below, held to `max_bytes` as a file's is.
+    var total: usize = 0;
+    for (packets) |pk| total +|= @min(pk.data.len, limits.max_text +| 1024);
+    if (total > limits.max_bytes) return error.TooLarge;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -1142,6 +1147,15 @@ test "review of #1083: max_text holds the text as stored, never cutting a refere
     defer w.deinit();
     try testing.expect(w.cues[0].text.len <= 4);
     try testing.expect(std.unicode.utf8ValidateSlice(w.cues[0].text));
+}
+
+test "review of #1083: packets' text past max_bytes refused before it's copied" {
+    const big: [600]u8 = @splat('a');
+    const packets = [_]Packet{ .{ .pts_ns = 0, .duration_ns = 1, .data = &big }, .{ .pts_ns = 1, .duration_ns = 1, .data = &big } };
+    try testing.expectError(error.TooLarge, fromPackets(testing.allocator, &packets, .srt, .{ .max_bytes = 1000 }));
+    var t = try fromPackets(testing.allocator, &packets, .srt, .{ .max_bytes = 1200 });
+    defer t.deinit();
+    try testing.expectEqual(2, t.cues.len);
 }
 
 test "review of #1083: a packet's text cut at max_text never ends in part of a reference, either layout" {
