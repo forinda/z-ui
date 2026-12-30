@@ -540,6 +540,12 @@ test {
     _ = @import("platform/pulse/wire.zig");
     if (@import("builtin").os.tag == .linux) _ = @import("platform/pulse/Client.zig");
     _ = @import("audio/audio.zig");
+    _ = @import("time/windows_zone.zig");
+    _ = @import("platform/win32/dialog.zig");
+    _ = @import("platform/win32/dragdrop.zig");
+    _ = @import("platform/win32/instance.zig");
+    if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/Desktop.zig");
+    if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/ole.zig");
     _ = @import("platform/x11/auth.zig");
     _ = @import("platform/x11/xkb.zig");
     _ = @import("platform/x11/xinput.zig");

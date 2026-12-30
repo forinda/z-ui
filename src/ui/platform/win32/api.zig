@@ -315,6 +315,34 @@ pub extern "kernel32" fn SetEvent(HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn ResetEvent(HANDLE) callconv(.winapi) BOOL;
 /// `CloseHandle` (kernel32).
 pub extern "kernel32" fn CloseHandle(HANDLE) callconv(.winapi) BOOL;
+
+/// #584: a transition's date in `DYNAMIC_TIME_ZONE_INFORMATION` (and `SYSTEMTIME` generally).
+pub const SYSTEMTIME = extern struct {
+    wYear: u16,
+    wMonth: u16,
+    wDayOfWeek: u16,
+    wDay: u16,
+    wHour: u16,
+    wMinute: u16,
+    wSecond: u16,
+    wMilliseconds: u16,
+};
+
+/// #584: the local zone as `GetDynamicTimeZoneInformation` gives it.
+pub const DYNAMIC_TIME_ZONE_INFORMATION = extern struct {
+    Bias: i32,
+    StandardName: [32]u16,
+    StandardDate: SYSTEMTIME,
+    StandardBias: i32,
+    DaylightName: [32]u16,
+    DaylightDate: SYSTEMTIME,
+    DaylightBias: i32,
+    TimeZoneKeyName: [128]u16,
+    DynamicDaylightTimeDisabled: u8,
+};
+/// `GetDynamicTimeZoneInformation`'s failure.
+pub const TIME_ZONE_ID_INVALID: u32 = 0xFFFFFFFF;
+pub extern "kernel32" fn GetDynamicTimeZoneInformation(info: *DYNAMIC_TIME_ZONE_INFORMATION) callconv(.winapi) u32;
 /// `WaitForSingleObject` (kernel32).
 pub extern "kernel32" fn WaitForSingleObject(HANDLE, ms: u32) callconv(.winapi) u32;
 /// `GetTickCount64` (kernel32).
@@ -406,6 +434,8 @@ pub extern "dwmapi" fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: 
 pub const CF_DIB = 8;
 /// `CF_UNICODETEXT`: NUL-ended UTF-16 text.
 pub const CF_UNICODETEXT = 13;
+/// `WM_APP`: the first message an app may use as its own.
+pub const WM_APP = 0x8000;
 /// `GlobalAlloc`: movable memory, what the clipboard takes.
 pub const GMEM_MOVEABLE = 0x0002;
 /// `GlobalAlloc`: zeroed.
@@ -569,6 +599,8 @@ pub const MARGINS = extern struct { cxLeftWidth: i32 = 0, cxRightWidth: i32 = 0,
 pub extern "user32" fn GetSystemMetricsForDpi(index: i32, dpi: u32) callconv(.winapi) i32;
 /// `IsZoomed` (user32): maximized.
 pub extern "user32" fn IsZoomed(hwnd: HWND) callconv(.winapi) BOOL;
+/// `SetForegroundWindow` (user32).
+pub extern "user32" fn SetForegroundWindow(hwnd: HWND) callconv(.winapi) BOOL;
 /// `IsIconic` (user32): minimized.
 pub extern "user32" fn IsIconic(hwnd: HWND) callconv(.winapi) BOOL;
 /// `GetWindowRect` (user32): on the screen, frame and all.

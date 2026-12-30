@@ -53,6 +53,8 @@ const formats = @import("../formats.zig");
 const clipboard = @import("clipboard.zig");
 const decor = @import("decor.zig");
 const popup = @import("popup.zig");
+const ole = @import("ole.zig");
+const Bitmap = @import("../../render/Bitmap.zig");
 const WindowFrame = @import("../frame.zig");
 const DrawRect = @import("../../render/DrawList.zig").Rect;
 
@@ -177,6 +179,23 @@ ime_on: bool = true,
 /// `WM_DWMCOLORIZATIONCOLORCHANGED`): `Ui.run` reads `systemSettings`
 /// again when it moves (#1059).
 system_changes: u32 = 0,
+/// #1057: the window's drop target (null: OLE refused it).
+drop_target: ?*ole.Target = null,
+/// What the app said it takes from the drag over the window (`acceptDrag`).
+accepted: ?ole.Kind = null,
+/// Review of #1057: the app answered (`acceptDrag`) since the drag came in, and what it offered.
+drag_decided: bool = false,
+drag_offers: ole.Offers = .{},
+/// The last point a drag over the window was told at: a motion only when it moves.
+drag_at: ?Event.Point = null,
+/// Drops read, waiting for the app (`dropData`, `takeDrop`).
+drops: [event.max_drops]event.Dropped = undefined,
+/// Which drop each of `drops` is of (one drop read as several kinds has several).
+drop_of: [event.max_drops]u32 = undefined,
+drops_len: usize = 0,
+drops_made: u32 = 0,
+/// The app's drag out, started by the next message turn (`DoDragDrop` is modal: after the frame).
+drag_out: ?struct { data: *ole.Data, ok: u32 } = null,
 
 const class_name = std.unicode.utf8ToUtf16LeStringLiteral("zui.window");
 const popup_class = std.unicode.utf8ToUtf16LeStringLiteral("zui.popup");
@@ -263,6 +282,7 @@ pub fn open(gpa: std.mem.Allocator, title: []const u8, width: i32, height: i32) 
     w.resizeOuter(width, height);
     w.readSize();
     w.imeOff(); // nothing takes text until a frame says so (#72)
+    w.drop_target = ole.register(gpa, hwnd, &dropHook);
     return w;
 }
 
@@ -312,6 +332,11 @@ fn darkTitleBar(w: *Window, dark: bool) void {
 pub fn close(w: *Window) void {
     w.bind();
     w.closePopups();
+    if (w.drop_target) |t| ole.revoke(t);
+    w.drop_target = null;
+    while (w.drops_len > 0) w.takeDrop();
+    if (w.drag_out) |o| o.data.release();
+    w.drag_out = null;
     w.enableParent(); // before it goes, so the parent takes the activation
     if (!w.gone) _ = w32.DestroyWindow(w.hwnd);
     w.gone = true;
@@ -1264,6 +1289,11 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             w.events.push(.{ .preedit = .init("", null) });
             return 0;
         },
+        // #1057 review: the window's own procedure starts the drag out `startDrag` posted.
+        drag_message => {
+            w.runDrag();
+            return 0;
+        },
         w32.WM_CAPTURECHANGED => {
             // Another window took the pointer while buttons were held:
             // their releases go there, so the next press captures again.
@@ -1272,6 +1302,173 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
         },
         else => return null,
     }
+}
+
+/// #1060: another launch handed over: the window comes to the front (that launch let it,
+/// `AllowSetForegroundWindow`), restored if minimized. Tokens are Linux's: unread.
+pub fn activateLaunch(w: *Window, token: []const u8, startup_id: []const u8) Error!void {
+    _ = token;
+    _ = startup_id;
+    if (w32.IsIconic(w.hwnd) != 0) _ = w32.ShowWindow(w.hwnd, w32.SW_RESTORE);
+    _ = w32.SetForegroundWindow(w.hwnd);
+}
+
+/// #1057: the message that starts a drag out, posted by `startDrag` so it runs after the frame.
+const drag_message = w32.WM_APP + 1;
+
+/// What a drag over the window does (`ole.Target`'s hook): events for the app, the effect from what it takes.
+fn dropHook(hwnd: w32.HWND, note: ole.Note) u32 {
+    const at: usize = @bitCast(w32.GetWindowLongPtrW(hwnd, w32.GWLP_USERDATA));
+    if (at == 0) return ole.effect_none;
+    const w: *Window = @ptrFromInt(at);
+    if (w.retired or w.gone) return ole.effect_none;
+    return w.dropNote(note);
+}
+
+fn dropNote(w: *Window, note: ole.Note) u32 {
+    switch (note) {
+        .enter => |e| {
+            w.accepted = null;
+            w.drag_decided = false;
+            w.drag_offers = e.offers;
+            w.drag_at = .{ .x = e.x, .y = e.y };
+            w.events.push(.{ .drag_enter = .{ .x = e.x, .y = e.y, .uris = e.offers.uris, .text = e.offers.text, .png = e.offers.png, .own = e.own } });
+            return if (e.own) ole.effect_copy | ole.effect_move else w.dropEffect();
+        },
+        .over => |o| {
+            const p: Event.Point = .{ .x = o.x, .y = o.y };
+            if (w.drag_at == null or w.drag_at.?.x != p.x or w.drag_at.?.y != p.y) w.events.push(.{ .drag_motion = p });
+            w.drag_at = p;
+            return if (ole.outgoing) ole.effect_copy | ole.effect_move else w.dropEffect();
+        },
+        .leave => {
+            w.drag_at = null;
+            w.events.push(.drag_leave);
+            return ole.effect_none;
+        },
+        .drop => |d| {
+            w.drag_at = null;
+            // The app's own: no data (its windows have it, as on Wayland and X11).
+            if (d.own) {
+                w.events.push(.{ .drop = .{ .x = d.x, .y = d.y } });
+                return ole.effect_copy | ole.effect_move;
+            }
+            // Review: dropped before any frame heard the drag (enter and drop in one turn): read as every kind it
+            // offers, which `Ui` keeps for whichever target takes one (OLE's data is only there during `Drop`).
+            var kinds: [3]ole.Kind = undefined;
+            var n: usize = 0;
+            if (w.drag_decided) {
+                if (w.accepted) |k| {
+                    kinds[0] = k;
+                    n = 1;
+                }
+            } else {
+                for ([_]struct { bool, ole.Kind }{ .{ w.drag_offers.uris, .uris }, .{ w.drag_offers.png, .png }, .{ w.drag_offers.text, .text } }) |o| if (o[0]) {
+                    kinds[n] = o[1];
+                    n += 1;
+                };
+            }
+            var kept: usize = 0;
+            w.drops_made +%= 1;
+            for (kinds[0..n]) |kind| {
+                const data = ole.read(w.gpa, d.data, kind) catch null orelse continue;
+                if (w.drops_len == w.drops.len) w.takeDrop(); // ponytail: the oldest goes, as headless
+                w.drops[w.drops_len] = .{ .kind = switch (kind) {
+                    .uris => "text/uri-list",
+                    .text => "text/plain",
+                    .png => "image/png",
+                }, .data = data };
+                w.drop_of[w.drops_len] = w.drops_made;
+                w.drops_len += 1;
+                kept += 1;
+            }
+            if (kept == 0) {
+                w.events.push(.drag_leave);
+                return ole.effect_none;
+            }
+            w.events.push(.{ .drop = .{ .x = d.x, .y = d.y } });
+            return ole.effect_copy;
+        },
+    }
+}
+
+fn dropEffect(w: *const Window) u32 {
+    return if (w.accepted != null) ole.effect_copy else ole.effect_none;
+}
+
+/// The kind the app takes from the drag over the window (null: none): what a drop is read as, and the effect
+/// shown. A kind zui doesn't read from other apps is none.
+pub fn acceptDrag(w: *Window, kind: ?[]const u8) Error!void {
+    w.drag_decided = true;
+    const k = event.dropKind(kind orelse "");
+    w.accepted = if (std.mem.eql(u8, k, "text/uri-list")) .uris else if (std.mem.eql(u8, k, "text/plain")) .text else if (std.mem.eql(u8, k, "image/png")) .png else null;
+}
+
+/// The oldest drop the app hasn't taken.
+pub fn dropData(w: *const Window) ?event.Dropped {
+    if (w.drops_len == 0) return null;
+    return w.drops[0];
+}
+
+/// Forgets the oldest drop's oldest kind: the app has it.
+pub fn takeDrop(w: *Window) void {
+    if (w.drops_len == 0) return;
+    w.gpa.free(w.drops[0].data);
+    std.mem.copyForwards(event.Dropped, w.drops[0 .. w.drops_len - 1], w.drops[1..w.drops_len]);
+    std.mem.copyForwards(u32, w.drop_of[0 .. w.drops_len - 1], w.drop_of[1..w.drops_len]);
+    w.drops_len -= 1;
+}
+
+/// How many of the waiting entries are the oldest drop's (#1057 review: one read as every kind it offered).
+pub fn dropKinds(w: *const Window) usize {
+    var n: usize = 0;
+    while (n < w.drops_len and w.drop_of[n] == w.drop_of[0]) n += 1;
+    return n;
+}
+
+/// Hands the app's drag to other apps (#1057): `items` its formats, `actions` what they may do. Only while the
+/// left button is held (else false); started once the frame is done (`DoDragDrop`, modal), its end a `drag_end`.
+/// ponytail: no drag picture (`IDragSourceHelper`); the cursor shows the drag.
+pub fn startDrag(w: *Window, items: []const formats.Item, actions: Event.DragActions, icon: ?Bitmap) (Error || formats.Error)!bool {
+    _ = icon;
+    if (w.held & 1 == 0) return false;
+    const data = ole.Data.init(w.gpa, items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidFormat => return error.InvalidFormat,
+    } orelse return false;
+    w.cancelDrag();
+    w.drag_out = .{ .data = data, .ok = ole.allowed(actions.copy, actions.move, actions.ask) };
+    if (w32.PostMessageW(w.hwnd, drag_message, 0, 0) == 0) {
+        w.cancelDrag();
+        return false;
+    }
+    return true;
+}
+
+/// Cancels a drag out not yet started, with no `drag_end` (one under way ends by Escape, in Windows' loop).
+pub fn cancelDrag(w: *Window) void {
+    const o = w.drag_out orelse return;
+    o.data.release();
+    w.drag_out = null;
+}
+
+fn runDrag(w: *Window) void {
+    const o = w.drag_out orelse return;
+    w.drag_out = null;
+    defer o.data.release();
+    // Windows' loop takes the pointer: ours is let go, as a move of the window does.
+    w.held = 0;
+    _ = w32.ReleaseCapture();
+    if (w.pointer_in) {
+        w.pointer_in = false;
+        w.events.push(.pointer_leave);
+    }
+    const end = ole.drag(o.data, o.ok);
+    w.events.push(.{ .drag_end = switch (end) {
+        .cancelled => .cancelled,
+        .copy => .copy,
+        .move => .move,
+    } });
 }
 
 fn button(w: *Window, b: Event.MouseButton, down: bool, lparam: w32.LPARAM) w32.LRESULT {
@@ -1946,4 +2143,28 @@ test "#70: Ui.run draws frames on the window and ends at its close" {
     try testing.expect(app.frames >= 1);
     try testing.expect(w.shown);
     try testing.expect(w.pixels.len > 0 and w.pixels[0] != 0); // drawn
+}
+
+test "#1057 review: dropped before any frame answered, every kind offered is read, so a text-only target gets it" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui drop", 200, 120);
+    defer w.close();
+    const data = (try ole.Data.init(testing.allocator, &.{
+        .{ .mime = "text/plain", .data = "hello" },
+        .{ .mime = "text/uri-list", .data = "file:///C:/a.txt\r\n" },
+    })).?;
+    defer data.release();
+    _ = w.dropNote(.{ .enter = .{ .data = &data.iface, .x = 5, .y = 5, .offers = ole.offers(&data.iface), .own = false } });
+    try testing.expectEqual(ole.effect_copy, w.dropNote(.{ .drop = .{ .data = &data.iface, .x = 5, .y = 5, .own = false } }));
+    try testing.expectEqual(@as(usize, 2), w.dropKinds());
+    try testing.expectEqualStrings("text/uri-list", w.dropData().?.kind);
+    w.takeDrop();
+    try testing.expectEqualStrings("text/plain", w.dropData().?.kind);
+    try testing.expectEqualStrings("hello", w.dropData().?.data);
+    // Once the app answered, only what it took.
+    _ = w.dropNote(.{ .enter = .{ .data = &data.iface, .x = 5, .y = 5, .offers = ole.offers(&data.iface), .own = false } });
+    try w.acceptDrag("text/plain");
+    w.takeDrop();
+    _ = w.dropNote(.{ .drop = .{ .data = &data.iface, .x = 5, .y = 5, .own = false } });
+    try testing.expectEqual(@as(usize, 1), w.drops_len);
 }

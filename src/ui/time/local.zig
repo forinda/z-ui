@@ -30,6 +30,7 @@ const files = @import("../platform/wayland/files.zig");
 const tzif = @import("tzif.zig");
 const zone = @import("zone.zig");
 const Zone = zone.Zone;
+const windows_zone = @import("windows_zone.zig");
 
 const log = std.log.scoped(.time);
 
@@ -63,12 +64,14 @@ pub const Local = struct {
 /// The system's time zone, found from `env`'s `TZ` and `TZDIR` as the
 /// file header says; UTC (logged at info) when it can't be read, and on
 /// systems other than Linux.
-/// ponytail: Linux only; Windows and macOS give UTC until #584 and #585.
+/// On Windows (#584) the zone `GetDynamicTimeZoneInformation` says, named by CLDR's IANA name for its key
+/// (`windows_zone.zig`); `env` unread there. ponytail: macOS gives UTC until #585.
 /// Read once, when called: `Ui.run` follows a change (timedate1 on the
 /// system bus, else `stamp` every few minutes) by calling it again.
 pub fn loadLocal(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, opts: Options) error{OutOfMemory}!Local {
+    if (builtin.os.tag == .windows) return windowsLocal(gpa);
     if (builtin.os.tag != .linux) {
-        log.info("the system's time zone is read on Linux only: UTC", .{});
+        log.info("the system's time zone is read on Linux and Windows only: UTC", .{});
         return .{ .zone = .utc };
     }
     const tz = env.get("TZ") orelse {
@@ -181,6 +184,39 @@ pub fn stamp(path: [:0]const u8) u64 {
         h.update(std.mem.asBytes(&st.ctime));
     } else h.update("missing");
     return h.final();
+}
+
+/// #584: the local zone on Windows: its rule from `GetDynamicTimeZoneInformation`, named by CLDR's IANA name
+/// for its key, else the key itself (copied into `Local.text`). Failing, UTC (logged at info).
+fn windowsLocal(gpa: std.mem.Allocator) error{OutOfMemory}!Local {
+    const api = @import("../platform/win32/api.zig");
+    var dz: api.DYNAMIC_TIME_ZONE_INFORMATION = std.mem.zeroes(api.DYNAMIC_TIME_ZONE_INFORMATION);
+    if (api.GetDynamicTimeZoneInformation(&dz) == api.TIME_ZONE_ID_INVALID) {
+        log.info("Windows gave no time zone: UTC", .{});
+        return .{ .zone = .utc };
+    }
+    var key_buf: [128 * 3]u8 = undefined;
+    const key_units = std.mem.sliceTo(&dz.TimeZoneKeyName, 0);
+    const key = key_buf[0..std.unicode.wtf16LeToWtf8(&key_buf, key_units)];
+    const info: windows_zone.Info = .{
+        .bias = dz.Bias,
+        .standard_bias = dz.StandardBias,
+        .daylight_bias = dz.DaylightBias,
+        .standard_date = timeOf(dz.StandardDate),
+        .daylight_date = timeOf(dz.DaylightDate),
+        .key = key,
+        .dynamic_daylight_disabled = dz.DynamicDaylightTimeDisabled != 0,
+    };
+    const rule = windows_zone.ruleOf(info);
+    if (windows_zone.ianaOf(key)) |name| return .{ .zone = .{ .rule = .{ .posix = rule }, .name = name } };
+    // No IANA name: named as Windows names it, or by its offset when it names it nothing.
+    log.info("Windows' time zone \"{s}\" has no IANA name in CLDR's table", .{key});
+    const text = try gpa.dupe(u8, if (key.len == 0) rule.abbreviation.slice() else key);
+    return .{ .zone = .{ .rule = .{ .posix = rule }, .name = text }, .text = text };
+}
+
+fn timeOf(t: anytype) windows_zone.SystemTime {
+    return .{ .year = t.wYear, .month = t.wMonth, .day_of_week = t.wDayOfWeek, .day = t.wDay, .hour = t.wHour, .minute = t.wMinute, .second = t.wSecond, .milliseconds = t.wMilliseconds };
 }
 
 const testing = std.testing;
