@@ -1,7 +1,7 @@
 //! Regenerates `src/ui/media/vp9/tables.zig` from the VP9 Bitstream & Decoding Process Specification's text
 //! (`pdftotext -layout` of the v0.6 PDF): every array of numbers it writes as `name[ dims ] = { ... }`, page headers
 //! and footers passed over, written flat in the smallest integer type holding its values.
-//! `zig run tools/gen_vp9.zig -- vp9-spec.txt > src/ui/media/vp9/tables.zig`
+//! `zig run tools/gen_vp9.zig -- vp9-spec.txt | zig fmt --stdin > src/ui/media/vp9/tables.zig`
 const std = @import("std");
 
 pub fn main(init: std.process.Init) !void {
