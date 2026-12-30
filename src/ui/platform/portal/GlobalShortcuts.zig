@@ -76,8 +76,15 @@ held: [4]Held = undefined,
 held_len: u8 = 0,
 
 /// A shortcut to bind: its id (an action's name), what it does (shown
-/// by the desktop) and the keys asked for (`trigger`).
-pub const Shortcut = struct { id: []const u8, description: []const u8, trigger: []const u8 };
+/// by the desktop) and the keys asked for (`trigger`); #1062: the key and
+/// modifiers too, as Windows' `RegisterHotKey` takes them (null: none).
+pub const Shortcut = struct {
+    id: []const u8,
+    description: []const u8,
+    trigger: []const u8,
+    key: ?keys.Key = null,
+    mods: keys.Mods = .{},
+};
 
 /// Where the session stands with the portal.
 pub const Phase = enum {

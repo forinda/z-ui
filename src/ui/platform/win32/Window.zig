@@ -37,6 +37,7 @@
 // press on the desktop that takes no focus leaves a menu open; a
 // layered window's whole bitmap goes at each present.
 
+const services = @import("services.zig");
 const Window = @This();
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1087,6 +1088,11 @@ fn anyEvents(w: *const Window) bool {
 fn pump(_: *Window) void {
     var msg: w32.MSG = .{};
     while (w32.PeekMessageW(&msg, null, 0, 0, w32.PM_REMOVE) != 0) {
+        // #1062: a hotkey bound with no window comes to the thread's queue.
+        if (msg.message == services.WM_HOTKEY and msg.hwnd == null) {
+            services.hear(msg.wParam);
+            continue;
+        }
         _ = w32.TranslateMessage(&msg);
         _ = w32.DispatchMessageW(&msg);
     }

@@ -15,8 +15,9 @@
 //! https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew,
 //! https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shopenfolderandselectitems
 //!
-//! ponytail: MIME-only filters left out (Windows filters by pattern); no notifications, tray, keyring, printing,
-//! colour picking or global shortcuts here yet (#1061, #1062, #1063: `NoPortal`); a dialog's thread is never joined.
+//! ponytail: MIME-only filters left out (Windows filters by pattern); no notifications, tray, printing or
+//! colour picking here yet (#1061, #1063: `NoPortal`); the keyring, keeping awake and global shortcuts are
+//! `services.zig`'s (#1062); a dialog's thread is never joined.
 
 const std = @import("std");
 const Waker = @import("../../core/wake.zig");
@@ -31,6 +32,8 @@ const screenshot = @import("../portal/screenshot.zig");
 const tray_ = @import("../../core/tray.zig");
 const dialog = @import("dialog.zig");
 const instance = @import("instance.zig");
+const services = @import("services.zig");
+const Inhibit = @import("../portal/inhibit.zig").Inhibit;
 
 const log = std.log.scoped(.win32);
 
@@ -53,7 +56,10 @@ picked: std.ArrayList(screenshot.Picked) = .empty,
 pick_color_news: bool = false,
 prepared: std.ArrayList(print_portal.Prepared) = .empty,
 printed: std.ArrayList(print_portal.Printed) = .empty,
-shortcuts: struct { activated: std.ArrayList(void) = .empty, news: bool = false } = .{},
+/// #1062: system-wide shortcuts, as hotkeys on the frame's thread.
+shortcuts: services.Hotkeys,
+/// #1062: what the frame's thread last told Windows it holds off (`keepAwake`).
+awake: u32 = 0,
 tray: struct {
     events: std.ArrayList(tray_.Event) = .empty,
     pub fn clearEvents(_: *@This()) void {}
@@ -61,13 +67,8 @@ tray: struct {
         return false;
     }
 } = .{},
-keyring: struct {
-    answers: std.ArrayList(secrets.Answer) = .empty,
-    pub fn takeAnswers(_: *@This(), _: std.mem.Allocator) error{OutOfMemory}![]const secrets.Answer {
-        return &.{};
-    }
-    pub fn wipeHanded(_: *@This()) void {}
-} = .{},
+/// #1062: Credential Manager.
+keyring: services.Keyring,
 
 /// An answer a thread finished, waiting for `poll`. Its paths are `Shared.gpa`'s.
 const Done = union(enum) { opened: open_uri.Opened, chosen: file_chooser.Chosen };
@@ -149,12 +150,15 @@ pub fn open(gpa: std.mem.Allocator, waker: *Waker) error{OutOfMemory}!Desktop {
 pub fn openWith(gpa: std.mem.Allocator, shared_gpa: std.mem.Allocator, waker: *Waker) error{OutOfMemory}!Desktop {
     const s = try shared_gpa.create(Shared);
     s.* = .{ .gpa = shared_gpa, .waker = waker };
-    return .{ .gpa = gpa, .shared = s };
+    return .{ .gpa = gpa, .shared = s, .shortcuts = .{ .gpa = gpa }, .keyring = .{ .gpa = gpa } };
 }
 
 /// Lets go of everything: the server stopped, answers not taken freed; dialogs still open answer nobody.
 pub fn deinit(d: *Desktop) void {
     if (d.server) |s| s.stop();
+    d.keyring.deinit();
+    d.shortcuts.deinit();
+    services.keepAwake(&d.awake, .{}); // let go
     d.clearActivations();
     d.activations.deinit(d.gpa);
     d.activation_arena.promote(d.gpa).deinit();
@@ -187,6 +191,7 @@ pub fn poll(d: *Desktop, _: *settings.System) error{OutOfMemory}!bool {
         .opened => |o| d.opened.appendAssumeCapacity(o),
     };
     s.done.clearRetainingCapacity();
+    _ = try d.shortcuts.take();
     if (d.server) |srv| {
         const got = try srv.take(d.gpa);
         defer {
@@ -314,7 +319,7 @@ pub fn clearPrints(_: *Desktop) void {}
 pub fn wantsWrite(_: *const Desktop) bool {
     return false;
 }
-/// No global shortcuts on Windows yet: nothing to wait for.
+/// Hotkeys come as messages: nothing to wait for.
 pub fn shortcutsWaitMs(_: *const Desktop) ?i32 {
     return null;
 }
@@ -326,17 +331,34 @@ pub fn notify(_: *Desktop, _: notification.Notification) notification.Error!void
 pub fn withdraw(_: *Desktop, _: []const u8) notification.Error!void {
     return error.NoPortal;
 }
-/// No keyring on Windows yet (#1063): `NoKeyring`.
-pub fn storeSecret(_: *Desktop, _: secrets.Key, _: []const u8, _: []const u8) secrets.StartError!u32 {
-    return error.NoKeyring;
+/// #1062: a secret kept in Credential Manager (`services.Keyring`), answered in the next frame's `secrets`.
+pub fn storeSecret(d: *Desktop, key: secrets.Key, secret: []const u8, label: []const u8) secrets.StartError!u32 {
+    return d.keyringOp(.store, key, label, secret);
 }
-/// No keyring on Windows yet (#1063): `NoKeyring`.
-pub fn lookUpSecret(_: *Desktop, _: secrets.Key) secrets.StartError!u32 {
-    return error.NoKeyring;
+/// #1062: a secret looked up in Credential Manager.
+pub fn lookUpSecret(d: *Desktop, key: secrets.Key) secrets.StartError!u32 {
+    return d.keyringOp(.look_up, key, "", "");
 }
-/// No keyring on Windows yet (#1063): `NoKeyring`.
-pub fn deleteSecret(_: *Desktop, _: secrets.Key) secrets.StartError!u32 {
-    return error.NoKeyring;
+/// #1062: a secret deleted from Credential Manager.
+pub fn deleteSecret(d: *Desktop, key: secrets.Key) secrets.StartError!u32 {
+    return d.keyringOp(.delete, key, "", "");
+}
+
+fn keyringOp(d: *Desktop, op: secrets.Op, key: secrets.Key, label: []const u8, bytes: []const u8) secrets.StartError!u32 {
+    const n = d.next_id;
+    try d.keyring.run(n, op, key, label, bytes);
+    d.next_id += 1;
+    return n;
+}
+
+/// #1062: what the app's frames hold off, through `SetThreadExecutionState` on this (the frame's) thread.
+pub fn inhibit(d: *Desktop, what: Inhibit, _: []const u8) error{OutOfMemory}!void {
+    services.keepAwake(&d.awake, what);
+}
+
+/// #1062: the shortcuts bound system wide (`RegisterHotKey`).
+pub fn setShortcuts(d: *Desktop, list: []const services.Shortcut) error{OutOfMemory}!void {
+    try d.shortcuts.set(list);
 }
 /// No eyedropper on Windows yet: `NoPortal`.
 pub fn pickColor(_: *Desktop) error{ OutOfMemory, NoPortal }!u32 {

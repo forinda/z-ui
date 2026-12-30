@@ -3723,8 +3723,8 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     // The tray shows what the main window's frames ask (`Frame.tray`).
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) {
         try ui.syncTray(d, &f);
-        try syncShortcuts(d, &f);
     };
+    if (builtin.os.tag == .linux or builtin.os.tag == .windows) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) try syncShortcuts(d, &f);
     // The window's frame goes over the app's, taking presses first.
     f.scale = scale;
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
@@ -3812,7 +3812,7 @@ fn notePortals(d: *DebugServer, window: u32, opened: []const Opened, chosen: []c
 /// The window being built has its own in `ui`, every other open one in
 /// its `PerWindow` (the main one's too, while another's is in `ui`).
 fn syncAwake(ui: *Ui) error{OutOfMemory}!void {
-    if (builtin.os.tag != .linux) return;
+    if (builtin.os.tag != .linux and builtin.os.tag != .windows) return;
     const d = if (ui.desktop) |*d| d else return;
     var what = ui.keep_awake;
     var reason = ui.awake_reason;
@@ -3973,10 +3973,11 @@ fn syncOutputs(ui: *Ui, window: anytype, f: *const Frame) !void {
 /// Sends the desktop the shortcuts frame `f` asked to bind
 /// (`Frame.globalShortcuts`): each action with a shortcut, by name.
 fn syncShortcuts(d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
-    const Shortcut = @import("../platform/portal/GlobalShortcuts.zig").Shortcut;
+    // Windows' own type: the portal's would bring its Linux tests there.
+    const Shortcut = if (builtin.os.tag == .windows) @import("../platform/win32/services.zig").Shortcut else @import("../platform/portal/GlobalShortcuts.zig").Shortcut;
     var list: std.ArrayList(Shortcut) = .empty;
     for (f.global_ask) |a| if (a.shortcut) |s| {
-        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}) });
+        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}), .key = s.key, .mods = s.mods });
     };
     try d.setShortcuts(list.items);
 }
@@ -5966,7 +5967,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         d.clearActivations();
         tray_events = try arena.dupe(TrayEvent, d.tray.events.items);
         d.tray.clearEvents();
-        if (builtin.os.tag == .linux) {
+        if (builtin.os.tag == .linux or builtin.os.tag == .windows) {
             const names = try arena.alloc([]const u8, d.shortcuts.activated.items.len);
             for (names, d.shortcuts.activated.items) |*name, *p| name.* = try arena.dupe(u8, p.id());
             global_shortcuts = names;
