@@ -49,8 +49,9 @@ const DebugServer = @import("../debug/Server.zig");
 const Values = @import("../debug/Values.zig");
 const Methods = @import("../debug/Methods.zig");
 const DebugEvents = @import("../debug/events.zig");
-/// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
-/// and NSAccessibility: #331, #332), and Linux's isn't compiled.
+/// The AT-SPI bridge on Linux; Windows' windows have their own UI
+/// Automation provider (#331, `win32/uia_provider.zig`); macOS none yet
+/// (#332). Linux's isn't compiled elsewhere.
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
     pub const retry_ms = 10;
 };

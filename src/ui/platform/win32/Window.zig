@@ -2296,7 +2296,6 @@ test "#331: a UI Automation client on another thread reads the window's tree and
                 const el = while (child) |ch| {
                     var ty: i32 = 0;
                     _ = m(*const fn (*anyopaque, *i32) callconv(.winapi) Hr, ch, 21)(ch, &ty);
-                    std.debug.print("UI Automation child: control type {d}\n", .{ty});
                     if (ty == 50000) break ch;
                     var next: ?*anyopaque = null;
                     _ = m(*const fn (*anyopaque, *anyopaque, *?*anyopaque) callconv(.winapi) Hr, walker.?, 6)(walker.?, ch, &next);
