@@ -199,6 +199,11 @@ pub const Decoder = struct {
             .above_nonzero = .{ d.above[0 .. sb * 16], d.above[sb * 16 ..][0 .. sb * 16], d.above[2 * sb * 16 ..][0 .. sb * 16] },
             .above_partition = d.above[3 * sb * 16 ..][0 .. sb * 8],
             .above_seg_pred = d.above[3 * sb * 16 + sb * 8 ..],
+            .prev_mi = if (h.use_prev_frame_mvs) d.prev_mi else null,
+        };
+        if (!h.isIntra()) for (h.ref_frame_idx, 1..) |slot, i| {
+            const r = &d.pool[d.slots[slot] orelse return error.Malformed].pic;
+            f.refs[i] = .{ .planes = r.planes, .width = r.width, .height = r.height };
         };
         try tile.decodeTiles(&f, rest[h.header_size..]);
         loopfilter.apply(d.pool[k].pic.planes, d.mi, d.mi_size[0], d.mi_size[1], h);
@@ -323,4 +328,18 @@ test "#986: a frame past max_pixels (its superblocks whole) is refused before an
     var fits: Decoder = .init(testing.allocator, 64 * 64);
     defer fits.deinit();
     _ = try fits.decode(fr);
+}
+
+test "#986: inter frames decode as ffmpeg decodes them: motion vectors, eight-tap filters, adaptation" {
+    try expectFixture("motion", std.math.maxInt(usize));
+    try expectFixture("odd", std.math.maxInt(usize));
+}
+
+test "#986: hidden alt-refs in superframes, compound prediction, error resilience, segments, tiles, 10 bits" {
+    for ([_][]const u8{ "altref", "resilient", "segments", "tiles", "lossless", "deep" }) |name| {
+        expectFixture(name, std.math.maxInt(usize)) catch |e| {
+            std.debug.print("fixture {s}\n", .{name});
+            return e;
+        };
+    }
 }

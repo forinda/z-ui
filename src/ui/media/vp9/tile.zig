@@ -18,6 +18,8 @@ const header = @import("header.zig");
 const probs = @import("probs.zig");
 const intra = @import("intra.zig");
 const transform = @import("transform.zig");
+const intermode = @import("intermode.zig");
+const inter = @import("inter.zig");
 const Bools = @import("../vp8.zig").Bools;
 
 pub const Error = error{ Malformed, Unsupported };
@@ -49,7 +51,7 @@ pub const zeromv = 12;
 pub const newmv = 13;
 
 /// A motion vector in eighth samples: row, column.
-pub const Mv = [2]i16;
+pub const Mv = [2]i32;
 
 /// What one 8×8 of the frame holds once its block is decoded (§6.4.4's arrays).
 pub const ModeInfo = struct {
@@ -153,6 +155,13 @@ const row_scan_16x16 = wide(tables.row_scan_16x16);
 const col_scan_16x16 = wide(tables.col_scan_16x16);
 const default_scan_16x16 = wide(tables.default_scan_16x16);
 
+/// A reference frame as inter prediction reads it.
+pub const Reference = struct {
+    planes: [3]intra.Plane,
+    width: u16,
+    height: u16,
+};
+
 /// One frame as its tiles decode it.
 pub const Frame = struct {
     h: *const header.Header,
@@ -170,8 +179,12 @@ pub const Frame = struct {
     above_nonzero: [3][]u8,
     above_partition: []u8,
     above_seg_pred: []u8,
+    /// The last frame's blocks when the header uses its motion vectors (§7.2's UsePrevFrameMvs), else null.
+    prev_mi: ?[]const ModeInfo = null,
+    /// The reference frames by `ref_frame` (LAST, GOLDEN, ALTREF at 1..3).
+    refs: [4]?Reference = @splat(null),
 
-    fn miAt(f: *Frame, r: u32, c: u32) *ModeInfo {
+    pub fn miAt(f: *Frame, r: u32, c: u32) *ModeInfo {
         return &f.mi[r * f.mi_cols + c];
     }
 };
@@ -218,7 +231,7 @@ fn tileOffset(n: u32, mis: u32, log2: u3) u32 {
     return @min(offset, mis);
 }
 
-const Tile = struct {
+pub const Tile = struct {
     f: *Frame,
     b: Bools,
     row_start: u32,
@@ -240,6 +253,19 @@ const Tile = struct {
     coefs: [1024]i32 = undefined,
     token_cache: [1024]u8 = undefined,
     dequant: [1024]i64 = undefined,
+    // Inter blocks (§6.4.11–§6.5).
+    left_ref: [2]i8 = .{ ref_intra, ref_none },
+    above_ref: [2]i8 = .{ ref_intra, ref_none },
+    block_mvs: [2][4]Mv = @splat(@splat(.{ 0, 0 })),
+    mv: [2]Mv = @splat(.{ 0, 0 }),
+    mode_context: [4]u8 = @splat(0),
+    nearest_mv: [2]Mv = @splat(.{ 0, 0 }),
+    near_mv: [2]Mv = @splat(.{ 0, 0 }),
+    best_mv: [2]Mv = @splat(.{ 0, 0 }),
+    ref_list_mv: [2]Mv = @splat(.{ 0, 0 }),
+    ref_mv_count: usize = 0,
+    pred: [2][64 * 64]u16 = undefined,
+    inter_tmp: [inter.max_rows * 64]u16 = undefined,
 
     fn decode(t: *Tile) Error!void {
         var r = t.row_start;
@@ -256,11 +282,11 @@ const Tile = struct {
         }
     }
 
-    fn bit(t: *Tile, prob: u8) bool {
+    pub fn bit(t: *Tile, prob: u8) bool {
         return t.b.get(prob);
     }
 
-    fn tree(t: *Tile, comptime tr: []const i8, p: []const u8) u8 {
+    pub fn tree(t: *Tile, comptime tr: []const i8, p: []const u8) u8 {
         var n: i8 = 0;
         while (true) {
             n = tr[@as(usize, @intCast(n)) + @intFromBool(t.bit(p[@as(usize, @intCast(n)) >> 1]))];
@@ -332,7 +358,7 @@ const Tile = struct {
         t.avail_u = r > 0;
         t.avail_l = c > t.col_start;
         t.m = .{ .size = subsize };
-        if (f.h.isIntra()) try t.intraFrameModeInfo() else return error.Unsupported;
+        if (f.h.isIntra()) try t.intraFrameModeInfo() else try intermode.modeInfo(t);
         const total = try t.residual();
         if (t.is_inter and subsize >= block_8x8 and total == 0) t.m.skip = true;
         const bh = @min(tables.num_8x8_blocks_high_lookup[subsize], f.mi_rows - r);
@@ -342,7 +368,7 @@ const Tile = struct {
         };
     }
 
-    fn segFeature(t: *const Tile, feature: usize) bool {
+    pub fn segFeature(t: *const Tile, feature: usize) bool {
         const s = &t.f.h.segmentation;
         return s.enabled and s.feature_enabled[t.m.segment_id][feature];
     }
@@ -388,7 +414,7 @@ const Tile = struct {
     }
 
     /// §6.4.8.
-    fn readSkip(t: *Tile) void {
+    pub fn readSkip(t: *Tile) void {
         if (t.segFeature(3)) {
             t.m.skip = true;
             return;
@@ -402,7 +428,7 @@ const Tile = struct {
     }
 
     /// §6.4.10.
-    fn readTxSize(t: *Tile, allow_select: bool) void {
+    pub fn readTxSize(t: *Tile, allow_select: bool) void {
         const f = t.f;
         const max = max_txsize_lookup[t.m.size];
         if (allow_select and f.c.tx_mode == .select and t.m.size >= block_8x8) {
@@ -473,6 +499,15 @@ const Tile = struct {
             const base_y = (t.mi_row * 8) >> sy;
             const max_x = (f.mi_cols * 8) >> sx;
             const max_y = (f.mi_rows * 8) >> sy;
+            if (t.is_inter) {
+                if (t.m.size < block_8x8) {
+                    for (0..h4) |yy| for (0..w4) |xx| {
+                        const y4: u32 = @intCast(yy);
+                        const x4: u32 = @intCast(xx);
+                        try intermode.predict(t, plane, base_x + 4 * x4, base_y + 4 * y4, 4, 4, y4 * w4 + x4);
+                    };
+                } else try intermode.predict(t, plane, base_x, base_y, w4 * 4, h4 * 4, 0);
+            }
             var idx: usize = 0;
             var y: u32 = 0;
             while (y < h4) : (y += step) {
