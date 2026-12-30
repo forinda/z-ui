@@ -124,10 +124,17 @@ fn coefficients(matrix: u8) [2]f32 {
 /// says, as libavif reads it; YCgCo, ICtCp and chromaticity-derived
 /// matrices as BT.601.
 pub fn toPixels(gpa: std.mem.Allocator, pic: *const Picture, colour: Colour) ![]u32 {
-    const w = pic.width[0];
-    const h = pic.height[0];
-    const out = try gpa.alloc(u32, w * h);
-    errdefer comptime unreachable;
+    const out = try gpa.alloc(u32, pic.width[0] * pic.height[0]);
+    toPixelsInto(pic, colour, out, pic.width[0], pic.height[0]);
+    return out;
+}
+
+/// `toPixels` into a `w` × `h` image of the caller's (#986: a video frame): the picture at its top left, cut
+/// or black around it.
+pub fn toPixelsInto(pic: *const Picture, colour: Colour, out: []u32, out_w: usize, out_h: usize) void {
+    if (pic.width[0] != out_w or pic.height[0] != out_h) @memset(out[0 .. out_w * out_h], 0xff000000);
+    const w = @min(pic.width[0], out_w);
+    const h = @min(pic.height[0], out_h);
     const max: f32 = @floatFromInt((@as(u32, 1) << pic.bit_depth) - 1);
     const scale: f32 = @floatFromInt(@as(u32, 1) << (pic.bit_depth - 8));
     const ys: [2]f32 = if (colour.full_range) .{ 0, max } else .{ 16 * scale, 219 * scale };
@@ -156,9 +163,8 @@ pub fn toPixels(gpa: std.mem.Allocator, pic: *const Picture, colour: Colour) ![]
             const b: u32 = @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
             px |= b << @intCast(16 - 8 * i);
         }
-        out[y * w + x] = px;
+        out[y * out_w + x] = px;
     };
-    return out;
 }
 
 /// Plane `p`'s sample under luma (x, y), filtered: along each subsampled

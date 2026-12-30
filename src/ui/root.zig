@@ -318,6 +318,8 @@ pub const media = struct {
     pub const ogg = @import("media/ogg.zig");
     /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
     pub const vp8 = @import("media/vp8.zig");
+    /// #986: VP9 frames (`vp9.Decoder`), WebM's and MP4's VP9 videos.
+    pub const vp9 = @import("media/vp9/vp9.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
     /// JPEG and PDF images' embedded profiles go through.
     pub const icc = @import("media/icc.zig");
@@ -677,6 +679,17 @@ test {
     _ = @import("media/jpeg2000/tier2.zig");
     _ = @import("media/jpeg2000/tier1.zig");
     _ = @import("media/jpeg2000/dwt.zig");
+    _ = @import("media/vp9/header.zig");
+    _ = @import("media/vp9/probs.zig");
+    _ = @import("media/vp9/transform.zig");
+    _ = @import("media/vp9/intra.zig");
+    _ = @import("media/vp9/tile.zig");
+    _ = @import("media/vp9/loopfilter.zig");
+    _ = @import("media/vp9/adapt.zig");
+    _ = @import("media/vp9/decode.zig");
+    _ = @import("media/vp9/inter.zig");
+    _ = @import("media/vp9/intermode.zig");
+    _ = @import("media/vp9/vp9.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/action.zig");
     _ = @import("core/theme.zig");

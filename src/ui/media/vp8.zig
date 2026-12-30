@@ -150,7 +150,8 @@ pub const Bools = struct {
         return one;
     }
 
-    fn uint(b: *Bools, n: u5) u32 {
+    /// An `n`-bit literal, most significant first, each at probability 128 (VP9's L(n)).
+    pub fn uint(b: *Bools, n: u5) u32 {
         var z: u32 = 0;
         var i = n;
         while (i > 0) {
