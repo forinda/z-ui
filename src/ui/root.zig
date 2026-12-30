@@ -303,6 +303,14 @@ pub const media = struct {
     pub const jxl = @import("media/jxl/jxl.zig");
     /// WebP files, lossy and lossless, still or animated.
     pub const webp = @import("media/webp.zig");
+    /// #982: video files: `Video` (tracks, poster, packets), `video.Player` (playback); #985: VP8 in WebM and
+    /// Matroska.
+    pub const video = @import("media/video.zig");
+    pub const Video = video.Video;
+    /// #984: Matroska and WebM files' tracks and packets.
+    pub const mkv = @import("media/mkv.zig");
+    /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
+    pub const vp8 = @import("media/vp8.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
     /// JPEG and PDF images' embedded profiles go through.
     pub const icc = @import("media/icc.zig");
@@ -629,6 +637,7 @@ test {
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
     _ = @import("media/vp8.zig");
+    _ = @import("media/vp8_inter.zig");
     _ = @import("media/xml.zig");
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");

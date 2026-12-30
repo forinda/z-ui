@@ -839,8 +839,10 @@ test "#982: a video loaded: its kind, size and poster; refused in a picture dial
     try testing.expectError(error.TooLarge, load(gpa, bytes, .{ .max_pixels = 9 }));
 }
 
-test "#984: WebM and Matroska known by their DocType; their VP8 Unsupported until it decodes" {
+test "#984: WebM and Matroska known by their DocType; #985: a WebM's VP8 loaded as a video" {
     try testing.expectEqual(Kind.webm, sniff(@embedFile("testdata/mkv/vp8_opus.webm")).?);
     try testing.expectEqual(Kind.matroska, sniff(@embedFile("testdata/mkv/srt.mkv")).?);
-    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/mkv/vp8_opus.webm"), .{}));
+    var m = try load(testing.allocator, @embedFile("testdata/mkv/vp8_opus.webm"), .{});
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(Media.Size{ .w = 64, .h = 48 }, m.size());
 }
