@@ -317,6 +317,7 @@ fn flacBlock(p: []const u8) ?i64 {
         2...5 => @as(i64, 576) << @intCast(code - 2),
         6, 7 => blk: {
             // After the frame or sample number, UTF-8 coded: its first byte says how long it is.
+            if (p.len < 5) break :blk null;
             const lead = p[4];
             const n: usize = if (lead < 0x80) 1 else if (lead >= 0xfe) 7 else @clz(~lead);
             const at = 4 + n;
@@ -531,6 +532,39 @@ test "#990: pages lost or damaged: a bad CRC passed over, the packets it cut dro
     try testing.expectError(error.Unsupported, parse(testing.allocator, "RIFF....WAVE", .{}));
 }
 
+test "#990: byte flips past the CRC: each page's checksum worked out again, so the flipped bytes are read" {
+    const gpa = testing.allocator;
+    inline for (.{ "opus.opus", "flac.ogg", "theora_vorbis.ogg" }) |name| {
+        const bytes = @embedFile("testdata/ogg/" ++ name);
+        const copy = try gpa.dupe(u8, bytes);
+        defer gpa.free(copy);
+        for (0..copy.len) |k| for ([_]u8{ 0x01, 0x10, 0x80, 0xff }) |m| {
+            copy[k] ^= m;
+            // Every page's CRC made right again for the bytes as they are now.
+            var at: usize = 0;
+            while (at + 27 <= copy.len and std.mem.eql(u8, copy[at..][0..4], "OggS")) {
+                const n: usize = copy[at + 26];
+                if (at + 27 + n > copy.len) break;
+                var size: usize = 0;
+                for (copy[at + 27 ..][0..n]) |l| size += l;
+                const end = at + 27 + n + size;
+                if (end > copy.len) break;
+                @memset(copy[at + 22 ..][0..4], 0);
+                var c = crc.init();
+                c.update(copy[at..end]);
+                std.mem.writeInt(u32, copy[at + 22 ..][0..4], c.final(), .little);
+                at = end;
+            }
+            if (parse(gpa, copy, .{})) |dd| {
+                var d = dd;
+                for (d.packets) |p| _ = p.data.len;
+                d.deinit();
+            } else |_| {}
+            @memcpy(copy, bytes);
+        };
+    }
+}
+
 test "#990: hostile files: every prefix and byte flip of each fixture, and out of memory" {
     const gpa = testing.allocator;
     inline for (.{ "opus.opus", "vorbis.ogg", "flac.ogg", "theora_vorbis.ogg", "chained.opus" }) |name| {
@@ -681,6 +715,9 @@ test "#990: FLAC block sizes by code; Opus code 2; sniffing wants a stream's fir
     try testing.expectEqual(@as(?i64, 1000), flacBlock(&.{ 0xff, 0xf9, 0x70, 0, 0xc3, 0x80, 0x03, 0xe7 }));
     try testing.expectEqual(@as(?i64, null), flacBlock(&.{ 0xff, 0xf9, 0x70, 0, 0xc3, 0x80, 0x03 }));
     try testing.expectEqual(@as(?i64, null), flacBlock(&.{ 0xff, 0xf8, 0x00, 0, 0 }));
+    // Cut before the coded number: none, never a read past the packet.
+    try testing.expectEqual(@as(?i64, null), flacBlock(&.{ 0xff, 0xf8, 0x60, 0 }));
+    try testing.expectEqual(@as(?i64, null), flacBlock(&.{ 0xff, 0xf8, 0x70, 0 }));
     try testing.expectEqual(@as(?i64, null), flacBlock(&.{ 0xff, 0xf0, 0x10, 0, 0 }));
     try testing.expectEqual(@as(i64, 1920), opusSamples(&.{(31 << 3) | 2}));
     var out: std.ArrayList(u8) = .empty;
