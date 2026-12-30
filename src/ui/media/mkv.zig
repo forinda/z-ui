@@ -401,15 +401,18 @@ const Parser = struct {
             if (t.number == number) break t;
         } else return; // a block of a track not listed: skipped
         if (t.encoded) return;
+        // Review of #984: a timestamp and a scale each up to 2^64 overflow even an i128 when multiplied.
         const ticks: i128 = @as(i128, cluster_ts) + rel;
-        const ns: i128 = ticks * p.scale - t.codec_delay_ns;
-        if (ns > std.math.maxInt(i64) or ns < std.math.minInt(i64)) return error.Malformed;
+        const scaled = std.math.mul(i128, ticks, p.scale) catch return error.Malformed;
+        const ns = std.math.cast(i64, scaled - t.codec_delay_ns) orelse return error.Malformed;
         const key = keyframe orelse (flags & 0x80 != 0);
         const lacing: u2 = @intCast(flags >> 1 & 3);
         const rest = b[r.at..];
-        if (lacing == 0) return p.add(.{ .track = number, .pts_ns = @intCast(ns), .keyframe = key, .data = rest });
+        if (lacing == 0) return p.add(.{ .track = number, .pts_ns = ns, .keyframe = key, .data = rest });
         if (rest.len < 1) return error.Malformed;
         const n = @as(usize, rest[0]) + 1;
+        // Review of #984: one frame laced has no sizes; it's the rest.
+        if (n == 1) return p.add(.{ .track = number, .pts_ns = ns, .keyframe = key, .data = rest[1..] });
         var sizes: [256]usize = undefined;
         var lr: Reader = .{ .bytes = rest, .at = 1 };
         switch (lacing) {
@@ -430,8 +433,7 @@ const Parser = struct {
                     const d = try lr.vint(false);
                     const bias: i64 = (@as(i64, 1) << @intCast(7 * @as(u6, d.len) - 1)) - 1;
                     const v = @as(i64, @intCast(d.value)) - bias + @as(i64, @intCast(sizes[k]));
-                    if (v < 0) return error.Malformed;
-                    s.* = @intCast(v);
+                    s.* = std.math.cast(usize, v) orelse return error.Malformed;
                 }
             },
             2 => { // fixed: the rest in equal parts
@@ -444,10 +446,10 @@ const Parser = struct {
         var at = lr.at;
         for (sizes[0 .. n - 1]) |s| {
             if (rest.len - at < s) return error.Malformed;
-            try p.add(.{ .track = number, .pts_ns = @intCast(ns), .keyframe = key, .data = rest[at..][0..s] });
+            try p.add(.{ .track = number, .pts_ns = ns, .keyframe = key, .data = rest[at..][0..s] });
             at += s;
         }
-        try p.add(.{ .track = number, .pts_ns = @intCast(ns), .keyframe = key, .data = rest[at..] });
+        try p.add(.{ .track = number, .pts_ns = ns, .keyframe = key, .data = rest[at..] });
     }
 
     fn add(p: *Parser, pk: Packet) Error!void {
@@ -700,4 +702,41 @@ test "#984: unknown sizes end at the next cluster; a BlockGroup's reference; ano
         try testing.expectEqual(w.key, pk.keyframe);
         try testing.expectEqual(w.c, pk.data[0]);
     }
+}
+
+test "#984 review: a lace of one frame, a timestamp and scale past what nanoseconds hold, refused or read, never a panic" {
+    const gpa = testing.allocator;
+    // EBML and Xiph lacing of a single frame (count byte 0): the frame is the rest.
+    for ([_]u8{ 0b110, 0b010, 0b100 }) |lacing| {
+        const bytes = try lacedFile(gpa, &.{ 0x81, 0, 0, 0x80 | lacing, 0, 'a', 'b' });
+        defer gpa.free(bytes);
+        var d = try parse(gpa, bytes, .{});
+        defer d.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), d.packets.len);
+        try testing.expectEqualStrings("ab", d.packets[0].data);
+    }
+    // TimestampScale and the cluster's Timestamp both all ones: far past i64.
+    var info: std.ArrayList(u8) = .empty;
+    defer info.deinit(gpa);
+    try el(gpa, &info, id.timestamp_scale, &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF });
+    var cluster: std.ArrayList(u8) = .empty;
+    defer cluster.deinit(gpa);
+    try el(gpa, &cluster, id.timestamp, &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF });
+    try el(gpa, &cluster, id.simple_block, &.{ 0x81, 0x7F, 0xFF, 0x80, 'x' });
+    var tracks: std.ArrayList(u8) = .empty;
+    defer tracks.deinit(gpa);
+    var entry: std.ArrayList(u8) = .empty;
+    defer entry.deinit(gpa);
+    try el(gpa, &entry, id.track_number, &.{1});
+    try el(gpa, &tracks, id.track_entry, entry.items);
+    var seg: std.ArrayList(u8) = .empty;
+    defer seg.deinit(gpa);
+    try el(gpa, &seg, id.info, info.items);
+    try el(gpa, &seg, id.tracks, tracks.items);
+    try el(gpa, &seg, id.cluster, cluster.items);
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    try el(gpa, &file, id.ebml, &.{ 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm' });
+    try el(gpa, &file, id.segment, seg.items);
+    try testing.expectError(error.Malformed, parse(gpa, file.items, .{}));
 }
