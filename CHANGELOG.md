@@ -10,6 +10,35 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-30
+
+### Added
+
+- **media:** zui.media.vp9 exported; a two-tile frame's every prefix tested ([#986](https://github.com/forinda/z-ui/pull/986))
+- **media:** VP9 videos play: media.Video decodes WebM's V_VP9 and MP4's vp09 ([#986](https://github.com/forinda/z-ui/pull/986))
+- **media:** VP9 inter frames: motion vector prediction, eight-tap and compound prediction ([#986](https://github.com/forinda/z-ui/pull/986))
+- **media:** VP9 key frames decoded: tiles, intra prediction, inverse transforms, the loop filter ([#986](https://github.com/forinda/z-ui/pull/986))
+- **media:** VP9 frame contexts and the compressed header's probability updates ([#986](https://github.com/forinda/z-ui/pull/986))
+- **media:** VP9 superframes and uncompressed headers, the state carried between frames ([#986](https://github.com/forinda/z-ui/pull/986))
+- **media:** VP9's tables generated from its specification ([#986](https://github.com/forinda/z-ui/pull/986))
+- **media:** WebM and Matroska read: tracks, clusters, blocks, lacing, live streams ([#1084](https://github.com/forinda/z-ui/pull/1084))
+- **media:** VP8 videos play (#985) ([#1085](https://github.com/forinda/z-ui/pull/1085))
+- **media:** MP4 and QuickTime files read: tracks, sample tables, fragments, edit lists ([#1086](https://github.com/forinda/z-ui/pull/1086))
+- **media:** subtitles and captions: WebVTT, SubRip and Matroska text tracks, drawn over a video ([#1087](https://github.com/forinda/z-ui/pull/1087))
+- **widgets:** a video player: the poster, then frames by the clock, controls, keys and captions ([#1088](https://github.com/forinda/z-ui/pull/1088))
+- **media:** Ogg files read: pages, streams and packets, Opus, Vorbis, FLAC and Theora headers ([#1089](https://github.com/forinda/z-ui/pull/1089))
+- **win32:** screen readers read fields' text and lists' choices through UI Automation ([#1082](https://github.com/forinda/z-ui/pull/1082))
+
+### Fixed
+
+- **media:** review of #1092: each shown VP9 picture made pixels as it's decoded, before a hidden frame after it can take its buffer; every listed frame required; public declarations documented
+- **media:** VP9 frames past max_pixels refused before their planes are allocated; a tile stops where its data ends ([#986](https://github.com/forinda/z-ui/pull/986))
+- **win32:** UI Automation callbacks typed by the interface they return ([#1091](https://github.com/forinda/z-ui/pull/1091))
+- **media:** review of #1083: a subtitle track's packets held to max_bytes
+- **media:** review of #1083: MP4 boxes read whatever their order, Matroska lace times past an i64 refused, SubRip tags linear, packet text cut whole, seeks decoded in steps; the player's controls under its own id and redrawn after they act
+- **media:** review of #1083: Matroska laces timed, late Tracks read; MP4 PCM only by the chunk, extended ftyp; Ogg times after lost pages; subtitle limits, order and tags; captions timed from the video's start; the player turns tracks, keeps captions in view and redraws at cue edges
+- **media:** review of #1083: S_TEXT/WEBVTT cues keep their text, a failed player's clock stops, catching up starts from a keyframe and decodes a bounded amount a call, VP8 loop filter deltas kept unless updated, captions' widgets scoped apart
+
 ## [0.19.0] - 2026-12-30
 
 ### Added
@@ -906,7 +935,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/forinda/z-ui/releases/tag/v0.20.0
 [0.19.0]: https://github.com/forinda/z-ui/releases/tag/v0.19.0
 [0.18.0]: https://github.com/forinda/z-ui/releases/tag/v0.18.0
 [0.17.1]: https://github.com/forinda/z-ui/releases/tag/v0.17.1
