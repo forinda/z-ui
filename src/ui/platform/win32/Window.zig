@@ -190,7 +190,10 @@ drag_offers: ole.Offers = .{},
 drag_at: ?Event.Point = null,
 /// Drops read, waiting for the app (`dropData`, `takeDrop`).
 drops: [event.max_drops]event.Dropped = undefined,
+/// Which drop each of `drops` is of (one drop read as several kinds has several).
+drop_of: [event.max_drops]u32 = undefined,
 drops_len: usize = 0,
+drops_made: u32 = 0,
 /// The app's drag out, started by the next message turn (`DoDragDrop` is modal: after the frame).
 drag_out: ?struct { data: *ole.Data, ok: u32 } = null,
 
@@ -1350,34 +1353,43 @@ fn dropNote(w: *Window, note: ole.Note) u32 {
                 w.events.push(.{ .drop = .{ .x = d.x, .y = d.y } });
                 return ole.effect_copy | ole.effect_move;
             }
-            // Review: dropped before any frame heard the drag (enter and drop in one turn): the first kind it
-            // offers, which `Ui` gives only to a target taking that kind.
-            const kind = (if (w.drag_decided) w.accepted else firstOffered(w.drag_offers)) orelse {
+            // Review: dropped before any frame heard the drag (enter and drop in one turn): read as every kind it
+            // offers, which `Ui` keeps for whichever target takes one (OLE's data is only there during `Drop`).
+            var kinds: [3]ole.Kind = undefined;
+            var n: usize = 0;
+            if (w.drag_decided) {
+                if (w.accepted) |k| {
+                    kinds[0] = k;
+                    n = 1;
+                }
+            } else {
+                for ([_]struct { bool, ole.Kind }{ .{ w.drag_offers.uris, .uris }, .{ w.drag_offers.png, .png }, .{ w.drag_offers.text, .text } }) |o| if (o[0]) {
+                    kinds[n] = o[1];
+                    n += 1;
+                };
+            }
+            var kept: usize = 0;
+            w.drops_made +%= 1;
+            for (kinds[0..n]) |kind| {
+                const data = ole.read(w.gpa, d.data, kind) catch null orelse continue;
+                if (w.drops_len == w.drops.len) w.takeDrop(); // ponytail: the oldest goes, as headless
+                w.drops[w.drops_len] = .{ .kind = switch (kind) {
+                    .uris => "text/uri-list",
+                    .text => "text/plain",
+                    .png => "image/png",
+                }, .data = data };
+                w.drop_of[w.drops_len] = w.drops_made;
+                w.drops_len += 1;
+                kept += 1;
+            }
+            if (kept == 0) {
                 w.events.push(.drag_leave);
                 return ole.effect_none;
-            };
-            const data = ole.read(w.gpa, d.data, kind) catch null orelse {
-                w.events.push(.drag_leave);
-                return ole.effect_none;
-            };
-            if (w.drops_len == w.drops.len) w.takeDrop(); // ponytail: the oldest goes, as headless
-            w.drops[w.drops_len] = .{ .kind = switch (kind) {
-                .uris => "text/uri-list",
-                .text => "text/plain",
-                .png => "image/png",
-            }, .data = data };
-            w.drops_len += 1;
+            }
             w.events.push(.{ .drop = .{ .x = d.x, .y = d.y } });
             return ole.effect_copy;
         },
     }
-}
-
-fn firstOffered(o: ole.Offers) ?ole.Kind {
-    if (o.uris) return .uris;
-    if (o.png) return .png;
-    if (o.text) return .text;
-    return null;
 }
 
 fn dropEffect(w: *const Window) u32 {
@@ -1398,12 +1410,20 @@ pub fn dropData(w: *const Window) ?event.Dropped {
     return w.drops[0];
 }
 
-/// Forgets the oldest drop: the app has it.
+/// Forgets the oldest drop's oldest kind: the app has it.
 pub fn takeDrop(w: *Window) void {
     if (w.drops_len == 0) return;
     w.gpa.free(w.drops[0].data);
     std.mem.copyForwards(event.Dropped, w.drops[0 .. w.drops_len - 1], w.drops[1..w.drops_len]);
+    std.mem.copyForwards(u32, w.drop_of[0 .. w.drops_len - 1], w.drop_of[1..w.drops_len]);
     w.drops_len -= 1;
+}
+
+/// How many of the waiting entries are the oldest drop's (#1057 review: one read as every kind it offered).
+pub fn dropKinds(w: *const Window) usize {
+    var n: usize = 0;
+    while (n < w.drops_len and w.drop_of[n] == w.drop_of[0]) n += 1;
+    return n;
 }
 
 /// Hands the app's drag to other apps (#1057): `items` its formats, `actions` what they may do. Only while the
@@ -2123,4 +2143,28 @@ test "#70: Ui.run draws frames on the window and ends at its close" {
     try testing.expect(app.frames >= 1);
     try testing.expect(w.shown);
     try testing.expect(w.pixels.len > 0 and w.pixels[0] != 0); // drawn
+}
+
+test "#1057 review: dropped before any frame answered, every kind offered is read, so a text-only target gets it" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui drop", 200, 120);
+    defer w.close();
+    const data = (try ole.Data.init(testing.allocator, &.{
+        .{ .mime = "text/plain", .data = "hello" },
+        .{ .mime = "text/uri-list", .data = "file:///C:/a.txt\r\n" },
+    })).?;
+    defer data.release();
+    _ = w.dropNote(.{ .enter = .{ .data = &data.iface, .x = 5, .y = 5, .offers = ole.offers(&data.iface), .own = false } });
+    try testing.expectEqual(ole.effect_copy, w.dropNote(.{ .drop = .{ .data = &data.iface, .x = 5, .y = 5, .own = false } }));
+    try testing.expectEqual(@as(usize, 2), w.dropKinds());
+    try testing.expectEqualStrings("text/uri-list", w.dropData().?.kind);
+    w.takeDrop();
+    try testing.expectEqualStrings("text/plain", w.dropData().?.kind);
+    try testing.expectEqualStrings("hello", w.dropData().?.data);
+    // Once the app answered, only what it took.
+    _ = w.dropNote(.{ .enter = .{ .data = &data.iface, .x = 5, .y = 5, .offers = ole.offers(&data.iface), .own = false } });
+    try w.acceptDrag("text/plain");
+    w.takeDrop();
+    _ = w.dropNote(.{ .drop = .{ .data = &data.iface, .x = 5, .y = 5, .own = false } });
+    try testing.expectEqual(@as(usize, 1), w.drops_len);
 }

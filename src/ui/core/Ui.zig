@@ -3346,8 +3346,7 @@ pub const Frame = struct {
     pub fn dropTarget(f: *Frame, rect: DrawList.Rect, kinds: []const []const u8) ?drag.Drop {
         const d = f.drags orelse return null;
         const kind = d.kindFor(kinds) orelse return null;
-        var p = d.payload() orelse return null;
-        p.kind = kind;
+        const p = d.payloadAs(kind) orelse return null;
         const inside = struct {
             fn at(r: DrawList.Rect, x: f32, y: f32) bool {
                 return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
@@ -3693,10 +3692,15 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.client = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
     // A drop from another app: its data, read by the window, is the
     // drag's payload.
-    // (A frame has one drop at most: `takes`.)
+    // (A frame has one drop at most: `takes`.) #1057 review: a drop the
+    // window read as several kinds (no target had chosen) is all of them.
     if (@hasDecl(@TypeOf(window.*), "dropData")) for (f.events) |e| if (e == .drop) {
-        if (window.dropData()) |d| try ui.drags.dropData(d.kind, d.data);
-        window.takeDrop();
+        const kinds = if (@hasDecl(@TypeOf(window.*), "dropKinds")) window.dropKinds() else 1;
+        for (0..kinds) |_| {
+            const d = window.dropData() orelse break;
+            try ui.drags.dropData(d.kind, d.data);
+            window.takeDrop();
+        }
         break;
     };
     f.value_request = if (ui.hold_events) null else ui.value_request;

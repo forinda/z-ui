@@ -141,6 +141,9 @@ pub const Drags = struct {
     /// left the window (other apps see it; its drop comes as a `drop`
     /// event if it lands back here); `tried`: handing it over was tried
     /// (once a drag). `icon`: owned pixels, `stride` = `width`.
+    /// Another kind a drop was read as, and its data (owned).
+    pub const Alt = struct { kind: []const u8, data: []u8 };
+
     pub const Active = struct {
         source: Id,
         kind: []u8,
@@ -151,6 +154,10 @@ pub const Drags = struct {
         png: bool = false,
         jpeg: bool = false,
         received: ?[]const u8 = null,
+        /// #1057 review: other kinds the same drop was read as (a platform reading every kind offered when no
+        /// target had chosen yet), each owned; targets taking one get it.
+        alts: [3]Alt = undefined,
+        alts_len: u8 = 0,
         actions: Event.DragActions = .{},
         icon: ?Bitmap = null,
         exported: bool = false,
@@ -231,6 +238,7 @@ pub const Drags = struct {
         for (kinds) |k| {
             if (a.received) |r| {
                 if (std.mem.eql(u8, k, r)) return r;
+                for (a.alts[0..a.alts_len]) |alt| if (std.mem.eql(u8, k, alt.kind)) return alt.kind;
             } else if (!a.outside) {
                 // Review of #795: from another window, a kind others know
                 // matches as the platform would (text's names, case aside).
@@ -254,12 +262,21 @@ pub const Drags = struct {
     pub fn dropData(d: *Drags, kind: []const u8, data: []const u8) error{OutOfMemory}!void {
         const a = if (d.active) |*p| p else return;
         if (!a.outside) return;
+        const known = for ([_][]const u8{ uri_kind, text_kind, png_kind, jpeg_kind }) |k| {
+            if (std.mem.eql(u8, kind, k)) break k;
+        } else "";
+        // #1057 review: a second kind of the same drop kept beside the first.
+        if (a.received) |r| if (known.len > 0 and !std.mem.eql(u8, r, known)) {
+            for (a.alts[0..a.alts_len]) |alt| if (std.mem.eql(u8, alt.kind, known)) return;
+            if (a.alts_len == a.alts.len) return;
+            a.alts[a.alts_len] = .{ .kind = known, .data = try d.gpa.dupe(u8, data) };
+            a.alts_len += 1;
+            return;
+        };
         const copy = try d.gpa.dupe(u8, data);
         d.gpa.free(a.data);
         a.data = copy;
-        a.received = for ([_][]const u8{ uri_kind, text_kind, png_kind, jpeg_kind }) |k| {
-            if (std.mem.eql(u8, kind, k)) break k;
-        } else "";
+        a.received = known;
     }
 
     /// Ends the drag in progress, if any.
@@ -267,11 +284,24 @@ pub const Drags = struct {
         if (d.active) |a| {
             d.gpa.free(a.kind);
             d.gpa.free(a.data);
+            for (a.alts[0..a.alts_len]) |alt| d.gpa.free(alt.data);
             if (a.icon) |b| d.gpa.free(b.pixels);
         }
         d.active = null;
         d.armed = null;
         d.accepted = null;
+    }
+
+    /// The payload of the drag in progress as `kind` (one of `kindFor`'s): a drop read as several kinds gives that
+    /// kind's data.
+    pub fn payloadAs(d: *const Drags, kind: []const u8) ?Payload {
+        var p = d.payload() orelse return null;
+        const a = d.active.?;
+        for (a.alts[0..a.alts_len]) |alt| if (std.mem.eql(u8, alt.kind, kind)) {
+            p.data = alt.data;
+        };
+        p.kind = kind;
+        return p;
     }
 
     /// The payload of the drag in progress.
@@ -311,6 +341,18 @@ pub const UriIterator = struct {
 
 const testing = std.testing;
 const Ui = @import("Ui.zig");
+
+test "#1057 review: a drop read as several kinds gives each target its own" {
+    var d: Drags = .init(testing.allocator);
+    defer d.deinit();
+    try d.startOutside(.{ .x = 0, .y = 0, .uris = true, .text = true });
+    try d.dropData(Drags.uri_kind, "file:///C:/a.txt\r\n");
+    try d.dropData(Drags.text_kind, "hello");
+    try testing.expectEqualStrings(Drags.text_kind, d.kindFor(&.{Drags.text_kind}).?);
+    try testing.expectEqualStrings("hello", d.payloadAs(Drags.text_kind).?.data);
+    try testing.expectEqualStrings("file:///C:/a.txt\r\n", d.payloadAs(Drags.uri_kind).?.data);
+    try testing.expectEqual(@as(?[]const u8, null), d.kindFor(&.{Drags.png_kind}));
+}
 
 test "review of #795: a drag from another of the app's windows offering text matches text's other names, case aside; an app's kind only exactly" {
     var d: Drags = .init(testing.allocator);

@@ -306,39 +306,51 @@ pub fn clearActivations(d: *Desktop) void {
     _ = arena.reset(.retain_capacity);
     d.activation_arena = arena.state;
 }
-// The portals' services Windows doesn't have here yet (#1061–#1063): nothing to clear, `NoPortal`/`NoKeyring`.
+/// No color picks on Windows yet: nothing to clear.
 pub fn clearPicked(_: *Desktop) void {}
+/// No printing on Windows yet: nothing to clear.
 pub fn clearPrints(_: *Desktop) void {}
+/// Never: no bus to write to.
 pub fn wantsWrite(_: *const Desktop) bool {
     return false;
 }
+/// No global shortcuts on Windows yet: nothing to wait for.
 pub fn shortcutsWaitMs(_: *const Desktop) ?i32 {
     return null;
 }
+/// No notifications on Windows yet (#1061): `NoPortal`.
 pub fn notify(_: *Desktop, _: notification.Notification) notification.Error!void {
     return error.NoPortal;
 }
+/// No notifications on Windows yet (#1061): `NoPortal`.
 pub fn withdraw(_: *Desktop, _: []const u8) notification.Error!void {
     return error.NoPortal;
 }
+/// No keyring on Windows yet (#1063): `NoKeyring`.
 pub fn storeSecret(_: *Desktop, _: secrets.Key, _: []const u8, _: []const u8) secrets.StartError!u32 {
     return error.NoKeyring;
 }
+/// No keyring on Windows yet (#1063): `NoKeyring`.
 pub fn lookUpSecret(_: *Desktop, _: secrets.Key) secrets.StartError!u32 {
     return error.NoKeyring;
 }
+/// No keyring on Windows yet (#1063): `NoKeyring`.
 pub fn deleteSecret(_: *Desktop, _: secrets.Key) secrets.StartError!u32 {
     return error.NoKeyring;
 }
+/// No eyedropper on Windows yet: `NoPortal`.
 pub fn pickColor(_: *Desktop) error{ OutOfMemory, NoPortal }!u32 {
     return error.NoPortal;
 }
+/// No eyedropper on Windows yet: false.
 pub fn canPickColor(_: *Desktop) error{OutOfMemory}!bool {
     return false;
 }
+/// No print dialog on Windows yet: `NoPortal`.
 pub fn preparePrint(_: *Desktop, _: print_portal.Options) print_portal.Error!u32 {
     return error.NoPortal;
 }
+/// No printing on Windows yet: `NoPortal`.
 pub fn printPdf(_: *Desktop, _: []const u8, _: ?u32, _: bool, _: []const u8) print_portal.Error!u32 {
     return error.NoPortal;
 }

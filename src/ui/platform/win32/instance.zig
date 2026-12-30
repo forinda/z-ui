@@ -334,10 +334,17 @@ pub const Server = struct {
         return theirs >= ours;
     }
 
-    /// One client's messages: each read, queued and answered with a byte, until it closes.
+    /// One client's messages, each answered with a byte: its `Open` batches held, then queued all together by the
+    /// `Activate` that ends the launch (review: all of a launch or none, never a part). A launch with no files is
+    /// that `Activate` alone. Cut short, what it held is dropped and the launch runs as its own.
     fn serve(s: *Server) void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
+        var held: std.ArrayList(Queued) = .empty;
+        defer {
+            for (held.items) |*q| q.arena.deinit();
+            held.deinit(s.gpa);
+        }
         while (true) {
             buf.clearRetainingCapacity();
             buf.resize(s.gpa, 16) catch return;
@@ -352,14 +359,30 @@ pub const Server = struct {
                 log.info("single instance: a launch's message refused ({t})", .{e});
                 return;
             };
-            s.hold();
-            const kept = !s.closed and if (s.queue.append(s.gpa, .{ .arena = arena, .activation = a })) true else |_| false;
-            if (kept) s.waker.wake();
-            s.release();
-            // Review: answered only once kept; else the launch, hearing nothing, runs as its own.
-            if (!kept) {
-                arena.deinit();
-                return;
+            if (a.kind == .open) {
+                held.append(s.gpa, .{ .arena = arena, .activation = a }) catch {
+                    arena.deinit();
+                    return;
+                };
+            } else {
+                // The launch's end: what it held, or this `Activate` when it held nothing.
+                var end: Queued = .{ .arena = arena, .activation = a };
+                const whole = held.items.len > 0;
+                if (!whole) held.append(s.gpa, end) catch {
+                    end.arena.deinit();
+                    return;
+                };
+                s.hold();
+                const kept = !s.closed and if (s.queue.appendSlice(s.gpa, held.items)) true else |_| false;
+                if (kept) s.waker.wake();
+                s.release();
+                // Review: answered only once kept; else the launch, hearing nothing, runs as its own.
+                if (!kept) {
+                    if (whole) end.arena.deinit();
+                    return;
+                }
+                held.clearRetainingCapacity(); // the queue has them
+                if (whole) end.arena.deinit();
             }
             var w: u32 = 0;
             _ = k32.WriteFile(s.pipe, "\x01", 1, &w, null);
@@ -493,10 +516,12 @@ fn handOff(gpa: std.mem.Allocator, name: [:0]const u16, sid: *anyopaque, args: [
     // The arguments in batches of `application.max_files`, each a message and an answer.
     var msg: std.ArrayList(u8) = .empty;
     defer msg.deinit(gpa);
-    var taken = false;
     var i: usize = 0;
     var from: usize = 0;
-    while (true) {
+    // The `Open` batches, then the `Activate` that ends the launch (`Server.serve`): all taken or none.
+    var ended = false;
+    while (!ended) {
+        ended = i >= ends.items.len;
         var list: [application.max_files][]const u8 = undefined;
         var n: usize = 0;
         while (i < ends.items.len and n < list.len) : ({
@@ -513,14 +538,9 @@ fn handOff(gpa: std.mem.Allocator, name: [:0]const u16, sid: *anyopaque, args: [
             var b: [1]u8 = undefined;
             break :blk transfer(pipe, event, .read, &b) and b[0] == 1;
         };
-        // Review: once the first took a batch, it has the launch; the rest lost is said, not opened twice.
-        if (!sent) {
-            if (taken) log.warn("single instance: the running instance took part of the launch; the rest is lost", .{});
-            return taken;
-        }
-        taken = true;
-        if (i >= ends.items.len) return true;
+        if (!sent) return false;
     }
+    return true;
 }
 
 /// One write or read on the overlapped pipe, whole, within `answer_ms` (review: a first that stops reading
@@ -706,4 +726,29 @@ test "#1060 review: a launch that connects and sends nothing doesn't hold the fi
     defer _ = k32.CloseHandle(@ptrFromInt(c));
     k32.Sleep(50); // the server is in its read
     s.stop();
+}
+
+test "#1060 review: a launch cut short after a batch hands over nothing; its end takes it all" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var waker: Waker = .init();
+    defer waker.deinit();
+    const s = (try claim(testing.allocator, &waker, "org.zui.Test1060c", &.{}, &.{})).first orelse return error.TestUnexpectedResult;
+    defer s.stop();
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(testing.allocator);
+    try writeMessage(testing.allocator, &msg, &.{"file:///C:/a.txt"}, "");
+    {
+        const c = k32.CreateFileW(s.name[0..s.name_len :0], GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, SECURITY_SQOS_PRESENT, null);
+        try testing.expect(c != invalid);
+        defer _ = k32.CloseHandle(@ptrFromInt(c));
+        var w: u32 = 0;
+        try testing.expect(k32.WriteFile(@ptrFromInt(c), msg.items.ptr, @intCast(msg.items.len), &w, null) != 0);
+        var b: [1]u8 = undefined;
+        var r: u32 = 0;
+        try testing.expect(k32.ReadFile(@ptrFromInt(c), &b, 1, &r, null) != 0); // the batch held, answered
+    } // closed before its end
+    k32.Sleep(50);
+    const none = try s.take(testing.allocator);
+    defer testing.allocator.free(none);
+    try testing.expectEqual(0, none.len);
 }
