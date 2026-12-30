@@ -69,7 +69,7 @@ pub const Options = struct {
 
 /// What a preview showed.
 pub const Result = struct {
-    pub const Shown = enum { loading, image, animation, vector, document, nothing };
+    pub const Shown = enum { loading, image, animation, vector, document, video, nothing };
     shown: Shown = .nothing,
 };
 
@@ -147,11 +147,28 @@ fn shown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, m: 
             _ = try image_view.imageView(f, src, rect, .{ .vector = .{ .doc = doc, .w = size.w, .h = size.h } }, vopts);
             break :blk .{ .vector, "Image" };
         },
+        // #982: a video's poster, its length said with its size.
+        .video => |*v| blk: {
+            _ = try image_view.imageView(f, src, rect, .{ .still = .{ .pixels = v.poster.pixels, .width = v.poster.width, .height = v.poster.height } }, vopts);
+            break :blk .{ .video, "Video" };
+        },
         .document, .sound => unreachable,
     };
-    try say(f, first, try std.fmt.allocPrint(f.arena, "{s}, {d} × {d}", .{ word, @as(u64, @intFromFloat(@min(1e9, @max(0, @round(size.w))))), @as(u64, @intFromFloat(@min(1e9, @max(0, @round(size.h))))) }));
+    const dims = try std.fmt.allocPrint(f.arena, "{s}, {d} × {d}", .{ word, @as(u64, @intFromFloat(@min(1e9, @max(0, @round(size.w))))), @as(u64, @intFromFloat(@min(1e9, @max(0, @round(size.h))))) });
+    try say(f, first, if (m.value == .video) try std.fmt.allocPrint(f.arena, "{s}, {f}", .{ dims, Length{ .ns = m.value.video.duration_ns } }) else dims);
     return .{ .shown = kind };
 }
+
+/// A video's length as people read it: "0:07", "12:30", "1:02:03" (whole seconds, rounded down).
+pub const Length = struct {
+    ns: i64,
+
+    pub fn format(l: Length, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const s: u64 = @intCast(@divFloor(@max(0, l.ns), std.time.ns_per_s));
+        if (s >= 3600) return w.print("{d}:{d:0>2}:{d:0>2}", .{ s / 3600, s / 60 % 60, s % 60 });
+        try w.print("{d}:{d:0>2}", .{ s / 60, s % 60 });
+    }
+};
 
 /// Why a preview couldn't be built.
 pub const Error = error{
@@ -529,4 +546,29 @@ test "#884: a file changed on disk shows its new contents; the same size keeps t
     try testing.expectEqualStrings(kept, s.node("p.png").?.value);
     try s.frame(.{ .ready = &c }, .{ .label = "p.png" });
     try testing.expectEqualStrings("100%", s.node("p.png").?.value);
+}
+
+test "#982: a video previewed as its poster, its size and length said" {
+    const tv = @import("../media/test_video.zig");
+    var packets: [30]tv.Packet = undefined;
+    for (&packets, 0..) |*pk, i| pk.* = .{ .pts_ms = @intCast(i * 40), .keyframe = i == 0, .data = if (i == 0) &.{ 200, 10, 10 } else &.{ 0, 1, 0 } };
+    const bytes = try tv.encode(testing.allocator, 4, 3, &packets);
+    defer testing.allocator.free(bytes);
+    var m = try loaded(bytes);
+    defer m.deinit(testing.allocator);
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame(.{ .ready = &m }, .{ .label = "clip.ztv" });
+    try testing.expectEqual(.video, s.last.shown);
+    try testing.expectEqualStrings("Video, 4 × 3, 0:01", s.node("clip.ztv").?.description);
+}
+
+test "#982: a video's length in words" {
+    var buf: [32]u8 = undefined;
+    const ns = std.time.ns_per_s;
+    try testing.expectEqualStrings("0:07", try std.fmt.bufPrint(&buf, "{f}", .{Length{ .ns = 7 * ns + ns / 2 }}));
+    try testing.expectEqualStrings("12:30", try std.fmt.bufPrint(&buf, "{f}", .{Length{ .ns = 750 * ns }}));
+    try testing.expectEqualStrings("1:02:03", try std.fmt.bufPrint(&buf, "{f}", .{Length{ .ns = 3723 * ns }}));
+    try testing.expectEqualStrings("0:00", try std.fmt.bufPrint(&buf, "{f}", .{Length{ .ns = -5 }}));
 }

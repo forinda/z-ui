@@ -16,6 +16,7 @@
 //! comments, processing instructions and a doctype.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const png = @import("png.zig");
 const jpeg = @import("jpeg.zig");
 const gif = @import("gif.zig");
@@ -27,6 +28,8 @@ const heif = @import("heif.zig");
 const xps = @import("xps/xps.zig");
 const qoi = @import("qoi.zig");
 const wav = @import("wav.zig");
+const video = @import("video.zig");
+const test_video = @import("test_video.zig");
 const jxl = @import("jxl/jxl.zig");
 const hdr = @import("hdr.zig");
 const dds = @import("dds.zig");
@@ -84,6 +87,9 @@ pub const Kind = enum {
     jxl,
     /// #815: a WAV sound (`sound`): what `zui.audio` plays.
     wav,
+    /// #982: zui's test video (`test_video.zig`), sniffed in test builds only: the playback core's stand-in until
+    /// the real containers come (#983, #984).
+    test_video,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -113,6 +119,7 @@ pub const Kind = enum {
             .xps => "XPS",
             .jxl => "JPEG XL",
             .wav => "WAV",
+            .test_video => "Test video",
         };
     }
 };
@@ -212,6 +219,8 @@ pub const Media = struct {
         document: pdf.Document,
         /// A sound (WAV, #815): its samples, for `zui.audio`.
         sound: wav.Pcm,
+        /// A video (#982): its tracks and poster, played by `video.Player`.
+        video: video.Video,
     };
 
     /// Width and height: an image's or animation's in pixels, an SVG's
@@ -224,6 +233,7 @@ pub const Media = struct {
             .animation => |a| .{ .w = @floatFromInt(a.width), .h = @floatFromInt(a.height) },
             .vector => |v| .{ .w = v.width, .h = v.height },
             .sound => .{ .w = 0, .h = 0 },
+            .video => |v| .{ .w = @floatFromInt(v.width), .h = @floatFromInt(v.height) },
             .document => |*d| if (d.pageCount() == 0) .{ .w = 0, .h = 0 } else blk: {
                 const p = d.pageSize(0);
                 break :blk .{ .w = p.w, .h = p.h };
@@ -239,6 +249,7 @@ pub const Media = struct {
             .vector => |*v| v.deinit(),
             .document => |*d| d.deinit(),
             .sound => |*p| p.deinit(gpa),
+            .video => |*v| v.deinit(),
         }
         m.* = undefined;
     }
@@ -260,6 +271,7 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (starts(u8, bytes, "GIF87a") or starts(u8, bytes, "GIF89a")) return .gif;
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (wav.isWav(bytes)) return .wav;
+    if (builtin.is_test and test_video.isTestVideo(bytes)) return .test_video;
     if (starts(u8, bytes, "BM")) return .bmp;
     if (starts(u8, bytes, qoi.signature)) return .qoi;
     if (tiff.isTiff(bytes)) return .tiff;
@@ -368,6 +380,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         // ponytail: HEVC items (HEIC) Unsupported: no HEVC decoder yet.
         .heif, .avif => .{ .image = try heif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .jxl => .{ .image = try jxl.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .test_video => .{ .video = try video.Video.open(gpa, bytes, .{ .max_pixels = opts.max_pixels, .borrow = opts.borrow }) },
         .wav => .{ .sound = wav.decode(gpa, bytes, .{}) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.TooLarge,
@@ -798,4 +811,19 @@ test "#815: a WAV loads as a sound, its samples kept; its size none" {
     try testing.expectEqual(@as(u32, 8000), m.value.sound.rate);
     try testing.expectEqualSlices(f32, &.{ 0.5, -0.5 }, m.value.sound.samples);
     try testing.expectEqual(Media.Size{ .w = 0, .h = 0 }, m.size());
+}
+
+test "#982: a video loaded: its kind, size and poster; refused in a picture dialog's filters" {
+    const gpa = testing.allocator;
+    const bytes = try test_video.encode(gpa, 5, 2, &.{
+        .{ .pts_ms = 0, .keyframe = true, .data = &.{ 9, 8, 7 } },
+        .{ .pts_ms = 40, .keyframe = false, .data = &.{ 1, 1, 1 } },
+    });
+    defer gpa.free(bytes);
+    try testing.expectEqual(Kind.test_video, sniff(bytes).?);
+    var m = try load(gpa, bytes, .{});
+    defer m.deinit(gpa);
+    try testing.expectEqual(Media.Size{ .w = 5, .h = 2 }, m.size());
+    try testing.expectEqual(test_video.argb(.{ 9, 8, 7 }), m.value.video.poster.pixels[0]);
+    try testing.expectError(error.TooLarge, load(gpa, bytes, .{ .max_pixels = 9 }));
 }
