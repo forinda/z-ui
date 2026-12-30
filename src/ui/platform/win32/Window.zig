@@ -2224,13 +2224,15 @@ test "#1057 review: dropped before any frame answered, every kind offered is rea
     try testing.expectEqual(@as(usize, 1), w.drops_len);
 }
 
-test "#331: a UI Automation client on another thread reads the window's tree and invokes a button" {
+test "#331, #1080: a UI Automation client on another thread reads the window's tree, invokes a button and reads a field's text" {
     try skipOffWindows();
     var w = try open(testing.allocator, "zui test", 200, 150);
     defer w.close();
     while (w.nextEvent()) |_| {}
     const nodes = [_]semantics.Node{
         .{ .id = @fromBackingInt(@intCast(21)), .role = .button, .label = "Press me", .value = "", .state = .{ .takes_focus = true }, .bounds = .{ .x = 10, .y = 10, .w = 80, .h = 30 }, .parent = null, .depth = 0 },
+        // #1080: a field whose text the client reads through the Text pattern.
+        .{ .id = @fromBackingInt(@intCast(22)), .role = .text_input, .label = "Note", .value = "hello world", .state = .{ .takes_focus = true }, .bounds = .{ .x = 10, .y = 50, .w = 120, .h = 24 }, .parent = null, .depth = 0 },
     };
     const Client = struct {
         hwnd: w32.HWND,
@@ -2239,6 +2241,8 @@ test "#331: a UI Automation client on another thread reads the window's tree and
         name_len: usize = 0,
         control_type: i32 = 0,
         invoked: bool = false,
+        text: [32]u16 = @splat(0),
+        text_len: usize = 0,
         fail: []const u8 = "",
 
         const Hr = i32;
@@ -2321,6 +2325,38 @@ test "#331: a UI Automation client on another thread reads the window's tree and
                     defer release(p);
                     c.invoked = m(*const fn (*anyopaque) callconv(.winapi) Hr, p, 3)(p) >= 0;
                 }
+                // #1080: the field (an Edit) among the children: its Text pattern's whole range read.
+                var sib: ?*anyopaque = null;
+                _ = m(*const fn (*anyopaque, *anyopaque, *?*anyopaque) callconv(.winapi) Hr, walker.?, 6)(walker.?, el, &sib);
+                const field = sib orelse {
+                    c.fail = "no field after the button";
+                    return;
+                };
+                defer release(field);
+                var tp: ?*anyopaque = null;
+                _ = m(*const fn (*anyopaque, i32, *?*anyopaque) callconv(.winapi) Hr, field, 16)(field, 10014, &tp);
+                const text_pattern = tp orelse {
+                    c.fail = "no Text pattern";
+                    return;
+                };
+                defer release(text_pattern);
+                var doc: ?*anyopaque = null;
+                if (m(*const fn (*anyopaque, *?*anyopaque) callconv(.winapi) Hr, text_pattern, 7)(text_pattern, &doc) < 0 or doc == null) {
+                    c.fail = "DocumentRange";
+                    return;
+                }
+                defer release(doc.?);
+                var got: ?[*:0]u16 = null;
+                if (m(*const fn (*anyopaque, i32, *?[*:0]u16) callconv(.winapi) Hr, doc.?, 12)(doc.?, -1, &got) < 0) {
+                    c.fail = "GetText";
+                    return;
+                }
+                if (got) |g| {
+                    const span = std.mem.span(g);
+                    c.text_len = @min(span.len, c.text.len);
+                    @memcpy(c.text[0..c.text_len], span[0..c.text_len]);
+                    SysFreeString(g);
+                }
                 return;
             }
             c.fail = "no child within 10 s";
@@ -2345,6 +2381,7 @@ test "#331: a UI Automation client on another thread reads the window's tree and
     try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Press me"), client.name[0..client.name_len]);
     try testing.expectEqual(@as(i32, 50000), client.control_type);
     try testing.expect(client.invoked);
+    try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("hello world"), client.text[0..client.text_len]);
     // The invoke's click is taken by the next turn.
     _ = try w.wait(20);
     for (w.takeAccessRequests()) |r| if (r == .click) {

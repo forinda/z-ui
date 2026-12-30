@@ -16,7 +16,10 @@
 //! An element names its node by key (`uia.Snapshot`); one whose node is gone answers
 //! `UIA_E_ELEMENTNOTAVAILABLE`, and so does every element once the window closes (`close`).
 //!
-//! ponytail: no Text, Selection, ExpandCollapse or Grid patterns yet (#1080); text values can't be set.
+//! #1080: the Text pattern on fields (`ITextProvider`, `ITextRangeProvider` over `uia_text`) and the Selection
+//! patterns on lists, tabs, radio groups, trees and grids and their items.
+//!
+//! ponytail: no ExpandCollapse or Grid patterns; a field's text, caret and selection can't be set by a client.
 //!
 //! Spec: https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-providersoverview,
 //! https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nn-uiautomationcore-irawelementprovidersimple,
@@ -26,6 +29,7 @@
 const std = @import("std");
 const w32 = @import("api.zig");
 const uia = @import("uia.zig");
+const uia_text = @import("uia_text.zig");
 const clipboard = @import("clipboard.zig");
 const semantics = @import("../../core/semantics.zig");
 
@@ -58,6 +62,10 @@ const iid_invoke: GUID = .{ .a = 0x54fcb24b, .b = 0xe18e, .c = 0x47a2, .d = .{ 0
 const iid_toggle: GUID = .{ .a = 0x56d00bd0, .b = 0xc4f4, .c = 0x433c, .d = .{ 0xa8, 0x36, 0x1a, 0x52, 0xa5, 0x7e, 0x08, 0x92 } };
 const iid_value: GUID = .{ .a = 0xc7935180, .b = 0x6fb3, .c = 0x4201, .d = .{ 0xb1, 0x74, 0x7d, 0xf7, 0x3a, 0xdb, 0xf6, 0x4a } };
 const iid_range: GUID = .{ .a = 0x36dc7aef, .b = 0x33e6, .c = 0x4691, .d = .{ 0xaf, 0xe1, 0x2b, 0xe7, 0x27, 0x4b, 0x3d, 0x33 } };
+const iid_text: GUID = .{ .a = 0x3589c92c, .b = 0x63f3, .c = 0x4367, .d = .{ 0x99, 0xbb, 0xad, 0xa6, 0x53, 0xb7, 0x7c, 0xf2 } };
+const iid_text_range: GUID = .{ .a = 0x5347ad7b, .b = 0xc355, .c = 0x46f8, .d = .{ 0xaf, 0xf5, 0x90, 0x90, 0x33, 0x58, 0x2f, 0x63 } };
+const iid_selection: GUID = .{ .a = 0xfb8b03af, .b = 0x3bdf, .c = 0x48d4, .d = .{ 0xbd, 0x36, 0x1a, 0x65, 0x79, 0x3b, 0xe1, 0x68 } };
+const iid_selection_item: GUID = .{ .a = 0x2acad808, .b = 0xb2d4, .c = 0x452d, .d = .{ 0xa4, 0x07, 0x91, 0xff, 0x1a, 0xd1, 0x67, 0xb2 } };
 
 fn same(a: *const GUID, b: GUID) bool {
     return std.mem.eql(u8, std.mem.asBytes(a), std.mem.asBytes(&b));
@@ -68,6 +76,15 @@ const pattern_invoke = 10000;
 const pattern_value = 10002;
 const pattern_range = 10003;
 const pattern_toggle = 10015;
+const pattern_selection = 10001;
+const pattern_selection_item = 10010;
+const pattern_text = 10014;
+const event_element_selected = 20012;
+const event_text_selection = 20014;
+const event_text_changed = 20015;
+const prop_is_selected = 30079;
+const prop_can_select_multiple = 30060;
+const attr_read_only = 40015;
 const prop_bounding = 30001;
 const prop_process_id = 30002;
 const prop_control_type = 30003;
@@ -99,6 +116,7 @@ const VT_I4: u16 = 3;
 const VT_R8: u16 = 5;
 const VT_BSTR: u16 = 8;
 const VT_BOOL: u16 = 11;
+const VT_UNKNOWN: u16 = 13;
 
 /// A COM `VARIANT`: a type tag and its value.
 const VARIANT = extern struct {
@@ -122,6 +140,9 @@ extern "oleaut32" fn SysAllocStringLen(s: ?[*]const u16, len: u32) callconv(.win
 extern "oleaut32" fn SysFreeString(s: ?[*:0]u16) callconv(.winapi) void;
 extern "oleaut32" fn SafeArrayCreateVector(vt: u16, lbound: i32, n: u32) callconv(.winapi) ?*SAFEARRAY;
 extern "oleaut32" fn SafeArrayPutElement(a: *SAFEARRAY, index: *const i32, v: *const anyopaque) callconv(.winapi) HRESULT;
+extern "oleaut32" fn SafeArrayDestroy(a: *SAFEARRAY) callconv(.winapi) HRESULT;
+extern "oleaut32" fn SafeArrayGetElement(a: *SAFEARRAY, index: *const i32, out: *anyopaque) callconv(.winapi) HRESULT;
+extern "uiautomationcore" fn UiaGetReservedNotSupportedValue(out: *?*anyopaque) callconv(.winapi) HRESULT;
 extern "ole32" fn CoInitializeEx(reserved: ?*anyopaque, coinit: u32) callconv(.winapi) HRESULT;
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 
@@ -209,6 +230,9 @@ const Element = struct {
     toggle: IToggle = .{ .vt = &toggle_vt },
     value: IValue = .{ .vt = &value_vt },
     range: IRange = .{ .vt = &range_vt },
+    text: IText = .{ .vt = &text_vt },
+    selection: ISelection = .{ .vt = &selection_vt },
+    selection_item: ISelectionItem = .{ .vt = &selection_item_vt },
     refs: std.atomic.Value(u32) = .init(1),
     /// Null once the window closed: every call `UIA_E_ELEMENTNOTAVAILABLE`.
     provider: ?*Provider,
@@ -244,6 +268,12 @@ const Element = struct {
             out.* = &e.value;
         } else if (same(iid, iid_range) and pats.range) {
             out.* = &e.range;
+        } else if (same(iid, iid_text) and pats.text) {
+            out.* = &e.text;
+        } else if (same(iid, iid_selection) and pats.selection) {
+            out.* = &e.selection;
+        } else if (same(iid, iid_selection_item) and pats.selection_item) {
+            out.* = &e.selection_item;
         } else return E_NOINTERFACE;
         _ = e.addRef();
         return S_OK;
@@ -352,6 +382,9 @@ fn simplePattern(s: *ISimple, id: i32, out: *?*anyopaque) callconv(.winapi) HRES
         pattern_toggle => if (pats.toggle) &e.toggle else null,
         pattern_value => if (pats.value) &e.value else null,
         pattern_range => if (pats.range) &e.range else null,
+        pattern_text => if (pats.text) &e.text else null,
+        pattern_selection => if (pats.selection) &e.selection else null,
+        pattern_selection_item => if (pats.selection_item) &e.selection_item else null,
         else => null,
     };
     if (iface) |i| {
@@ -394,6 +427,8 @@ fn simpleProperty(s: *ISimple, id: i32, out: *VARIANT) callconv(.winapi) HRESULT
         prop_control_element, prop_content_element => boolOf(true),
         prop_framework => textOf("zui"),
         prop_process_id => intOf(@bitCast(GetCurrentProcessId())),
+        prop_is_selected => if (uia.isSelectionItem(n)) boolOf(uia.isSelected(n)) else .{},
+        prop_can_select_multiple => if (uia.isSelectionContainer(n.role)) boolOf(false) else .{},
         prop_heading_level => if (n.role == .heading and n.level >= 1 and n.level <= 9) intOf(heading_level1 + @as(i32, n.level) - 1) else .{},
         else => .{},
     };
@@ -633,6 +668,469 @@ fn rangeReadOnly(s: *IRange, out: *w32.BOOL) callconv(.winapi) HRESULT {
     return S_OK;
 }
 
+// #1080: the Text and Selection patterns.
+
+const ISelection = Iface(SelectionVt);
+const SelectionVt = extern struct {
+    QueryInterface: *const fn (*ISelection, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+    AddRef: *const fn (*ISelection) callconv(.winapi) u32,
+    Release: *const fn (*ISelection) callconv(.winapi) u32,
+    GetSelection: *const fn (*ISelection, *?*SAFEARRAY) callconv(.winapi) HRESULT,
+    get_CanSelectMultiple: *const fn (*ISelection, *w32.BOOL) callconv(.winapi) HRESULT,
+    get_IsSelectionRequired: *const fn (*ISelection, *w32.BOOL) callconv(.winapi) HRESULT,
+};
+const ISelectionItem = Iface(SelectionItemVt);
+const SelectionItemVt = extern struct {
+    QueryInterface: *const fn (*ISelectionItem, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+    AddRef: *const fn (*ISelectionItem) callconv(.winapi) u32,
+    Release: *const fn (*ISelectionItem) callconv(.winapi) u32,
+    Select: *const fn (*ISelectionItem) callconv(.winapi) HRESULT,
+    AddToSelection: *const fn (*ISelectionItem) callconv(.winapi) HRESULT,
+    RemoveFromSelection: *const fn (*ISelectionItem) callconv(.winapi) HRESULT,
+    get_IsSelected: *const fn (*ISelectionItem, *w32.BOOL) callconv(.winapi) HRESULT,
+    get_SelectionContainer: *const fn (*ISelectionItem, *?*anyopaque) callconv(.winapi) HRESULT,
+};
+const UiaPoint = extern struct { x: f64, y: f64 };
+const IText = Iface(TextVt);
+const TextVt = extern struct {
+    QueryInterface: *const fn (*IText, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+    AddRef: *const fn (*IText) callconv(.winapi) u32,
+    Release: *const fn (*IText) callconv(.winapi) u32,
+    GetSelection: *const fn (*IText, *?*SAFEARRAY) callconv(.winapi) HRESULT,
+    GetVisibleRanges: *const fn (*IText, *?*SAFEARRAY) callconv(.winapi) HRESULT,
+    RangeFromChild: *const fn (*IText, ?*ISimple, *?*anyopaque) callconv(.winapi) HRESULT,
+    RangeFromPoint: *const fn (*IText, UiaPoint, *?*anyopaque) callconv(.winapi) HRESULT,
+    get_DocumentRange: *const fn (*IText, *?*anyopaque) callconv(.winapi) HRESULT,
+    get_SupportedTextSelection: *const fn (*IText, *i32) callconv(.winapi) HRESULT,
+};
+const ITextRange = Iface(TextRangeVt);
+const TextRangeVt = extern struct {
+    QueryInterface: *const fn (*ITextRange, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+    AddRef: *const fn (*ITextRange) callconv(.winapi) u32,
+    Release: *const fn (*ITextRange) callconv(.winapi) u32,
+    Clone: *const fn (*ITextRange, *?*anyopaque) callconv(.winapi) HRESULT,
+    Compare: *const fn (*ITextRange, ?*ITextRange, *w32.BOOL) callconv(.winapi) HRESULT,
+    CompareEndpoints: *const fn (*ITextRange, i32, ?*ITextRange, i32, *i32) callconv(.winapi) HRESULT,
+    ExpandToEnclosingUnit: *const fn (*ITextRange, i32) callconv(.winapi) HRESULT,
+    FindAttribute: *const fn (*ITextRange, i32, VARIANT, w32.BOOL, *?*anyopaque) callconv(.winapi) HRESULT,
+    FindText: *const fn (*ITextRange, ?[*:0]const u16, w32.BOOL, w32.BOOL, *?*anyopaque) callconv(.winapi) HRESULT,
+    GetAttributeValue: *const fn (*ITextRange, i32, *VARIANT) callconv(.winapi) HRESULT,
+    GetBoundingRectangles: *const fn (*ITextRange, *?*SAFEARRAY) callconv(.winapi) HRESULT,
+    GetEnclosingElement: *const fn (*ITextRange, *?*anyopaque) callconv(.winapi) HRESULT,
+    GetText: *const fn (*ITextRange, i32, *?[*:0]u16) callconv(.winapi) HRESULT,
+    Move: *const fn (*ITextRange, i32, i32, *i32) callconv(.winapi) HRESULT,
+    MoveEndpointByUnit: *const fn (*ITextRange, i32, i32, i32, *i32) callconv(.winapi) HRESULT,
+    MoveEndpointByRange: *const fn (*ITextRange, i32, ?*ITextRange, i32) callconv(.winapi) HRESULT,
+    Select: *const fn (*ITextRange) callconv(.winapi) HRESULT,
+    AddToSelection: *const fn (*ITextRange) callconv(.winapi) HRESULT,
+    RemoveFromSelection: *const fn (*ITextRange) callconv(.winapi) HRESULT,
+    ScrollIntoView: *const fn (*ITextRange, w32.BOOL) callconv(.winapi) HRESULT,
+    GetChildren: *const fn (*ITextRange, *?*SAFEARRAY) callconv(.winapi) HRESULT,
+};
+
+fn ofSelection(s: *ISelection) *Element {
+    return @fieldParentPtr("selection", s);
+}
+fn ofSelectionItem(s: *ISelectionItem) *Element {
+    return @fieldParentPtr("selection_item", s);
+}
+fn ofText(s: *IText) *Element {
+    return @fieldParentPtr("text", s);
+}
+
+/// A SAFEARRAY of interface pointers (VT_UNKNOWN; each counted by the array), or null out of memory.
+fn interfaces(items: []const *anyopaque) ?*SAFEARRAY {
+    const a = SafeArrayCreateVector(VT_UNKNOWN, 0, @intCast(items.len)) orelse return null;
+    for (items, 0..) |it, k| {
+        const index: i32 = @intCast(k);
+        if (SafeArrayPutElement(a, &index, it) < 0) {
+            _ = SafeArrayDestroy(a);
+            return null;
+        }
+    }
+    return a;
+}
+
+const selection_vt: SelectionVt = blk: {
+    const u = unknownOf(ISelection, ofSelection);
+    break :blk .{ .QueryInterface = u.qi, .AddRef = u.add, .Release = u.rel, .GetSelection = selectionGet, .get_CanSelectMultiple = selectionMultiple, .get_IsSelectionRequired = selectionRequired };
+};
+
+fn selectionGet(s: *ISelection, out: *?*SAFEARRAY) callconv(.winapi) HRESULT {
+    out.* = null;
+    const p, const at = ofSelection(s).live() catch return UIA_E_ELEMENTNOTAVAILABLE;
+    const c = at orelse return UIA_E_INVALIDOPERATION;
+    var found: [16]u32 = undefined;
+    const n = uia.selectedIn(&p.snap, c, &found);
+    var items: [16]*anyopaque = undefined;
+    var made: usize = 0;
+    defer for (items[0..made]) |it| {
+        _ = ofSimple(@ptrCast(@alignCast(it))).release();
+    };
+    for (found[0..n]) |i| {
+        const e = p.elementFor(p.snap.keys[i]) catch return E_OUTOFMEMORY;
+        items[made] = &e.simple;
+        made += 1;
+    }
+    out.* = interfaces(items[0..made]) orelse return E_OUTOFMEMORY;
+    return S_OK;
+}
+
+fn selectionMultiple(_: *ISelection, out: *w32.BOOL) callconv(.winapi) HRESULT {
+    out.* = 0; // zui's lists choose one (a range by Shift is the app's own)
+    return S_OK;
+}
+
+fn selectionRequired(_: *ISelection, out: *w32.BOOL) callconv(.winapi) HRESULT {
+    out.* = 0;
+    return S_OK;
+}
+
+const selection_item_vt: SelectionItemVt = blk: {
+    const u = unknownOf(ISelectionItem, ofSelectionItem);
+    break :blk .{ .QueryInterface = u.qi, .AddRef = u.add, .Release = u.rel, .Select = itemSelect, .AddToSelection = itemAdd, .RemoveFromSelection = itemRemove, .get_IsSelected = itemSelected, .get_SelectionContainer = itemContainer };
+};
+
+fn itemSelect(s: *ISelectionItem) callconv(.winapi) HRESULT {
+    const e = ofSelectionItem(s);
+    const n = e.node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    if (uia.isSelected(n)) return S_OK; // already: a click could toggle it off
+    return press(e);
+}
+
+fn itemAdd(s: *ISelectionItem) callconv(.winapi) HRESULT {
+    const n = ofSelectionItem(s).node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    // One chosen at a time: adding is choosing only when it's the one.
+    return if (uia.isSelected(n)) S_OK else UIA_E_INVALIDOPERATION;
+}
+
+fn itemRemove(s: *ISelectionItem) callconv(.winapi) HRESULT {
+    const n = ofSelectionItem(s).node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    return if (uia.isSelected(n)) UIA_E_INVALIDOPERATION else S_OK;
+}
+
+fn itemSelected(s: *ISelectionItem, out: *w32.BOOL) callconv(.winapi) HRESULT {
+    out.* = 0;
+    const n = ofSelectionItem(s).node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    out.* = @intFromBool(uia.isSelected(n));
+    return S_OK;
+}
+
+fn itemContainer(s: *ISelectionItem, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    out.* = null;
+    const p, const at = ofSelectionItem(s).live() catch return UIA_E_ELEMENTNOTAVAILABLE;
+    return give(p, uia.containerOf(&p.snap, at orelse return S_OK), out);
+}
+
+/// A range of a field's text: its element (counted) and UTF-16 offsets, held to the text as it is at each call.
+const TextRange = struct {
+    iface: ITextRange = .{ .vt = &text_range_vt },
+    refs: std.atomic.Value(u32) = .init(1),
+    el: *Element,
+    start: u32,
+    end: u32,
+
+    fn make(el: *Element, start: usize, end: usize) ?*TextRange {
+        const r = heap.create(TextRange) catch return null;
+        _ = el.addRef();
+        r.* = .{ .el = el, .start = @intCast(start), .end = @intCast(@max(start, end)) };
+        return r;
+    }
+
+    /// The element's text now, as UTF-16 (the caller's to free), and the range held to it.
+    fn text(r: *TextRange) error{ Gone, OutOfMemory }![]u16 {
+        const n = r.el.node() orelse return error.Gone;
+        const t = try uia_text.wide(heap, n.value);
+        r.start = @min(r.start, @as(u32, @intCast(t.len)));
+        r.end = @min(@max(r.end, r.start), @as(u32, @intCast(t.len)));
+        return t;
+    }
+};
+
+fn ofRangeIface(s: *ITextRange) *TextRange {
+    return @fieldParentPtr("iface", s);
+}
+
+/// One of our ranges, or null (another provider's: not comparable).
+fn ours(s: ?*ITextRange) ?*TextRange {
+    const r = s orelse return null;
+    return if (r.vt == &text_range_vt) ofRangeIface(r) else null;
+}
+
+fn rangeOut(el: *Element, start: usize, end: usize, out: *?*anyopaque) HRESULT {
+    const r = TextRange.make(el, start, end) orelse return E_OUTOFMEMORY;
+    out.* = &r.iface;
+    return S_OK;
+}
+
+const text_vt: TextVt = blk: {
+    const u = unknownOf(IText, ofText);
+    break :blk .{ .QueryInterface = u.qi, .AddRef = u.add, .Release = u.rel, .GetSelection = textSelection, .GetVisibleRanges = textVisible, .RangeFromChild = textFromChild, .RangeFromPoint = textFromPoint, .get_DocumentRange = textDocument, .get_SupportedTextSelection = textSupported };
+};
+
+fn textSelection(s: *IText, out: *?*SAFEARRAY) callconv(.winapi) HRESULT {
+    out.* = null;
+    const e = ofText(s);
+    const n = e.node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    const c = n.caret orelse semantics.Caret{ .at = @intCast(n.value.len), .anchor = @intCast(n.value.len) };
+    const a = uia_text.unitsTo(n.value, c.anchor);
+    const b = uia_text.unitsTo(n.value, c.at);
+    const r = TextRange.make(e, @min(a, b), @max(a, b)) orelse return E_OUTOFMEMORY;
+    defer _ = textRangeRelease(&r.iface);
+    out.* = interfaces(&.{&r.iface}) orelse return E_OUTOFMEMORY;
+    return S_OK;
+}
+
+fn textVisible(s: *IText, out: *?*SAFEARRAY) callconv(.winapi) HRESULT {
+    out.* = null;
+    const e = ofText(s);
+    const n = e.node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    const r = TextRange.make(e, 0, uia_text.unitsTo(n.value, n.value.len)) orelse return E_OUTOFMEMORY;
+    defer _ = textRangeRelease(&r.iface);
+    out.* = interfaces(&.{&r.iface}) orelse return E_OUTOFMEMORY;
+    return S_OK;
+}
+
+fn textFromChild(_: *IText, _: ?*ISimple, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    out.* = null;
+    return E_INVALIDARG; // a field's text has no child elements
+}
+
+fn textFromPoint(s: *IText, _: UiaPoint, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    out.* = null;
+    const e = ofText(s);
+    _ = e.node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    // ponytail: no layout in the tree: the text's start, whatever the point.
+    return rangeOut(e, 0, 0, out);
+}
+
+fn textDocument(s: *IText, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    out.* = null;
+    const e = ofText(s);
+    const n = e.node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    return rangeOut(e, 0, uia_text.unitsTo(n.value, n.value.len), out);
+}
+
+fn textSupported(_: *IText, out: *i32) callconv(.winapi) HRESULT {
+    out.* = 1; // SupportedTextSelection_Single
+    return S_OK;
+}
+
+const text_range_vt: TextRangeVt = .{
+    .QueryInterface = textRangeQuery,
+    .AddRef = textRangeAdd,
+    .Release = textRangeRelease,
+    .Clone = trClone,
+    .Compare = trCompare,
+    .CompareEndpoints = trCompareEndpoints,
+    .ExpandToEnclosingUnit = trExpand,
+    .FindAttribute = trFindAttribute,
+    .FindText = trFindText,
+    .GetAttributeValue = trAttribute,
+    .GetBoundingRectangles = trRects,
+    .GetEnclosingElement = trEnclosing,
+    .GetText = trText,
+    .Move = trMove,
+    .MoveEndpointByUnit = trMoveEndpoint,
+    .MoveEndpointByRange = trMoveEndpointByRange,
+    .Select = trNoSelect,
+    .AddToSelection = trNoSelect,
+    .RemoveFromSelection = trNoSelect,
+    .ScrollIntoView = trScroll,
+    .GetChildren = trChildren,
+};
+
+fn textRangeQuery(s: *ITextRange, iid: *const GUID, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    out.* = null;
+    if (!same(iid, iid_unknown) and !same(iid, iid_text_range)) return E_NOINTERFACE;
+    _ = textRangeAdd(s);
+    out.* = s;
+    return S_OK;
+}
+
+fn textRangeAdd(s: *ITextRange) callconv(.winapi) u32 {
+    return ofRangeIface(s).refs.fetchAdd(1, .monotonic) + 1;
+}
+
+fn textRangeRelease(s: *ITextRange) callconv(.winapi) u32 {
+    const r = ofRangeIface(s);
+    const left = r.refs.fetchSub(1, .acq_rel) - 1;
+    if (left == 0) {
+        _ = r.el.release();
+        heap.destroy(r);
+    }
+    return left;
+}
+
+fn trClone(s: *ITextRange, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    const r = ofRangeIface(s);
+    return rangeOut(r.el, r.start, r.end, out);
+}
+
+fn trCompare(s: *ITextRange, other: ?*ITextRange, out: *w32.BOOL) callconv(.winapi) HRESULT {
+    out.* = 0;
+    const r = ofRangeIface(s);
+    const o = ours(other) orelse return E_INVALIDARG;
+    out.* = @intFromBool(r.el == o.el and r.start == o.start and r.end == o.end);
+    return S_OK;
+}
+
+fn endpoint(r: *const TextRange, which: i32) u32 {
+    return if (which == 0) r.start else r.end;
+}
+
+fn trCompareEndpoints(s: *ITextRange, which: i32, other: ?*ITextRange, other_which: i32, out: *i32) callconv(.winapi) HRESULT {
+    out.* = 0;
+    const r = ofRangeIface(s);
+    const o = ours(other) orelse return E_INVALIDARG;
+    if (r.el != o.el) return E_INVALIDARG;
+    const a: i64 = endpoint(r, which);
+    const b: i64 = endpoint(o, other_which);
+    out.* = @intCast(std.math.clamp(a - b, -1, 1));
+    return S_OK;
+}
+
+fn trExpand(s: *ITextRange, unit: i32) callconv(.winapi) HRESULT {
+    const r = ofRangeIface(s);
+    const t = r.text() catch |err| return if (err == error.Gone) UIA_E_ELEMENTNOTAVAILABLE else E_OUTOFMEMORY;
+    defer heap.free(t);
+    const x = uia_text.expand(t, r.start, @fromBackingInt(@intCast(unit)));
+    r.start = @intCast(x.start);
+    r.end = @intCast(x.end);
+    return S_OK;
+}
+
+fn trFindAttribute(_: *ITextRange, _: i32, _: VARIANT, _: w32.BOOL, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    out.* = null; // one format throughout: no attribute changes
+    return S_OK;
+}
+
+fn trFindText(s: *ITextRange, needle: ?[*:0]const u16, backward: w32.BOOL, ignore_case: w32.BOOL, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    out.* = null;
+    const r = ofRangeIface(s);
+    const n = std.mem.span(needle orelse return E_INVALIDARG);
+    const t = r.text() catch |err| return if (err == error.Gone) UIA_E_ELEMENTNOTAVAILABLE else E_OUTOFMEMORY;
+    defer heap.free(t);
+    const at = uia_text.find(t, r.start, r.end, n, backward != 0, ignore_case != 0) orelse return S_OK;
+    return rangeOut(r.el, at, at + n.len, out);
+}
+
+fn trAttribute(s: *ITextRange, id: i32, out: *VARIANT) callconv(.winapi) HRESULT {
+    out.* = .{};
+    const n = ofRangeIface(s).el.node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    if (id == attr_read_only) {
+        out.* = boolOf(n.state.read_only or n.state.disabled);
+        return S_OK;
+    }
+    var unsupported: ?*anyopaque = null;
+    if (UiaGetReservedNotSupportedValue(&unsupported) >= 0) out.* = .{ .vt = VT_UNKNOWN, .v = .{ .p = unsupported } };
+    return S_OK;
+}
+
+fn trRects(s: *ITextRange, out: *?*SAFEARRAY) callconv(.winapi) HRESULT {
+    out.* = null;
+    const r = ofRangeIface(s);
+    const p, const at = r.el.live() catch return UIA_E_ELEMENTNOTAVAILABLE;
+    const n = &p.snap.nodes[at orelse return E_INVALIDARG];
+    // ponytail: the field's box for any part of its text: no glyph places in the tree.
+    const empty = r.start == r.end or n.state.clipped;
+    const a = SafeArrayCreateVector(VT_R8, 0, if (empty) 0 else 4) orelse return E_OUTOFMEMORY;
+    if (!empty) {
+        var o: w32.POINT = .{};
+        _ = w32.ClientToScreen(p.hwnd, &o);
+        const b = n.shown orelse n.bounds;
+        const v = [4]f64{ @as(f64, @floatFromInt(o.x)) + b.x, @as(f64, @floatFromInt(o.y)) + b.y, b.w, b.h };
+        for (v, 0..) |x, k| {
+            const index: i32 = @intCast(k);
+            _ = SafeArrayPutElement(a, &index, &x);
+        }
+    }
+    out.* = a;
+    return S_OK;
+}
+
+fn trEnclosing(s: *ITextRange, out: *?*anyopaque) callconv(.winapi) HRESULT {
+    const e = ofRangeIface(s).el;
+    _ = e.node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    _ = e.addRef();
+    out.* = &e.simple;
+    return S_OK;
+}
+
+fn trText(s: *ITextRange, max: i32, out: *?[*:0]u16) callconv(.winapi) HRESULT {
+    out.* = null;
+    const r = ofRangeIface(s);
+    const t = r.text() catch |err| return if (err == error.Gone) UIA_E_ELEMENTNOTAVAILABLE else E_OUTOFMEMORY;
+    defer heap.free(t);
+    if (max < -1) return E_INVALIDARG;
+    var part = t[r.start..r.end];
+    if (max >= 0 and part.len > @as(usize, @intCast(max))) part = part[0..@intCast(max)];
+    out.* = SysAllocStringLen(part.ptr, @intCast(part.len)) orelse return E_OUTOFMEMORY;
+    return S_OK;
+}
+
+fn trMove(s: *ITextRange, unit_id: i32, count: i32, out: *i32) callconv(.winapi) HRESULT {
+    out.* = 0;
+    const r = ofRangeIface(s);
+    const t = r.text() catch |err| return if (err == error.Gone) UIA_E_ELEMENTNOTAVAILABLE else E_OUTOFMEMORY;
+    defer heap.free(t);
+    const unit: uia_text.Unit = @fromBackingInt(@intCast(unit_id));
+    const degenerate = r.start == r.end;
+    // From the start of the unit holding the range's start, `count` units on; then a unit wide unless it was empty.
+    const from = uia_text.expand(t, r.start, unit).start;
+    const m = uia_text.moveBy(t, from, unit, count);
+    out.* = m.moved;
+    r.start = @intCast(m.at);
+    r.end = if (degenerate) r.start else @intCast(uia_text.expand(t, m.at, unit).end);
+    if (!degenerate and r.end == r.start and r.start == t.len and t.len > 0) r.start = @intCast(uia_text.prev(t, t.len, unit));
+    return S_OK;
+}
+
+fn trMoveEndpoint(s: *ITextRange, which: i32, unit_id: i32, count: i32, out: *i32) callconv(.winapi) HRESULT {
+    out.* = 0;
+    const r = ofRangeIface(s);
+    const t = r.text() catch |err| return if (err == error.Gone) UIA_E_ELEMENTNOTAVAILABLE else E_OUTOFMEMORY;
+    defer heap.free(t);
+    const m = uia_text.moveBy(t, endpoint(r, which), @fromBackingInt(@intCast(unit_id)), count);
+    out.* = m.moved;
+    setEndpoint(r, which, @intCast(m.at));
+    return S_OK;
+}
+
+/// One end moved; the other follows when they would cross.
+fn setEndpoint(r: *TextRange, which: i32, at: u32) void {
+    if (which == 0) {
+        r.start = at;
+        if (r.end < at) r.end = at;
+    } else {
+        r.end = at;
+        if (r.start > at) r.start = at;
+    }
+}
+
+fn trMoveEndpointByRange(s: *ITextRange, which: i32, other: ?*ITextRange, other_which: i32) callconv(.winapi) HRESULT {
+    const r = ofRangeIface(s);
+    const o = ours(other) orelse return E_INVALIDARG;
+    if (r.el != o.el) return E_INVALIDARG;
+    setEndpoint(r, which, endpoint(o, other_which));
+    return S_OK;
+}
+
+fn trNoSelect(s: *ITextRange) callconv(.winapi) HRESULT {
+    _ = ofRangeIface(s).el.node() orelse return UIA_E_ELEMENTNOTAVAILABLE;
+    // ponytail: zui takes a field's caret from the keyboard alone; a select request if screen readers need it.
+    return UIA_E_INVALIDOPERATION;
+}
+
+fn trScroll(_: *ITextRange, _: w32.BOOL) callconv(.winapi) HRESULT {
+    return S_OK;
+}
+
+fn trChildren(_: *ITextRange, out: *?*SAFEARRAY) callconv(.winapi) HRESULT {
+    out.* = interfaces(&.{}) orelse return E_OUTOFMEMORY;
+    return S_OK;
+}
+
 /// At most this many requests wait for the frame loop; past it they're refused.
 pub const max_requests = 32;
 
@@ -754,6 +1252,19 @@ pub const Provider = struct {
             if (c.toggle and uia.patternsOf(b).toggle) changed(e, prop_toggle_state, intOf(@intFromBool(a.state.checked)), intOf(@intFromBool(b.state.checked)));
             if (c.range) if (a.range) |ra| if (b.range) |rb| changed(e, prop_range_value, realOf(ra.value), realOf(rb.value));
             if (c.enabled) changed(e, prop_enabled, boolOf(!a.state.disabled), boolOf(!b.state.disabled));
+            const pats = uia.patternsOf(b);
+            if (pats.text and c.value) _ = UiaRaiseAutomationEvent(&e.simple, event_text_changed);
+            if (pats.text and c.caret) _ = UiaRaiseAutomationEvent(&e.simple, event_text_selection);
+        }
+        // An item newly chosen is told, whether or not a client holds it (Narrator follows a list's choice).
+        for (p.snap.nodes, 0..) |*b, i| {
+            if (!uia.isSelectionItem(b) or !uia.isSelected(b)) continue;
+            const was = p.old.find(p.snap.keys[i]) orelse continue;
+            if (uia.isSelected(&p.old.nodes[was])) continue;
+            if (p.elementFor(p.snap.keys[i])) |e| {
+                _ = UiaRaiseAutomationEvent(&e.simple, event_element_selected);
+                _ = e.release();
+            } else |_| {}
         }
         const key = if (p.snap.focused()) |i| p.snap.keys[i] else 0;
         if (key != p.focus_key) {
@@ -847,4 +1358,89 @@ test "#331: elements answer from the tree, navigate it, and their patterns' requ
     // The next frame without OK: its element is gone.
     p.update(&[_]semantics.Node{ nodes[0], nodes[2] }, "Test");
     try std.testing.expectEqual(UIA_E_ELEMENTNOTAVAILABLE, ok.vt.GetPropertyValue(ok, prop_name, &v));
+}
+
+test "#1080: a field's text by units and its selection; a tab strip's chosen tab and its items (Windows)" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    var nodes = [_]semantics.Node{
+        .{ .id = @fromBackingInt(@intCast(20)), .role = .text_input, .label = "Note", .value = "one two\nthree", .state = .{ .takes_focus = true }, .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 20 }, .parent = null, .depth = 0, .caret = .{ .at = 7, .anchor = 4 } },
+        .{ .id = @fromBackingInt(@intCast(21)), .role = .tab_list, .label = "Tabs", .value = "", .state = .{}, .bounds = .{ .x = 0, .y = 30, .w = 100, .h = 20 }, .parent = null, .depth = 0 },
+        .{ .id = @fromBackingInt(@intCast(22)), .role = .tab, .label = "One", .value = "", .state = .{}, .bounds = .{ .x = 0, .y = 30, .w = 50, .h = 20 }, .parent = 1, .depth = 1 },
+        .{ .id = @fromBackingInt(@intCast(23)), .role = .tab, .label = "Two", .value = "", .state = .{ .selected = true }, .bounds = .{ .x = 50, .y = 30, .w = 50, .h = 20 }, .parent = 1, .depth = 1 },
+    };
+    const p = Provider.create(gpa, @ptrFromInt(1)) orelse return error.SkipZigTest;
+    defer p.close();
+    p.update(&nodes, "Test");
+    const field = try p.elementFor(p.snap.keys[0]);
+    defer _ = field.release();
+    var pat: ?*anyopaque = null;
+    try std.testing.expectEqual(S_OK, field.simple.vt.GetPatternProvider(&field.simple, pattern_text, &pat));
+    const text: *IText = @ptrCast(@alignCast(pat.?));
+    defer _ = text.vt.Release(text);
+    var out: ?*anyopaque = null;
+    try std.testing.expectEqual(S_OK, text.vt.get_DocumentRange(text, &out));
+    const doc: *ITextRange = @ptrCast(@alignCast(out.?));
+    defer _ = doc.vt.Release(doc);
+    var s: ?[*:0]u16 = null;
+    try std.testing.expectEqual(S_OK, doc.vt.GetText(doc, -1, &s));
+    try std.testing.expectEqualSlices(u16, L("one two\nthree"), std.mem.span(s.?));
+    SysFreeString(s);
+    // The first word, then moved to the third: by line it's the last line.
+    try std.testing.expectEqual(S_OK, doc.vt.ExpandToEnclosingUnit(doc, 2));
+    try std.testing.expectEqual(S_OK, doc.vt.GetText(doc, -1, &s));
+    try std.testing.expectEqualSlices(u16, L("one "), std.mem.span(s.?));
+    SysFreeString(s);
+    var moved: i32 = 0;
+    try std.testing.expectEqual(S_OK, doc.vt.Move(doc, 2, 2, &moved));
+    try std.testing.expectEqual(@as(i32, 2), moved);
+    try std.testing.expectEqual(S_OK, doc.vt.GetText(doc, -1, &s));
+    try std.testing.expectEqualSlices(u16, L("three"), std.mem.span(s.?));
+    SysFreeString(s);
+    try std.testing.expectEqual(S_OK, doc.vt.FindText(doc, L("THREE"), 0, 1, &out));
+    const found: *ITextRange = @ptrCast(@alignCast(out.?));
+    defer _ = found.vt.Release(found);
+    var same_range: w32.BOOL = 0;
+    try std.testing.expectEqual(S_OK, found.vt.Compare(found, doc, &same_range));
+    try std.testing.expectEqual(@as(w32.BOOL, 1), same_range);
+    // The selection: "two" (bytes 4 to 7).
+    var arr: ?*SAFEARRAY = null;
+    try std.testing.expectEqual(S_OK, text.vt.GetSelection(text, &arr));
+    var sel: ?*ITextRange = null;
+    const zero: i32 = 0;
+    try std.testing.expect(SafeArrayGetElement(arr.?, &zero, @ptrCast(&sel)) >= 0);
+    _ = SafeArrayDestroy(arr.?);
+    defer _ = sel.?.vt.Release(sel.?);
+    try std.testing.expectEqual(S_OK, sel.?.vt.GetText(sel.?, -1, &s));
+    try std.testing.expectEqualSlices(u16, L("two"), std.mem.span(s.?));
+    SysFreeString(s);
+    // The strip names its chosen tab; a tab chosen already is selected without a press.
+    const strip = try p.elementFor(p.snap.keys[1]);
+    defer _ = strip.release();
+    try std.testing.expectEqual(S_OK, strip.simple.vt.GetPatternProvider(&strip.simple, pattern_selection, &pat));
+    const selection: *ISelection = @ptrCast(@alignCast(pat.?));
+    defer _ = selection.vt.Release(selection);
+    try std.testing.expectEqual(S_OK, selection.vt.GetSelection(selection, &arr));
+    var chosen: ?*ISimple = null;
+    try std.testing.expect(SafeArrayGetElement(arr.?, &zero, @ptrCast(&chosen)) >= 0);
+    _ = SafeArrayDestroy(arr.?);
+    defer _ = chosen.?.vt.Release(chosen.?);
+    try std.testing.expectEqual(p.snap.keys[3], ofSimple(chosen.?).key);
+    const one = try p.elementFor(p.snap.keys[2]);
+    defer _ = one.release();
+    try std.testing.expectEqual(S_OK, one.simple.vt.GetPatternProvider(&one.simple, pattern_invoke, &pat));
+    try std.testing.expectEqual(@as(?*anyopaque, null), pat);
+    try std.testing.expectEqual(S_OK, one.simple.vt.GetPatternProvider(&one.simple, pattern_selection_item, &pat));
+    const item: *ISelectionItem = @ptrCast(@alignCast(pat.?));
+    defer _ = item.vt.Release(item);
+    try std.testing.expectEqual(S_OK, item.vt.Select(item));
+    try std.testing.expectEqual(S_OK, chosen.?.vt.GetPatternProvider(chosen.?, pattern_selection_item, &pat));
+    const two: *ISelectionItem = @ptrCast(@alignCast(pat.?));
+    defer _ = two.vt.Release(two);
+    try std.testing.expectEqual(S_OK, two.vt.Select(two));
+    const asked = p.takeRequests();
+    try std.testing.expectEqual(@as(usize, 1), asked.len); // only One's: Two is chosen already
+    try std.testing.expectEqual(@as(f32, 25), asked[0].click.x);
 }
