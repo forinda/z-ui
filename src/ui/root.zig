@@ -599,6 +599,8 @@ test {
     _ = @import("time/time.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/load.zig");
+    _ = @import("media/video.zig");
+    _ = @import("media/test_video.zig");
     _ = @import("media/png.zig");
     _ = @import("media/jpeg.zig");
     _ = @import("media/animation.zig");

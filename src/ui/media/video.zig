@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: MIT
+
+//! #982: video, `zui.media.Video`: a video file's tracks from its container, the first frame decoded as a poster,
+//! and playback (`Player`): a clock (`play`, `pause`, `seek`, `rate`), frames decoded ahead into a bounded queue,
+//! the frame due at a time shown and late ones dropped.
+//!
+//! Containers and codecs come as their own stories (#983 MP4, #984 WebM, #985 VP8...): each is a variant of
+//! `Container` and `Decoder` here. Until then the only ones are zui's test video (`test_video.zig`), read in test
+//! builds alone.
+//!
+//! A seek lands on the keyframe at or before the time asked and decodes forward to it, so the picture is the one at
+//! that time whatever came before. Frames are premultiplied ARGB at the video's size.
+//!
+//! ponytail: frames decoded on the caller's thread by `Player.update`, a queue's worth at a time; off the frame
+//! thread on `run`'s `Io` once a real codec makes it worth it (#985). One video track, the first.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const png = @import("png.zig");
+const test_video = @import("test_video.zig");
+
+const Image = png.Image;
+
+pub const TrackKind = enum { video, audio, subtitle };
+
+/// What a track's packets are, as decoders know them.
+pub const Codec = enum {
+    /// zui's test codec (`test_video.zig`).
+    test_intra,
+};
+
+pub const Track = struct {
+    kind: TrackKind,
+    codec: Codec,
+    /// A video track's picture size in pixels.
+    width: u32 = 0,
+    height: u32 = 0,
+};
+
+/// A packet: one frame's coded bytes, borrowed from the video's.
+pub const Packet = struct { pts_ns: i64, keyframe: bool, data: []const u8 };
+
+pub const Options = struct {
+    /// A frame's pixels at most; past it `TooLarge`, before anything is decoded.
+    max_pixels: u64 = 1 << 26,
+    /// The bytes kept as the caller's, not copied (they must outlive the video).
+    borrow: bool = false,
+};
+
+pub const Error = error{ Unsupported, Malformed, TooLarge, OutOfMemory };
+
+/// The containers read, one variant each.
+const Container = union(enum) {
+    testing: test_video.Container,
+
+    fn count(c: *const Container) usize {
+        return switch (c.*) {
+            .testing => |t| t.packets.len,
+        };
+    }
+
+    fn packet(c: *const Container, i: usize) Packet {
+        return switch (c.*) {
+            .testing => |t| .{ .pts_ns = @as(i64, t.packets[i].pts_ms) * std.time.ns_per_ms, .keyframe = t.packets[i].keyframe, .data = t.packets[i].data },
+        };
+    }
+
+    fn deinit(c: *Container, gpa: std.mem.Allocator) void {
+        switch (c.*) {
+            .testing => |*t| t.deinit(gpa),
+        }
+    }
+};
+
+/// The decoders, one variant a codec.
+const Decoder = union(Codec) {
+    test_intra: test_video.Decoder,
+
+    fn of(codec: Codec) Decoder {
+        return switch (codec) {
+            .test_intra => .{ .test_intra = .{} },
+        };
+    }
+
+    fn reset(d: *Decoder) void {
+        switch (d.*) {
+            .test_intra => |*t| t.reset(),
+        }
+    }
+
+    /// `p` into `out`; a frame that doesn't decode `Malformed` (skipped).
+    fn decode(d: *Decoder, p: Packet, out: []u32) error{Malformed}!void {
+        switch (d.*) {
+            .test_intra => |*t| try t.decode(p.keyframe, p.data, out),
+        }
+    }
+};
+
+/// A video: its tracks, its length, its first frame.
+pub const Video = struct {
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    owned: bool,
+    container: Container,
+    tracks: []Track,
+    /// The video track `Player` shows.
+    video_track: usize,
+    width: u32,
+    height: u32,
+    /// From the first packet's time to the last frame's end: worked out from the packets, never taken from a
+    /// header that may lie.
+    duration_ns: i64,
+    /// The first frame that decodes: what a preview shows before playing.
+    poster: Image,
+
+    pub fn open(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Video {
+        if (!(builtin.is_test and test_video.isTestVideo(bytes))) return error.Unsupported;
+        const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
+        errdefer if (!opts.borrow) gpa.free(kept);
+        var container: Container = .{ .testing = test_video.Container.parse(gpa, kept, opts.max_pixels) catch |e| return switch (e) {
+            error.Malformed => error.Malformed,
+            error.TooLarge => error.TooLarge,
+            error.OutOfMemory => error.OutOfMemory,
+        } };
+        errdefer container.deinit(gpa);
+        const w = container.testing.width;
+        const h = container.testing.height;
+        const tracks = try gpa.alloc(Track, 1);
+        errdefer gpa.free(tracks);
+        tracks[0] = .{ .kind = .video, .codec = .test_intra, .width = w, .height = h };
+        const n = container.count();
+        if (n == 0) return error.Malformed;
+        const poster = try posterOf(gpa, &container, tracks[0].codec, w, h);
+        return .{
+            .gpa = gpa,
+            .bytes = kept,
+            .owned = !opts.borrow,
+            .container = container,
+            .tracks = tracks,
+            .video_track = 0,
+            .width = w,
+            .height = h,
+            .duration_ns = durationOf(&container),
+            .poster = poster,
+        };
+    }
+
+    pub fn deinit(v: *Video) void {
+        v.poster.deinit(v.gpa);
+        v.gpa.free(v.tracks);
+        v.container.deinit(v.gpa);
+        if (v.owned) v.gpa.free(v.bytes);
+    }
+
+    /// The packets' count, and one of them.
+    pub fn packetCount(v: *const Video) usize {
+        return v.container.count();
+    }
+    pub fn packet(v: *const Video, i: usize) Packet {
+        return v.container.packet(i);
+    }
+
+    /// The keyframe a seek to `t_ns` starts decoding from: the last at or before it, else the first.
+    pub fn keyframeBefore(v: *const Video, t_ns: i64) usize {
+        var found: ?usize = null;
+        for (0..v.packetCount()) |i| {
+            const p = v.packet(i);
+            if (p.pts_ns > t_ns) break;
+            if (p.keyframe) found = i;
+        }
+        if (found) |i| return i;
+        for (0..v.packetCount()) |i| if (v.packet(i).keyframe) return i;
+        return 0;
+    }
+};
+
+/// The first frame that decodes (a black one when none does).
+fn posterOf(gpa: std.mem.Allocator, c: *const Container, codec: Codec, w: u32, h: u32) error{OutOfMemory}!Image {
+    const px = try gpa.alloc(u32, @as(usize, w) * h);
+    @memset(px, 0xFF000000);
+    var d: Decoder = .of(codec);
+    // ponytail: the first `max_poster_tries` packets only; a video whose first picture comes later shows black.
+    for (0..@min(c.count(), max_poster_tries)) |i| {
+        d.decode(c.packet(i), px) catch continue;
+        break;
+    }
+    return .{ .width = w, .height = h, .pixels = px };
+}
+
+const max_poster_tries = 64;
+
+fn durationOf(c: *const Container) i64 {
+    const n = c.count();
+    const first = c.packet(0).pts_ns;
+    const last = c.packet(n - 1).pts_ns;
+    // The last frame shows as long as the one before it did.
+    const tail = if (n > 1) last - c.packet(n - 2).pts_ns else 0;
+    return last - first + tail;
+}
+
+/// Media time against the wall clock: playing or paused, at a rate, moved by seeks. Times in nanoseconds.
+pub const Clock = struct {
+    playing: bool = false,
+    rate: f64 = 1,
+    /// Media time at `base_wall_ns`.
+    base_ns: i64 = 0,
+    base_wall_ns: i64 = 0,
+
+    pub const min_rate = 0.0625;
+    pub const max_rate = 16;
+
+    /// The media time at `wall_ns` (never before 0).
+    pub fn at(c: Clock, wall_ns: i64) i64 {
+        if (!c.playing) return c.base_ns;
+        const run: f64 = @floatFromInt(wall_ns -| c.base_wall_ns);
+        const moved: i64 = @intFromFloat(std.math.clamp(run * c.rate, -9e18, 9e18));
+        return @max(0, c.base_ns +| moved);
+    }
+
+    /// The wall time media time reaches `t_ns` (null paused).
+    pub fn wallAt(c: Clock, t_ns: i64) ?i64 {
+        if (!c.playing) return null;
+        const left: f64 = @floatFromInt(t_ns -| c.base_ns);
+        return c.base_wall_ns +| @as(i64, @intFromFloat(std.math.clamp(@ceil(left / c.rate), -9e18, 9e18)));
+    }
+
+    fn rebase(c: *Clock, wall_ns: i64) void {
+        c.base_ns = c.at(wall_ns);
+        c.base_wall_ns = wall_ns;
+    }
+
+    pub fn play(c: *Clock, wall_ns: i64) void {
+        c.rebase(wall_ns);
+        c.playing = true;
+    }
+
+    pub fn pause(c: *Clock, wall_ns: i64) void {
+        c.rebase(wall_ns);
+        c.playing = false;
+    }
+
+    pub fn seek(c: *Clock, t_ns: i64, wall_ns: i64) void {
+        c.base_ns = @max(0, t_ns);
+        c.base_wall_ns = wall_ns;
+    }
+
+    /// A rate held to `min_rate`..`max_rate` (not finite: 1).
+    pub fn setRate(c: *Clock, rate: f64, wall_ns: i64) void {
+        c.rebase(wall_ns);
+        c.rate = if (std.math.isFinite(rate)) std.math.clamp(rate, min_rate, max_rate) else 1;
+    }
+};
+
+pub const PlayerOptions = struct {
+    /// Frames decoded ahead at most.
+    max_frames: u32 = 8,
+    /// Their pixels together at most (at least one frame is kept whatever its size).
+    max_bytes: usize = 64 << 20,
+    /// Packets in a row that don't decode before playback fails (a stream with no picture in it).
+    max_failures: u32 = 64,
+};
+
+/// Playing a video's frames: what shows now, and when the next is due.
+pub const Player = struct {
+    gpa: std.mem.Allocator,
+    video: *const Video,
+    clock: Clock = .{},
+    decoder: Decoder,
+    opts: PlayerOptions,
+    /// The next packet to decode.
+    next: usize = 0,
+    /// Buffers of frames decoded ahead, in time order (`ahead` of them, from `head`), each `pts`'s.
+    slots: [][]u32,
+    pts: []i64,
+    head: usize = 0,
+    ahead: usize = 0,
+    /// The frame on screen.
+    shown: Image,
+    shown_pts: i64 = 0,
+    state: State = .ready,
+    /// Frames decoded but never shown, late (counted; `Stats`).
+    dropped: u64 = 0,
+    failures: u32 = 0,
+
+    pub const State = enum {
+        ready,
+        /// Its last frame shown, at its end: `play` again starts over.
+        ended,
+        /// Too many packets in a row didn't decode: the last frame stays.
+        failed,
+    };
+
+    pub fn init(gpa: std.mem.Allocator, video: *const Video, opts: PlayerOptions) error{OutOfMemory}!Player {
+        const frame = @as(usize, video.width) * video.height;
+        const frames = std.math.clamp(opts.max_bytes / @max(1, frame * 4), 1, @max(1, opts.max_frames));
+        const slots = try gpa.alloc([]u32, frames);
+        var made: usize = 0;
+        errdefer {
+            for (slots[0..made]) |s| gpa.free(s);
+            gpa.free(slots);
+        }
+        while (made < frames) : (made += 1) slots[made] = try gpa.alloc(u32, frame);
+        const pts = try gpa.alloc(i64, frames);
+        errdefer gpa.free(pts);
+        const shown = try gpa.dupe(u32, video.poster.pixels);
+        var p: Player = .{
+            .gpa = gpa,
+            .video = video,
+            .decoder = .of(video.tracks[video.video_track].codec),
+            .opts = opts,
+            .slots = slots,
+            .pts = pts,
+            .shown = .{ .width = video.width, .height = video.height, .pixels = shown },
+        };
+        p.seekTo(0);
+        return p;
+    }
+
+    pub fn deinit(p: *Player) void {
+        for (p.slots) |s| p.gpa.free(s);
+        p.gpa.free(p.slots);
+        p.gpa.free(p.pts);
+        p.gpa.free(p.shown.pixels);
+    }
+
+    pub fn play(p: *Player, wall_ns: i64) void {
+        if (p.state == .ended) {
+            p.seekTo(0);
+            p.clock.seek(0, wall_ns);
+        }
+        if (p.state == .failed) return;
+        p.clock.play(wall_ns);
+    }
+
+    pub fn pause(p: *Player, wall_ns: i64) void {
+        p.clock.pause(wall_ns);
+    }
+
+    pub fn setRate(p: *Player, rate: f64, wall_ns: i64) void {
+        p.clock.setRate(rate, wall_ns);
+    }
+
+    /// The picture at `t_ns` (held to the video's length), from the keyframe before it; playing or paused
+    /// as it was.
+    pub fn seek(p: *Player, t_ns: i64, wall_ns: i64) void {
+        const t = std.math.clamp(t_ns, 0, p.video.duration_ns);
+        if (p.state == .ended) p.state = .ready;
+        p.seekTo(t);
+        p.clock.seek(t, wall_ns);
+    }
+
+    fn seekTo(p: *Player, t_ns: i64) void {
+        p.head = 0;
+        p.ahead = 0;
+        p.decoder.reset();
+        p.failures = 0;
+        const v = p.video;
+        const first = v.packet(0).pts_ns;
+        const key = v.keyframeBefore(first + t_ns);
+        var i = key;
+        while (i < v.packetCount()) : (i += 1) {
+            const pk = v.packet(i);
+            if (pk.pts_ns - first > t_ns and i > key) break;
+            p.decoder.decode(pk, p.shown.pixels) catch continue;
+            p.shown_pts = pk.pts_ns - first;
+        }
+        p.next = i;
+    }
+
+    /// What `update` gives: the frame to draw and when the next is due on the wall clock (null: none is, paused,
+    /// ended or failed).
+    pub const Shown = struct { image: *const Image, next_wall_ns: ?i64 };
+
+    /// Frames decoded ahead, the one due at `wall_ns` taken (those before it dropped), the end noticed.
+    pub fn update(p: *Player, wall_ns: i64) Shown {
+        const v = p.video;
+        const first = v.packet(0).pts_ns;
+        const now = p.clock.at(wall_ns);
+        var took = false;
+        // Frames due taken, the queue filled again while the ones it held were all due (a stall).
+        while (true) {
+            p.fill(first);
+            while (p.ahead > 0 and p.pts[p.head] <= now) {
+                if (took) p.dropped += 1;
+                std.mem.swap([]u32, &p.slots[p.head], &p.shown.pixels);
+                p.shown_pts = p.pts[p.head];
+                p.head = (p.head + 1) % p.slots.len;
+                p.ahead -= 1;
+                took = true;
+            }
+            if (p.ahead > 0 or p.next >= v.packetCount() or p.state == .failed) break;
+        }
+        p.fill(first);
+        if (p.ahead == 0 and p.next >= v.packetCount() and p.state == .ready and now >= v.duration_ns) {
+            p.state = .ended;
+            p.clock.pause(wall_ns);
+            p.clock.seek(v.duration_ns, wall_ns);
+        }
+        const due: ?i64 = if (p.ahead > 0) p.pts[p.head] else if (p.state == .ready and p.next >= v.packetCount()) v.duration_ns else null;
+        return .{ .image = &p.shown, .next_wall_ns = if (due) |d| p.clock.wallAt(d) else null };
+    }
+
+    /// Packets decoded into free slots until the queue is full or the packets end.
+    fn fill(p: *Player, first: i64) void {
+        const v = p.video;
+        while (p.ahead < p.slots.len and p.next < v.packetCount() and p.state != .failed) {
+            const pk = v.packet(p.next);
+            p.next += 1;
+            const slot = (p.head + p.ahead) % p.slots.len;
+            p.decoder.decode(pk, p.slots[slot]) catch {
+                p.failures += 1;
+                if (p.failures >= p.opts.max_failures) p.state = .failed;
+                continue;
+            };
+            p.failures = 0;
+            p.pts[slot] = pk.pts_ns - first;
+            p.ahead += 1;
+        }
+    }
+};
+
+const testing = std.testing;
+const ms = std.time.ns_per_ms;
+
+/// Test-only: a test video of `n` frames 40 ms apart, a keyframe every `gop` (red rising by 1 each frame).
+fn testVideo(gpa: std.mem.Allocator, n: usize, gop: usize) ![]u8 {
+    const packets = try gpa.alloc(test_video.Packet, n);
+    defer gpa.free(packets);
+    const datas = try gpa.alloc([3]u8, n);
+    defer gpa.free(datas);
+    for (packets, datas, 0..) |*p, *d, i| {
+        const key = i % gop == 0;
+        d.* = if (key) .{ @intCast(i % 256), 0, 0 } else .{ 1, 0, 0 };
+        p.* = .{ .pts_ms = @intCast(i * 40), .keyframe = key, .data = d };
+    }
+    return test_video.encode(gpa, 4, 3, packets);
+}
+
+fn red(img: *const Image) u8 {
+    return @truncate(img.pixels[0] >> 16);
+}
+
+test "#982: a video's track, size, length and poster" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 10, 4);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    try testing.expectEqual(@as(usize, 1), v.tracks.len);
+    try testing.expectEqual(TrackKind.video, v.tracks[0].kind);
+    try testing.expectEqual(@as(u32, 4), v.width);
+    try testing.expectEqual(@as(i64, 400 * ms), v.duration_ns);
+    try testing.expectEqual(test_video.argb(.{ 0, 0, 0 }), v.poster.pixels[0]);
+    try testing.expectError(error.Unsupported, Video.open(gpa, "not a video", .{}));
+    try testing.expectEqual(@as(usize, 4), v.keyframeBefore(5 * 40 * ms));
+    try testing.expectEqual(@as(usize, 8), v.keyframeBefore(9 * 40 * ms));
+    try testing.expectEqual(@as(usize, 4), v.keyframeBefore(4 * 40 * ms)); // exactly at it
+}
+
+test "#982: the clock: playing, paused, a seek, a rate held to its range" {
+    var c: Clock = .{};
+    try testing.expectEqual(@as(i64, 0), c.at(5 * ms));
+    c.play(10 * ms);
+    try testing.expectEqual(@as(i64, 30 * ms), c.at(40 * ms));
+    try testing.expectEqual(@as(i64, 0), c.at(0)); // before it started: never before 0
+    try testing.expectEqual(@as(?i64, 110 * ms), c.wallAt(100 * ms));
+    c.setRate(2, 40 * ms);
+    try testing.expectEqual(@as(i64, 50 * ms), c.at(50 * ms));
+    c.pause(60 * ms);
+    try testing.expectEqual(@as(i64, 70 * ms), c.at(1000 * ms));
+    try testing.expectEqual(@as(?i64, null), c.wallAt(100 * ms));
+    c.seek(-5, 70 * ms);
+    try testing.expectEqual(@as(i64, 0), c.at(80 * ms));
+    c.setRate(std.math.nan(f64), 0);
+    try testing.expectEqual(@as(f64, 1), c.rate);
+    c.setRate(1000, 0);
+    try testing.expectEqual(Clock.max_rate, c.rate);
+}
+
+test "#982: playing: each frame at its time, late ones dropped, the end held, play again from the start" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 10, 4);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{ .max_frames = 3 });
+    defer p.deinit();
+    try testing.expectEqual(@as(u8, 0), red(p.update(0).image));
+    p.play(1000 * ms);
+    try testing.expectEqual(@as(u8, 1), red(p.update(1000 * ms + 40 * ms).image)); // due exactly now
+    var s = p.update(1000 * ms + 45 * ms);
+    try testing.expectEqual(@as(u8, 1), red(s.image));
+    try testing.expectEqual(@as(?i64, 1000 * ms + 80 * ms), s.next_wall_ns);
+    // A long stall: frames 2..6 late, 7 shown (keyframe 4, then +1s).
+    s = p.update(1000 * ms + 290 * ms);
+    try testing.expectEqual(@as(u8, 7), red(s.image));
+    try testing.expect(p.dropped > 0);
+    s = p.update(1000 * ms + 400 * ms); // its end exactly
+    try testing.expectEqual(@as(u8, 9), red(s.image));
+    try testing.expectEqual(Player.State.ended, p.state);
+    try testing.expectEqual(@as(?i64, null), s.next_wall_ns);
+    p.play(2000 * ms);
+    try testing.expectEqual(@as(u8, 0), red(p.update(2000 * ms).image));
+}
+
+test "#982: a seek decodes from the keyframe before it; past the end the last frame" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 10, 4);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{});
+    defer p.deinit();
+    p.seek(6 * 40 * ms + 10 * ms, 0);
+    try testing.expectEqual(@as(u8, 6), red(p.update(0).image)); // keyframe 4 (red 4), +1, +1
+    p.seek(6 * 40 * ms, 0); // exactly at a frame
+    try testing.expectEqual(@as(u8, 6), red(p.update(0).image));
+    p.seek(1 << 50, 0);
+    try testing.expectEqual(@as(u8, 9), red(p.update(0).image));
+    try testing.expectEqual(v.duration_ns, p.clock.at(0)); // held to its length
+    p.seek(-7, 0);
+    try testing.expectEqual(@as(u8, 0), red(p.update(0).image));
+}
+
+test "#982: the queue's memory bounded; a stream with no picture fails, its frame kept" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 10, 4);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{ .max_frames = 100, .max_bytes = 4 * 3 * 4 * 2 });
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 2), p.slots.len);
+    var one = try Player.init(gpa, &v, .{ .max_bytes = 1 });
+    defer one.deinit();
+    try testing.expectEqual(@as(usize, 1), one.slots.len);
+    // Deltas only: nothing decodes.
+    const none = try test_video.encode(gpa, 2, 2, &.{
+        .{ .pts_ms = 0, .keyframe = false, .data = &.{ 1, 1, 1 } },
+        .{ .pts_ms = 40, .keyframe = false, .data = &.{ 1, 1, 1 } },
+        .{ .pts_ms = 80, .keyframe = false, .data = &.{ 1, 1, 1 } },
+    });
+    defer gpa.free(none);
+    var nv = try Video.open(gpa, none, .{});
+    defer nv.deinit();
+    var np = try Player.init(gpa, &nv, .{ .max_failures = 2 });
+    defer np.deinit();
+    np.play(0);
+    const s = np.update(10 * ms);
+    try testing.expectEqual(Player.State.failed, np.state);
+    try testing.expectEqual(@as(u32, 0xFF000000), s.image.pixels[0]);
+    // Failures count in a row: one between pictures doesn't add up.
+    const some = try test_video.encode(gpa, 2, 2, &.{
+        .{ .pts_ms = 0, .keyframe = true, .data = &.{ 1, 1, 1 } },
+        .{ .pts_ms = 40, .keyframe = false, .data = &.{1} },
+        .{ .pts_ms = 80, .keyframe = true, .data = &.{ 2, 2, 2 } },
+        .{ .pts_ms = 120, .keyframe = false, .data = &.{1} },
+        .{ .pts_ms = 160, .keyframe = true, .data = &.{ 3, 3, 3 } },
+    });
+    defer gpa.free(some);
+    var sv = try Video.open(gpa, some, .{});
+    defer sv.deinit();
+    var sp = try Player.init(gpa, &sv, .{ .max_failures = 2 });
+    defer sp.deinit();
+    sp.play(0);
+    _ = sp.update(1000 * ms);
+    try testing.expectEqual(Player.State.ended, sp.state);
+}
+
+test "#982: hostile videos: every prefix and byte flip opens or fails, plays without a panic; out of memory leaks nothing" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 6, 3);
+    defer gpa.free(bytes);
+    const Run = struct {
+        fn run(a: std.mem.Allocator, b: []const u8) !void {
+            var v = Video.open(a, b, .{ .max_pixels = 1 << 12 }) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => return,
+            };
+            defer v.deinit();
+            var p = try Player.init(a, &v, .{ .max_frames = 2 });
+            defer p.deinit();
+            p.play(0);
+            _ = p.update(100 * ms);
+            p.seek(130 * ms, 100 * ms);
+            _ = p.update(1000 * ms);
+        }
+    };
+    for (0..bytes.len) |n| try Run.run(gpa, bytes[0..n]);
+    const flipped = try gpa.dupe(u8, bytes);
+    defer gpa.free(flipped);
+    for (0..flipped.len) |i| for ([_]u8{ 0x01, 0x80, 0xFF }) |m| {
+        flipped[i] ^= m;
+        try Run.run(gpa, flipped);
+        flipped[i] ^= m;
+    };
+    try testing.checkAllAllocationFailures(gpa, Run.run, .{bytes});
+}
