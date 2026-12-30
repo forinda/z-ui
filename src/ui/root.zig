@@ -605,6 +605,7 @@ test {
     _ = @import("widgets/ellipse.zig");
     _ = @import("widgets/drop_zone.zig");
     _ = @import("widgets/captions.zig");
+    _ = @import("widgets/video_player.zig");
     _ = @import("core/Task.zig");
     _ = @import("media/thumbnail.zig");
     _ = @import("icons/icons.zig");

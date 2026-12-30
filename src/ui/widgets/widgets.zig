@@ -182,6 +182,12 @@ pub const DropZoneResult = @import("drop_zone.zig").Result;
 /// #995: the cues of a subtitle track showing at a time, over a video.
 pub const captions = @import("captions.zig").captions;
 pub const CaptionsOptions = @import("captions.zig").Options;
+/// #994: a video played in a rect, its controls and captions over it.
+pub const videoPlayer = @import("video_player.zig").videoPlayer;
+pub const VideoView = @import("video_player.zig").VideoView;
+pub const VideoOptions = @import("video_player.zig").Options;
+pub const VideoResult = @import("video_player.zig").Result;
+pub const VideoCaptionTrack = @import("video_player.zig").CaptionTrack;
 pub const focusEdge = @import("common.zig").focusEdge;
 pub const focusOutline = @import("common.zig").focusOutline;
 pub const focusEdgeWith = @import("common.zig").focusEdgeWith;
