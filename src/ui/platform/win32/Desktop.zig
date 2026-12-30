@@ -34,6 +34,7 @@ const dialog = @import("dialog.zig");
 const instance = @import("instance.zig");
 const services = @import("services.zig");
 const tray_win = @import("tray.zig");
+const print_win = @import("print.zig");
 const Inhibit = @import("../portal/inhibit.zig").Inhibit;
 
 const log = std.log.scoped(.win32);
@@ -65,9 +66,23 @@ awake: u32 = 0,
 tray: tray_win.Tray,
 /// #1062: Credential Manager.
 keyring: services.Keyring,
+/// #1063: the printers and settings the print dialog chose, by its id (`Prepared.token`), the newest last.
+printers: std.ArrayList(Printer) = .empty,
+/// #1063: what `prepared`'s settings name, until `clearPrints`.
+print_arena: std.heap.ArenaAllocator.State = .{},
+
+/// The printers kept for `printPdf` (#1063): older ones are let go.
+const max_printers = 8;
+const Printer = struct { token: u32, chosen: print_win.Chosen };
 
 /// An answer a thread finished, waiting for `poll`. Its paths are `Shared.gpa`'s.
-const Done = union(enum) { opened: open_uri.Opened, chosen: file_chooser.Chosen };
+const Done = union(enum) {
+    opened: open_uri.Opened,
+    chosen: file_chooser.Chosen,
+    /// #1063: the print dialog's answer.
+    prepared: struct { id: u32, asked: print_win.Asked },
+    printed: print_portal.Printed,
+};
 
 /// What the threads and the `Desktop` share: counted, freed by the last to let go.
 const Shared = struct {
@@ -127,7 +142,14 @@ const Shared = struct {
 };
 
 fn freeDone(gpa: std.mem.Allocator, d: Done) void {
-    if (d == .chosen) freePaths(gpa, d.chosen.paths);
+    switch (d) {
+        .chosen => |c| freePaths(gpa, c.paths),
+        .prepared => |p| if (p.asked == .chosen) {
+            var c = p.asked.chosen;
+            c.deinit(gpa);
+        },
+        else => {},
+    }
 }
 
 fn freePaths(gpa: std.mem.Allocator, paths: []const []const u8) void {
@@ -154,6 +176,12 @@ pub fn deinit(d: *Desktop) void {
     if (d.server) |s| s.stop();
     d.keyring.deinit();
     d.tray.deinit();
+    for (d.printers.items) |*p| p.chosen.deinit(d.shared.gpa);
+    d.printers.deinit(d.gpa);
+    d.clearPrints();
+    d.prepared.deinit(d.gpa);
+    d.printed.deinit(d.gpa);
+    d.print_arena.promote(d.gpa).deinit();
     d.actions.deinit(d.gpa);
     d.shortcuts.deinit();
     services.keepAwake(&d.awake, .{}); // let go
@@ -184,9 +212,16 @@ pub fn poll(d: *Desktop, _: *settings.System) error{OutOfMemory}!bool {
     defer s.release();
     try d.chosen.ensureUnusedCapacity(d.gpa, s.done.items.len);
     try d.opened.ensureUnusedCapacity(d.gpa, s.done.items.len);
+    try d.prepared.ensureUnusedCapacity(d.gpa, s.done.items.len);
+    try d.printed.ensureUnusedCapacity(d.gpa, s.done.items.len);
+    try d.printers.ensureUnusedCapacity(d.gpa, s.done.items.len);
+    var print_mem = d.print_arena.promote(d.gpa);
+    defer d.print_arena = print_mem.state;
     for (s.done.items) |x| switch (x) {
         .chosen => |c| d.chosen.appendAssumeCapacity(c),
         .opened => |o| d.opened.appendAssumeCapacity(o),
+        .printed => |p| d.printed.appendAssumeCapacity(p),
+        .prepared => |p| d.prepared.appendAssumeCapacity(d.keepPrinter(print_mem.allocator(), p.id, p.asked)),
     };
     s.done.clearRetainingCapacity();
     _ = try d.shortcuts.take();
@@ -312,8 +347,38 @@ pub fn clearActivations(d: *Desktop) void {
 }
 /// No color picks on Windows yet: nothing to clear.
 pub fn clearPicked(_: *Desktop) void {}
-/// No printing on Windows yet: nothing to clear.
-pub fn clearPrints(_: *Desktop) void {}
+/// #1063: `prepared` and `printed` heard: let go of their strings.
+pub fn clearPrints(d: *Desktop) void {
+    d.prepared.clearRetainingCapacity();
+    d.printed.clearRetainingCapacity();
+    var arena = d.print_arena.promote(d.gpa);
+    _ = arena.reset(.retain_capacity);
+    d.print_arena = arena.state;
+}
+
+/// The dialog's answer as `Frame.print_setups` says it; a printer chosen kept under its id for `printPdf`
+/// (the oldest let go past `max_printers`). Its settings: "printer" and "n-copies", GTK's keys.
+fn keepPrinter(d: *Desktop, arena: std.mem.Allocator, n: u32, asked: print_win.Asked) print_portal.Prepared {
+    switch (asked) {
+        .cancelled => return .{ .id = n, .result = .cancelled },
+        .failed => return .{ .id = n, .result = .failed },
+        .chosen => |c| {
+            var copies: [8]u8 = undefined;
+            var settings_: []print_portal.Setting = &.{};
+            if (arena.alloc(print_portal.Setting, 2)) |kept| {
+                kept[0] = .{ .key = "printer", .value = arena.dupe(u8, c.name) catch "" };
+                kept[1] = .{ .key = "n-copies", .value = arena.dupe(u8, std.fmt.bufPrint(&copies, "{d}", .{c.copies}) catch "1") catch "1" };
+                settings_ = kept;
+            } else |_| {}
+            if (d.printers.items.len == max_printers) {
+                var old = d.printers.orderedRemove(0);
+                old.chosen.deinit(d.shared.gpa);
+            }
+            d.printers.appendAssumeCapacity(.{ .token = n, .chosen = c });
+            return .{ .id = n, .result = .prepared, .token = n, .settings = settings_, .page_setup = c.setup };
+        },
+    }
+}
 /// Never: no bus to write to.
 pub fn wantsWrite(_: *const Desktop) bool {
     return false;
@@ -372,13 +437,40 @@ pub fn pickColor(_: *Desktop) error{ OutOfMemory, NoPortal }!u32 {
 pub fn canPickColor(_: *Desktop) error{OutOfMemory}!bool {
     return false;
 }
-/// No print dialog on Windows yet: `NoPortal`.
-pub fn preparePrint(_: *Desktop, _: print_portal.Options) print_portal.Error!u32 {
-    return error.NoPortal;
+/// #1063: Windows' print dialog, owned by the frame's window; its answer in a later `prepared` by the id
+/// returned, which is also its token for `printPdf`. The options' title and label aren't Windows' to show.
+pub fn preparePrint(d: *Desktop, _: print_portal.Options) print_portal.Error!u32 {
+    const job = try d.shared.gpa.create(Job);
+    const n = d.id();
+    job.* = .{ .shared = d.shared, .id = n, .what = .ask };
+    try d.spawn(job);
+    return n;
 }
-/// No printing on Windows yet: `NoPortal`.
-pub fn printPdf(_: *Desktop, _: []const u8, _: ?u32, _: bool, _: []const u8) print_portal.Error!u32 {
-    return error.NoPortal;
+
+/// #1063: zui's PDF printed on the printer the dialog with id `token` chose, else (null, or one let go) after
+/// asking with the dialog first; how it went in a later `printed` by the id returned.
+pub fn printPdf(d: *Desktop, title: []const u8, token: ?u32, _: bool, pdf: []const u8) print_portal.Error!u32 {
+    const gpa = d.shared.gpa;
+    var chosen: ?print_win.Chosen = null;
+    if (token) |t| for (d.printers.items) |p| if (p.token == t) {
+        chosen = try p.chosen.dupe(gpa);
+        break;
+    };
+    errdefer if (chosen) |*c| c.deinit(gpa);
+    const bytes = try gpa.dupe(u8, pdf);
+    errdefer gpa.free(bytes);
+    const name = try gpa.dupe(u8, title);
+    errdefer gpa.free(name);
+    const job = try gpa.create(Job);
+    const n = d.id();
+    job.* = .{ .shared = d.shared, .id = n, .what = .{ .print = .{ .chosen = chosen, .title = name, .pdf = bytes } } };
+    try d.spawn(job);
+    return n;
+}
+
+/// #1063: always: printing needs no bus here.
+pub fn canPrint(_: *const Desktop) bool {
+    return true;
 }
 
 /// One dialog or open, on its thread.
@@ -390,6 +482,10 @@ const Job = struct {
     what: union(enum) {
         choose: struct { spec: dialog.Spec, multiple: bool },
         open: struct { how: How, target: [:0]u16 },
+        /// #1063: the print dialog.
+        ask,
+        /// #1063: a PDF printed, on a printer chosen or after asking.
+        print: struct { chosen: ?print_win.Chosen, title: []u8, pdf: []u8 },
     },
 
     /// A link (`http:`, `mailto:`) opened by its handler; a file opened with its app, unless its type is
@@ -405,6 +501,8 @@ const Job = struct {
         switch (job.what) {
             .choose => |c| s.finish(.{ .chosen = choose(s.gpa, job.id, &c.spec, c.multiple, job.parent) }),
             .open => |o| s.finish(.{ .opened = .{ .id = job.id, .result = if (openNow(o.how, o.target, job.parent)) .opened else .failed } }),
+            .ask => s.finish(.{ .prepared = .{ .id = job.id, .asked = print_win.ask(s.gpa, job.parent) } }),
+            .print => |*p| s.finish(.{ .printed = .{ .id = job.id, .result = printJob(s.gpa, p, job.parent) } }),
         }
     }
 
@@ -414,6 +512,8 @@ const Job = struct {
         switch (job.what) {
             .choose => s.finish(.{ .chosen = .{ .id = job.id, .result = .failed } }),
             .open => s.finish(.{ .opened = .{ .id = job.id, .result = .failed } }),
+            .ask => s.finish(.{ .prepared = .{ .id = job.id, .asked = .failed } }),
+            .print => s.finish(.{ .printed = .{ .id = job.id, .result = .failed } }),
         }
         job.free();
         s.unref();
@@ -424,10 +524,38 @@ const Job = struct {
         switch (job.what) {
             .choose => |*c| c.spec.deinit(gpa),
             .open => |o| gpa.free(o.target),
+            .ask => {},
+            .print => |*p| {
+                if (p.chosen) |*c| c.deinit(gpa);
+                gpa.free(p.title);
+                gpa.free(p.pdf);
+            },
         }
         gpa.destroy(job);
     }
 };
+
+/// #1063: a print job: the printer it names, else the dialog's choice, then the pages.
+fn printJob(gpa: std.mem.Allocator, p: anytype, parent: usize) @FieldType(print_portal.Printed, "result") {
+    if (p.chosen) |*c| return switch (print_win.printOn(gpa, c, p.title, p.pdf)) {
+        .printed => .printed,
+        .cancelled => .cancelled,
+        .failed => .failed,
+    };
+    switch (print_win.ask(gpa, parent)) {
+        .cancelled => return .cancelled,
+        .failed => return .failed,
+        .chosen => |c_| {
+            var c = c_;
+            defer c.deinit(gpa);
+            return switch (print_win.printOn(gpa, &c, p.title, p.pdf)) {
+                .printed => .printed,
+                .cancelled => .cancelled,
+                .failed => .failed,
+            };
+        },
+    }
+}
 
 /// Shows the dialog `spec` says, owned by `parent`; its answer.
 fn choose(gpa: std.mem.Allocator, n: u32, spec: *const dialog.Spec, multiple: bool, parent: usize) file_chooser.Chosen {
