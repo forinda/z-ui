@@ -170,6 +170,9 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const fits = show and rect.h >= bar_h and rect.w >= 4 * ch;
     if (view.caption) |c| {
         const under: Rect = if (fits) .{ .x = pic.x, .y = pic.y, .w = pic.w, .h = @max(0, @min(pic.y + pic.h, bar.y) - pic.y) } else pic;
+        // Review of #1083: a scope of their own, so a line's key never meets a control's.
+        try f.pushId(f.id(src, opts.key *% 8 +% 5));
+        defer f.popId();
         try captions.captions(f, src, under, opts.captions[c].track, now, .{ .key = opts.key });
     }
     if (fits) {
@@ -462,6 +465,18 @@ test "#994: a frame due ages away (a hostile packet time, a slow rate) asks a fr
     _ = try videoPlayer(&f, @src(), whole, &view, .{});
     try testing.expect(f.redraw_in != null);
     try f.end();
+}
+
+test "review of #1083: a cue of many lines beside the captions menu: their widgets' state apart" {
+    var s: Fixture = undefined;
+    try s.init(30);
+    defer s.deinit();
+    var tr = try subtitles.parseVtt(testing.allocator, "WEBVTT\n\n00:00.000 --> 00:05.000\none\ntwo\nthree\nfour\nfive\n", .{});
+    defer tr.deinit();
+    s.view.caption = 0;
+    const opts: Options = .{ .captions = &.{.{ .label = "English", .track = &tr }} };
+    _ = try s.frame(0, opts);
+    _ = try s.frame(10, opts);
 }
 
 test "#994: a caption track gone from the list turns captions off" {

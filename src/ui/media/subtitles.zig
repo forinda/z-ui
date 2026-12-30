@@ -597,10 +597,10 @@ pub fn parseSrt(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error
 /// A text track's packet: when it shows and for how long (null: until the next one), and its text.
 pub const Packet = struct { pts_ns: i64, duration_ns: ?i64, data: []const u8 };
 
-/// How a Matroska text track's packets are written: S_TEXT/UTF8 is SubRip's text; S_TEXT/WEBVTT and
-/// D_WEBVTT/SUBTITLES are a cue's identifier line, its settings line, then its text (as ffmpeg writes and reads
-/// them).
-pub const PacketText = enum { srt, webvtt };
+/// How a Matroska text track's packets are written: S_TEXT/UTF8 is SubRip's text; D_WEBVTT/SUBTITLES (WebM's,
+/// and what ffmpeg writes in either) a cue's identifier line, its settings line, then its text; S_TEXT/WEBVTT
+/// (Matroska's) the cue's text alone, its identifier and settings in BlockAdditions (read past: ponytail).
+pub const PacketText = enum { srt, webvtt, webvtt_text };
 
 /// A track of cues from a Matroska text track's packets, one cue each (settings in a BlockAddition read past:
 /// ponytail). One with no duration lasts until the next starts (the last, `default_last_ns`).
@@ -616,6 +616,7 @@ pub fn fromPackets(gpa: std.mem.Allocator, packets: []const Packet, kind: Packet
         c.* = .{ .start_ns = pk.pts_ns, .end_ns = end };
         switch (kind) {
             .srt => c.text = try srtText(a, raw),
+            .webvtt_text => c.text = raw,
             .webvtt => {
                 var lines = std.mem.splitScalar(u8, raw, '\n');
                 const id = lines.next().?;
@@ -1053,6 +1054,13 @@ test "#995: Matroska's text packets as cues; side files' names" {
     try testing.expectEqual(@as(?[]const u8, null), sideFile("Up.mkv", "Upside.srt"));
     try testing.expectEqual(@as(?[]const u8, null), sideFile("Up.mkv", "Up.txt"));
     try testing.expectEqual(@as(?[]const u8, null), sideFile("Up.mkv", "Up.a.b.srt"));
+}
+
+test "review of #1083: Matroska's S_TEXT/WEBVTT is the cue's text alone; D_WEBVTT has its identifier and settings first" {
+    var t = try fromPackets(testing.allocator, &.{.{ .pts_ns = 0, .duration_ns = 1, .data = "Hello\nthere" }}, .webvtt_text, .{});
+    defer t.deinit();
+    try testing.expectEqualStrings("Hello\nthere", t.cues[0].text);
+    try testing.expectEqualStrings("", t.cues[0].id);
 }
 
 /// Test-only: a WebVTT file and a SubRip one with a bit of everything.

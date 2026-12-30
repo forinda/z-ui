@@ -43,7 +43,9 @@ pub const Codec = enum {
     aac,
     /// Plain UTF-8 subtitles (SubRip's text, Matroska's S_TEXT/UTF8).
     text,
+    /// WebVTT cues as D_WEBVTT/SUBTITLES writes them (identifier, settings, text) and as S_TEXT/WEBVTT (text alone).
     webvtt,
+    webvtt_text,
     other,
 
     /// A Matroska codec ID's codec (RFC 9559's codec mappings, WebM's).
@@ -51,7 +53,7 @@ pub const Codec = enum {
         const map = .{
             .{ "V_VP8", Codec.vp8 },                 .{ "V_VP9", Codec.vp9 },             .{ "V_AV1", Codec.av1 },
             .{ "V_MPEG4/ISO/AVC", Codec.h264 },      .{ "V_MPEGH/ISO/HEVC", Codec.hevc }, .{ "A_OPUS", Codec.opus },
-            .{ "A_VORBIS", Codec.vorbis },           .{ "S_TEXT/UTF8", Codec.text },      .{ "S_TEXT/WEBVTT", Codec.webvtt },
+            .{ "A_VORBIS", Codec.vorbis },           .{ "S_TEXT/UTF8", Codec.text },      .{ "S_TEXT/WEBVTT", Codec.webvtt_text },
             .{ "D_WEBVTT/SUBTITLES", Codec.webvtt },
         };
         inline for (map) |m| if (std.mem.eql(u8, codec_id, m[0])) return m[1];
@@ -242,6 +244,7 @@ pub const Video = struct {
         const kind: subtitles_.PacketText = switch (v.tracks[track].codec) {
             .text => .srt,
             .webvtt => .webvtt,
+            .webvtt_text => .webvtt_text,
             else => return error.Unsupported,
         };
         const m = switch (v.container) {
@@ -446,6 +449,8 @@ pub const PlayerOptions = struct {
     max_bytes: usize = 64 << 20,
     /// Packets in a row that don't decode before playback fails (a stream with no picture in it).
     max_failures: u32 = 64,
+    /// Packets one `update` decodes at most (review of #1083): a player behind catches up over several calls.
+    max_decodes: u32 = 32,
 };
 
 /// Playing a video's frames: what shows now, and when the next is due.
@@ -469,6 +474,8 @@ pub const Player = struct {
     /// Frames decoded but never shown, late (counted; `Stats`).
     dropped: u64 = 0,
     failures: u32 = 0,
+    /// Packets decoded so far (counted; `Stats`).
+    decodes: u64 = 0,
     /// `max_failures` reached: nothing more decoded; `failed` once the frames queued have shown.
     failing: bool = false,
 
@@ -539,6 +546,7 @@ pub const Player = struct {
         if (p.state == .ended) p.state = .ready;
         p.seekTo(t);
         p.clock.seek(t, wall_ns);
+        if (p.state == .failed) p.clock.pause(wall_ns);
     }
 
     fn seekTo(p: *Player, t_ns: i64) void {
@@ -559,6 +567,7 @@ pub const Player = struct {
             // Times saturate: a hostile file's are anywhere in an i64.
             if (pk.pts_ns -| first > t_ns) break;
             // Review of #982: a seek's failures count as playing's do.
+            p.decodes += 1;
             const pic = p.decoder.decode(pk, p.shown.pixels, v.width, v.height) catch {
                 p.failures += 1;
                 if (p.failures >= p.opts.max_failures) {
@@ -598,9 +607,23 @@ pub const Player = struct {
         const first = v.packet(0).pts_ns;
         const now = p.clock.at(wall_ns);
         var took = false;
-        // Frames due taken, the queue filled again while the ones it held were all due (a stall).
+        var budget = p.opts.max_decodes;
+        // Review of #1083: behind all that's queued, a keyframe at or before now past the next packet starts it
+        // again from there, the packets between never decoded.
+        const queued_end = if (p.ahead > 0) p.pts[(p.head + p.ahead - 1) % p.slots.len] else p.shown_pts;
+        if (queued_end < now and p.state != .failed and !p.failing) {
+            const k = v.keyframeBefore(first +| now);
+            if (k > p.next) {
+                p.dropped +|= p.ahead + (k - p.next);
+                p.ahead = 0;
+                p.head = 0;
+                p.decoder.reset();
+                p.next = k;
+            }
+        }
+        // Frames due taken, the queue filled again while the ones it held were all due (a stall), within the budget.
         while (true) {
-            p.fill(first);
+            p.fill(first, &budget);
             while (p.ahead > 0 and p.pts[p.head] <= now) {
                 if (took) p.dropped += 1;
                 std.mem.swap([]u32, &p.slots[p.head], &p.shown.pixels);
@@ -609,10 +632,14 @@ pub const Player = struct {
                 p.ahead -= 1;
                 took = true;
             }
-            if (p.ahead > 0 or p.next >= v.packetCount() or p.state == .failed or p.failing) break;
+            if (p.ahead > 0 or p.next >= v.packetCount() or p.state == .failed or p.failing or budget == 0) break;
         }
-        p.fill(first);
-        if (p.failing and p.ahead == 0) p.state = .failed;
+        p.fill(first, &budget);
+        if (p.failing and p.ahead == 0) {
+            // Review of #1083: the picture stopped, so does the clock.
+            p.state = .failed;
+            p.clock.pause(wall_ns);
+        }
         if (p.ahead == 0 and p.next >= v.packetCount() and p.state == .ready and now >= v.duration_ns) {
             p.state = .ended;
             p.clock.pause(wall_ns);
@@ -623,12 +650,14 @@ pub const Player = struct {
     }
 
     /// Packets decoded into free slots until the queue is full or the packets end.
-    fn fill(p: *Player, first: i64) void {
+    fn fill(p: *Player, first: i64, budget: *u32) void {
         const v = p.video;
-        while (p.ahead < p.slots.len and p.next < v.packetCount() and p.state != .failed and !p.failing) {
+        while (p.ahead < p.slots.len and p.next < v.packetCount() and p.state != .failed and !p.failing and budget.* > 0) {
+            budget.* -= 1;
             const pk = v.packet(p.next);
             p.next += 1;
             const slot = (p.head + p.ahead) % p.slots.len;
+            p.decodes += 1;
             const pic = p.decoder.decode(pk, p.slots[slot], v.width, v.height) catch {
                 p.failures += 1;
                 // Review of #982: the frames queued still show; `update` fails it once they have.
@@ -951,6 +980,66 @@ test "review of #982: played again it ends again; a seek's failures count; faili
     try testing.expectEqual(@as(u8, 2), red(second.image));
     try testing.expectEqual(Player.State.failed, tp.state);
     try testing.expectEqual(@as(?i64, null), second.next_wall_ns);
+    // Review of #1083: failed, the clock stops where the picture did.
+    try testing.expect(!tp.clock.playing);
+    try testing.expectEqual(tp.clock.at(50 * ms), tp.clock.at(10_000 * ms));
+}
+
+test "review of #1083: S_TEXT/WEBVTT and D_WEBVTT/SUBTITLES told apart" {
+    try testing.expectEqual(Codec.webvtt_text, Codec.ofMatroska("S_TEXT/WEBVTT"));
+    try testing.expectEqual(Codec.webvtt, Codec.ofMatroska("D_WEBVTT/SUBTITLES"));
+}
+
+test "review of #1083: a seek that fails stops the clock too" {
+    const gpa = testing.allocator;
+    const bytes = try test_video.encode(gpa, 2, 2, &.{
+        .{ .pts_ms = 0, .keyframe = true, .data = &.{ 1, 0, 0 } },
+        .{ .pts_ms = 40, .keyframe = false, .data = &.{1} },
+        .{ .pts_ms = 80, .keyframe = false, .data = &.{1} },
+        .{ .pts_ms = 120, .keyframe = false, .data = &.{1} },
+    });
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{ .max_failures = 2 });
+    defer p.deinit();
+    p.play(0);
+    p.seek(120 * ms, 0);
+    try testing.expectEqual(Player.State.failed, p.state);
+    try testing.expect(!p.clock.playing);
+}
+
+test "review of #1083: catching up after a stall starts from the latest keyframe, and decodes a bounded amount a call" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 1000, 10); // 40 s, a keyframe every 400 ms
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{});
+    defer p.deinit();
+    p.play(0);
+    _ = p.update(0);
+    const before = p.decodes;
+    // 20 s on in one step: frame 500, a keyframe, not the 500 before it.
+    const s = p.update(20_000 * ms);
+    try testing.expectEqual(@as(u8, 500 % 256), red(s.image));
+    try testing.expect(p.decodes - before <= p.opts.max_decodes);
+    // No keyframe to jump to (every frame a delta of one keyframe): each call decodes at most max_decodes.
+    const long = try testVideo(gpa, 400, 1000);
+    defer gpa.free(long);
+    var lv = try Video.open(gpa, long, .{});
+    defer lv.deinit();
+    var lp = try Player.init(gpa, &lv, .{ .max_decodes = 16 });
+    defer lp.deinit();
+    lp.play(0);
+    _ = lp.update(0);
+    const was = lp.decodes;
+    _ = lp.update(10_000 * ms);
+    try testing.expect(lp.decodes - was <= 16);
+    // Called again it gets on: in time, at the frame due.
+    var calls: usize = 0;
+    while (lp.shown_pts < 250 * 40 * ms and calls < 100) : (calls += 1) _ = lp.update(10_000 * ms);
+    try testing.expectEqual(@as(i64, 250 * 40 * ms), lp.shown_pts);
 }
 
 test "review of #982: a seek before the first keyframe shows black, the keyframe at its own time" {

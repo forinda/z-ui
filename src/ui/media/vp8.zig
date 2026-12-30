@@ -165,6 +165,13 @@ pub const Bools = struct {
         return if (b.get(128)) -z else z;
     }
 
+    /// As `maybeInt`, but `old` when its flag is clear.
+    fn maybeUpdate(b: *Bools, n: u5, old: i32) i32 {
+        if (!b.get(128)) return old;
+        const z: i32 = @intCast(b.uint(n));
+        return if (b.get(128)) -z else z;
+    }
+
     pub fn tree(b: *Bools, t: []const i8, probs: []const u8) u8 {
         var i: i8 = 0;
         while (true) {
@@ -295,8 +302,9 @@ fn readHeader(bd: *Bools, hdr: *Header, probs: *Probs, key: bool) FrameHeader {
     hdr.sharpness = @intCast(bd.uint(3));
     hdr.deltas = bd.get(128);
     if (hdr.deltas and bd.get(128)) {
-        for (&hdr.ref_delta) |*d| d.* = bd.maybeInt(6);
-        for (&hdr.mode_delta) |*d| d.* = bd.maybeInt(6);
+        // Review of #1083: a delta whose flag is clear keeps its value (libvpx's; a key frame starts them at 0).
+        for (&hdr.ref_delta) |*d| d.* = bd.maybeUpdate(6, d.*);
+        for (&hdr.mode_delta) |*d| d.* = bd.maybeUpdate(6, d.*);
     }
     var fh: FrameHeader = .{ .parts_n = @as(usize, 1) << @intCast(bd.uint(2)), .q_index = @intCast(bd.uint(7)), .q_deltas = undefined };
     for (&fh.q_deltas) |*x| x.* = bd.maybeInt(4);
@@ -1320,6 +1328,27 @@ fn putInt(e: *TestEncoder, gpa: std.mem.Allocator, v: ?i32, n: u5) !void {
     const x = v orelse return;
     try putUint(e, gpa, @abs(x), n);
     try e.put(gpa, 128, x < 0);
+}
+
+test "review of #1083: loop filter deltas whose update flags are clear keep their values" {
+    const gpa = testing.allocator;
+    var e: TestEncoder = .{};
+    defer e.out.deinit(gpa);
+    try e.put(gpa, 128, false); // no segmentation
+    try e.put(gpa, 128, false); // normal filter
+    try putUint(&e, gpa, 20, 6);
+    try putUint(&e, gpa, 0, 3);
+    try e.put(gpa, 128, true); // deltas on
+    try e.put(gpa, 128, true); // updated
+    for ([_]?i32{ null, null, 7, null }) |d| try putInt(&e, gpa, d, 6);
+    for ([_]?i32{ -3, null, null, null }) |d| try putInt(&e, gpa, d, 6);
+    try e.flush(gpa);
+    var bd = Bools.init(e.out.items);
+    var h: Header = .{ .ref_delta = .{ 1, -2, 0, 4 }, .mode_delta = .{ 0, 5, 6, -7 } };
+    var probs: Probs = .{};
+    _ = readHeader(&bd, &h, &probs, false);
+    try testing.expectEqual([4]i32{ 1, -2, 7, 4 }, h.ref_delta);
+    try testing.expectEqual([4]i32{ -3, 5, 6, -7 }, h.mode_delta);
 }
 
 test "the frame header: every field read at its width, in order" {
