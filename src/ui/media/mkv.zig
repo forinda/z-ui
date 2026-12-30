@@ -641,12 +641,19 @@ test "#984: hostile files: vints past 8 bytes, sizes lying, too many packets; ev
         } else |_| {}
         flipped[i] ^= m;
     };
-    try testing.checkAllAllocationFailures(gpa, struct {
-        fn run(a: std.mem.Allocator, b: []const u8) !void {
-            var d = parse(a, b, .{}) catch |e| return if (e == error.OutOfMemory) e else {};
-            d.deinit(a);
-        }
-    }.run, .{@as([]const u8, @embedFile("testdata/mkv/srt.mkv"))});
+    // Out of memory at each allocation, every resize failing too: whether a list grows in place depends on what
+    // the allocator did before (the loops above), so `checkAllAllocationFailures` counts differently each run.
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = n, .resize_fail_index = 0 });
+        var d = parse(failing.allocator(), @embedFile("testdata/mkv/srt.mkv"), .{}) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        d.deinit(failing.allocator());
+        try testing.expect(!failing.has_induced_failure);
+        break;
+    }
 }
 
 /// Test-only: an element of unknown size (a 1-byte all-ones size).
