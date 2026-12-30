@@ -16,7 +16,9 @@
 //! fake); `Socket` forwards to a real debug server.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+const sock = @import("sock.zig");
 
 /// The MCP version answered when the client's isn't one we know.
 pub const protocol_version = "2025-06-18";
@@ -274,20 +276,50 @@ pub fn serveStdio(gpa: std.mem.Allocator, ctx: anytype, comptime handleFn: anyty
             std.log.err("a message over {d} bytes; stopping", .{max_line});
             return;
         }
-        const n = linux.read(0, &buf, buf.len);
-        switch (linux.errno(n)) {
-            .SUCCESS => if (n == 0) { // EOF: the agent is done; a last line without newline still counts
-                if (pending.items.len == 0 or pending.items[pending.items.len - 1] == '\n') return;
-                try pending.append(gpa, '\n');
-            } else try pending.appendSlice(gpa, buf[0..n]),
-            .INTR => {},
-            else => return error.ReadFailed,
-        }
+        const n = try stdinRead(&buf) orelse continue;
+        if (n == 0) { // EOF: the agent is done; a last line without newline still counts
+            if (pending.items.len == 0 or pending.items[pending.items.len - 1] == '\n') return;
+            try pending.append(gpa, '\n');
+        } else try pending.appendSlice(gpa, buf[0..n]);
     }
+}
+
+const std_io = struct {
+    const STD_INPUT_HANDLE: u32 = @bitCast(@as(i32, -10));
+    const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
+    const ERROR_BROKEN_PIPE = 109;
+    extern "kernel32" fn GetStdHandle(which: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn ReadFile(h: ?*anyopaque, buf: [*]u8, len: u32, got: *u32, overlapped: ?*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn WriteFile(h: ?*anyopaque, buf: [*]const u8, len: u32, put: *u32, overlapped: ?*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+};
+
+/// What stdin gave: its bytes, 0 at its end, null to try again (EINTR).
+fn stdinRead(buf: []u8) error{ReadFailed}!?usize {
+    if (builtin.os.tag == .windows) {
+        var got: u32 = 0;
+        if (std_io.ReadFile(std_io.GetStdHandle(std_io.STD_INPUT_HANDLE), buf.ptr, @intCast(@min(buf.len, std.math.maxInt(u32))), &got, null) == 0)
+            return if (std_io.GetLastError() == std_io.ERROR_BROKEN_PIPE) 0 else error.ReadFailed;
+        return got;
+    }
+    const n = linux.read(0, buf.ptr, buf.len);
+    return switch (linux.errno(n)) {
+        .SUCCESS => n,
+        .INTR => null,
+        else => error.ReadFailed,
+    };
 }
 
 fn writeAll(bytes: []const u8) void {
     var done: usize = 0;
+    if (builtin.os.tag == .windows) {
+        while (done < bytes.len) {
+            var put: u32 = 0;
+            if (std_io.WriteFile(std_io.GetStdHandle(std_io.STD_OUTPUT_HANDLE), bytes[done..].ptr, @intCast(@min(bytes.len - done, std.math.maxInt(u32))), &put, null) == 0) std.process.exit(1);
+            done += put;
+        }
+        return;
+    }
     while (done < bytes.len) {
         const n = linux.write(1, bytes[done..].ptr, bytes.len - done);
         switch (linux.errno(n)) {
@@ -368,54 +400,23 @@ pub const Socket = struct {
     const max_reply = 128 << 20;
 
     pub fn call(s: *Socket, arena: std.mem.Allocator, method: []const u8, params: []const u8) Forward.Error!Forward.Reply {
-        var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
-        if (s.path.len >= addr.path.len) return error.DebugServerGone;
-        @memcpy(addr.path[0..s.path.len], s.path);
         // Non-blocking, so one deadline covers connecting, sending and
         // reading: an app that stops reading can't hold the call.
-        const deadline = now() + s.timeout_ms;
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-        if (linux.errno(rc) != .SUCCESS) return error.DebugServerGone;
-        const fd: linux.fd_t = @intCast(rc);
-        defer _ = linux.close(fd);
-        while (true) switch (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)))) {
-            .SUCCESS => break,
-            .INTR => {},
-            .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline), // its backlog is full
-            else => return error.DebugServerGone,
-        };
-
+        const deadline = sock.nowMs() + s.timeout_ms;
+        const c = try sock.Client.connect(s.path, deadline);
+        defer c.close();
         const id = s.next_id;
         s.next_id += 1;
         const request = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n", .{ id, method, params });
-        var done: usize = 0;
-        while (done < request.len) {
-            const n = linux.sendto(fd, request[done..].ptr, request.len - done, linux.MSG.NOSIGNAL, null, 0);
-            switch (linux.errno(n)) {
-                .SUCCESS => done += n,
-                .INTR => {},
-                .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline),
-                else => return error.DebugServerGone,
-            }
-        }
+        try c.writeAll(request, deadline);
         // The reply: one line.
         var line: std.ArrayList(u8) = .empty;
         var buf: [64 << 10]u8 = undefined;
         while (std.mem.indexOfScalar(u8, line.items, '\n') == null) {
             if (line.items.len > max_reply) return error.BadReply;
-            const left = deadline - now();
-            if (left <= 0) return error.TimedOut;
-            var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-            const ready = linux.poll(&pfd, 1, @intCast(left));
-            if (linux.errno(ready) == .INTR) continue;
-            if (linux.errno(ready) != .SUCCESS) return error.DebugServerGone;
-            if (ready == 0) return error.TimedOut;
-            const n = linux.read(fd, &buf, buf.len);
-            switch (linux.errno(n)) {
-                .SUCCESS => if (n == 0) return error.DebugServerGone else try line.appendSlice(arena, buf[0..n]),
-                .INTR, .AGAIN => {},
-                else => return error.DebugServerGone,
-            }
+            const n = try c.read(&buf, deadline);
+            if (n == 0) return error.DebugServerGone;
+            try line.appendSlice(arena, buf[0..n]);
         }
         const text = line.items[0..std.mem.indexOfScalar(u8, line.items, '\n').?];
         const reply = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.BadReply;
@@ -426,26 +427,5 @@ pub const Socket = struct {
         }
         if (reply.object.get("error")) |e| if (e == .object) if (e.object.get("message")) |m| if (m == .string) return .{ .failed = m.string };
         return error.BadReply;
-    }
-
-    /// Waits until `fd` is ready for `events`, or the deadline passes.
-    fn waitFor(fd: linux.fd_t, events: i16, deadline: i64) Forward.Error!void {
-        while (true) {
-            const left = deadline - now();
-            if (left <= 0) return error.TimedOut;
-            var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-            const ready = linux.poll(&pfd, 1, @intCast(@min(left, std.math.maxInt(i32))));
-            switch (linux.errno(ready)) {
-                .SUCCESS => if (ready > 0) return,
-                .INTR => {},
-                else => return error.DebugServerGone,
-            }
-        }
-    }
-
-    fn now() i64 {
-        var ts: linux.timespec = undefined;
-        _ = linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
     }
 };

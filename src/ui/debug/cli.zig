@@ -21,7 +21,7 @@
 //! saves into the working directory.
 
 const std = @import("std");
-const linux = std.os.linux;
+const sock = @import("sock.zig");
 const mcp = @import("mcp.zig");
 const discover = @import("discover.zig");
 const png = @import("../media/png.zig");
@@ -147,7 +147,7 @@ fn Cli(comptime Fwd: type) type {
             };
             if (rest.len < want[0] or rest.len > want[1]) return c.usageError("{s}: {s} arguments", .{ @tagName(cmd), if (rest.len < want[0]) "too few" else "too many" });
             if (apps.no_runtime) {
-                try c.err.writeAll("zui: XDG_RUNTIME_DIR isn't set (or isn't absolute): nowhere to find apps\n");
+                try c.err.writeAll("zui: " ++ discover.runtime_var ++ " isn't set (or isn't absolute): nowhere to find apps\n");
                 return 2;
             }
             if (cmd == .devices) return c.devices(apps);
@@ -1013,34 +1013,13 @@ pub const Real = struct {
     /// `reply_ms` (else `TimedOut`: an app stopped or stuck), then it
     /// blocks: the command line waits for what comes.
     pub fn follow(r: *Real, path: []const u8, method: []const u8, params: []const u8, sink: anytype) !void {
-        var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
-        if (path.len >= addr.path.len) return error.DebugServerGone;
-        @memcpy(addr.path[0..path.len], path);
-        const deadline = now() + r.reply_ms;
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-        if (linux.errno(rc) != .SUCCESS) return error.DebugServerGone;
-        const fd: linux.fd_t = @intCast(rc);
-        defer _ = linux.close(fd);
-        while (true) switch (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)))) {
-            .SUCCESS => break,
-            .INTR => {},
-            .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline), // its backlog is full
-            else => return error.DebugServerGone,
-        };
+        const deadline = sock.nowMs() + r.reply_ms;
+        const c = try sock.Client.connect(path, deadline);
+        defer c.close();
         var request: std.Io.Writer.Allocating = .init(r.gpa);
         defer request.deinit();
         request.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{s}}}\n", .{ method, params }) catch return error.OutOfMemory;
-        var done: usize = 0;
-        const bytes = request.written();
-        while (done < bytes.len) {
-            const n = linux.sendto(fd, bytes[done..].ptr, bytes.len - done, linux.MSG.NOSIGNAL, null, 0);
-            switch (linux.errno(n)) {
-                .SUCCESS => done += n,
-                .INTR => {},
-                .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline),
-                else => return error.DebugServerGone,
-            }
-        }
+        try c.writeAll(request.written(), deadline);
         var pending: std.ArrayList(u8) = .empty;
         defer pending.deinit(r.gpa);
         // Where the search for the next line's end goes on from.
@@ -1048,13 +1027,8 @@ pub const Real = struct {
         var replied = false;
         var buf: [64 << 10]u8 = undefined;
         while (true) {
-            if (replied) try waitFor(fd, linux.POLL.IN, null) else try waitFor(fd, linux.POLL.IN, deadline);
-            const n = linux.read(fd, &buf, buf.len);
-            switch (linux.errno(n)) {
-                .SUCCESS => if (n == 0) return error.DebugServerGone,
-                .INTR, .AGAIN => continue,
-                else => return error.DebugServerGone,
-            }
+            const n = try c.read(&buf, if (replied) null else deadline);
+            if (n == 0) return error.DebugServerGone;
             try pending.appendSlice(r.gpa, buf[0..n]);
             var start: usize = 0;
             while (std.mem.indexOfScalarPos(u8, pending.items, scanned, '\n')) |end| {
@@ -1084,28 +1058,6 @@ pub const Real = struct {
         const id = v.value.object.get("id") orelse return false;
         if (id != .integer or id.integer != 1) return false;
         return v.value.object.contains("result") or v.value.object.contains("error");
-    }
-
-    /// Waits until `fd` is ready for `events`, or the deadline (null:
-    /// none) passes.
-    fn waitFor(fd: linux.fd_t, events: i16, deadline: ?i64) error{ TimedOut, DebugServerGone }!void {
-        while (true) {
-            const left: i32 = if (deadline) |d| @intCast(std.math.clamp(d - now(), 0, std.math.maxInt(i32))) else -1;
-            if (left == 0) return error.TimedOut;
-            var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-            const ready = linux.poll(&pfd, 1, left);
-            switch (linux.errno(ready)) {
-                .SUCCESS => if (ready > 0) return,
-                .INTR => {},
-                else => return error.DebugServerGone,
-            }
-        }
-    }
-
-    fn now() i64 {
-        var ts: linux.timespec = undefined;
-        _ = linux.clock_gettime(.MONOTONIC, &ts);
-        return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
     }
 
     pub fn save(r: *Real, path: []const u8, bytes: []const u8) !void {

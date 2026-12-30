@@ -2,7 +2,7 @@
 
 //! `zui`: the command line for running zui apps' debug servers
 //! (`debug/cli.zig`, #945), as `adb` is for Android. The apps are those
-//! with a socket in `$XDG_RUNTIME_DIR/zui` (`debug/discover.zig`; an app
+//! with a socket in `$XDG_RUNTIME_DIR/zui` (Windows: `%LOCALAPPDATA%\\zui`, #1067) (`debug/discover.zig`; an app
 //! starts one with `ZUI_DEBUG=1`). `zui --help` lists the commands. See
 //! https://zui.forinda.org/guide/debugging.
 
@@ -13,9 +13,10 @@ const discover = @import("debug/discover.zig");
 pub fn main(init: std.process.Init) void {
     const gpa = init.gpa;
     const io = init.io;
-    const argv = init.minimal.args.vector;
+    // #1067: Windows' arguments are UTF-16: std's conversion.
+    const argv = init.minimal.args.toSlice(init.arena.allocator()) catch std.process.exit(1);
     const args = gpa.alloc([]const u8, argv.len -| 1) catch std.process.exit(1);
-    for (args, argv[1..]) |*a, v| a.* = std.mem.span(v);
+    for (args, argv[@min(1, argv.len)..]) |*a, v| a.* = v;
 
     var found: [discover.max_found]discover.Found = undefined;
     const apps: cli.Apps = if (discover.runtimeDir(init.environ_map)) |runtime| blk: {

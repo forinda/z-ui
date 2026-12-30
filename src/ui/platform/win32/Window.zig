@@ -101,6 +101,8 @@ activated: bool = false,
 /// The loop's waker's event (`Ui.run` sets it): set from another
 /// thread, it ends a `wait`.
 wake_event: ?w32.HANDLE = null,
+/// #1067: `debugEnv`'s.
+debug_env: ?std.process.Environ.Map = null,
 /// Other events that end a `wait` (`Ui.run` sets them): the debug
 /// server's (#467).
 watch_events: [1]?w32.HANDLE = .{null},
@@ -246,8 +248,18 @@ const style = w32.WS_OVERLAPPEDWINDOW;
 /// pixels, not shown until its first frame. `env` and `diag` are
 /// Wayland's signature's, unread here.
 pub fn openFromEnv(gpa: std.mem.Allocator, env: anytype, title: []const u8, diag: anytype) OpenError!Window {
-    _ = .{ env, diag };
-    return open(gpa, title, default_width, default_height);
+    _ = diag;
+    var w = try open(gpa, title, default_width, default_height);
+    errdefer w.close();
+    // #1067: what the debug server reads (`ZUI_DEBUG`, where its socket goes), for `Ui.run`.
+    w.debug_env = .init(gpa);
+    for ([_][]const u8{ "ZUI_DEBUG", "LOCALAPPDATA" }) |k| if (env.get(k)) |v| try w.debug_env.?.put(k, v);
+    return w;
+}
+
+/// #1067: `openFromEnv`'s `ZUI_DEBUG` and `LOCALAPPDATA`, copied; null when opened by `open`.
+pub fn debugEnv(w: *const Window) ?*const std.process.Environ.Map {
+    return if (w.debug_env) |*m| m else null;
 }
 
 /// Opens a window of `width` × `height` logical pixels.
@@ -348,6 +360,8 @@ pub fn close(w: *Window) void {
     if (w.first) |f| {
         if (std.mem.indexOfScalar(*Window, f.others.items, w)) |i| _ = f.others.orderedRemove(i);
     }
+    if (w.debug_env) |*m| m.deinit();
+    w.debug_env = null;
     if (w.owned) w.gpa.destroy(w);
 }
 

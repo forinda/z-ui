@@ -3545,7 +3545,7 @@ pub const app_options: Options = if (@hasDecl(@import("root"), "zui_options")) @
 
 /// #944: `ZUI_DEBUG` may start a debug server in this build at all; not,
 /// and none of it is compiled in.
-const debug_built = builtin.os.tag == .linux and switch (app_options.debug_server) {
+const debug_built = (builtin.os.tag == .linux or builtin.os.tag == .windows) and switch (app_options.debug_server) {
     .auto => builtin.mode == .debug,
     .allow => true,
     .never => false,
@@ -4508,6 +4508,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     if (comptime debug_built and @hasDecl(W, "zoneEnv")) if (ui.debug == null and !ui.debug_tried) {
         ui.debug_tried = true;
         if (window.zoneEnv()) |env| ui.startDebug(env);
+    };
+    // #1067: Windows' window keeps only what the debug server reads.
+    if (comptime debug_built and @hasDecl(W, "debugEnv")) if (ui.debug == null and !ui.debug_tried) {
+        ui.debug_tried = true;
+        if (window.debugEnv()) |env| ui.startDebug(env);
     };
     if (ui.debug) |d| if (d.appId().len == 0) d.setAppId(ui.app_id);
     // Other windows left open by an earlier run were of this type.
