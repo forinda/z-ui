@@ -388,3 +388,58 @@ test "#986: hidden alt-refs in superframes, compound prediction, error resilienc
         };
     }
 }
+
+test "#986: every prefix of a key and an inter frame, and bytes flipped through a stream: errors, never a trap" {
+    var dm = try fixture("motion");
+    defer dm.deinit(testing.allocator);
+    var d: Decoder = .init(testing.allocator, 1 << 20);
+    defer d.deinit();
+    var buf: [header.max_frames][]const u8 = undefined;
+    const key = (try header.frames(dm.packets[0].data, &buf))[0];
+    var copy: [1 << 16]u8 = undefined;
+    for (0..key.len) |n| {
+        d.reset();
+        _ = d.decode(key[0..n]) catch {};
+    }
+    // An inter frame's prefixes, after its key frame.
+    const next = (try header.frames(dm.packets[1].data, &buf))[0];
+    for (0..next.len) |n| {
+        d.reset();
+        _ = try d.decode(key);
+        _ = d.decode(next[0..n]) catch {};
+    }
+    // Every byte of the stream's first frames flipped in turn, the frames after it decoded too.
+    for (0..3) |k| {
+        const fr = (try header.frames(dm.packets[k].data, &buf))[0];
+        var i: usize = 0;
+        while (i < fr.len) : (i += 3) {
+            d.reset();
+            for (0..k) |j| _ = try d.decode((try header.frames(dm.packets[j].data, &buf))[0]);
+            @memcpy(copy[0..fr.len], fr);
+            copy[i] ^= @as(u8, 1) << @intCast(i % 8);
+            _ = d.decode(copy[0..fr.len]) catch {};
+            for (dm.packets[k + 1 .. k + 3]) |pk| for (header.frames(pk.data, &buf) catch continue) |f2| {
+                _ = d.decode(f2) catch {};
+            };
+        }
+    }
+    // A failed frame leaves no references: the next key frame decodes as ever.
+    d.reset();
+    try testing.expectError(error.Malformed, d.decode(key[0 .. key.len / 2]));
+    try testing.expectEqualStrings(wantMd5("motion", 0).?, &md5Hex((try d.decode(key)).?));
+}
+
+fn decodeAll(gpa: std.mem.Allocator, packets: []const mkv.Packet) !void {
+    var d: Decoder = .init(gpa, 1 << 20);
+    defer d.deinit();
+    var buf: [header.max_frames][]const u8 = undefined;
+    for (packets) |pk| for (try header.frames(pk.data, &buf)) |fr| {
+        _ = try d.decode(fr);
+    };
+}
+
+test "#986: out of memory at every allocation: an error, nothing leaked" {
+    var dm = try fixture("odd");
+    defer dm.deinit(testing.allocator);
+    try testing.checkAllAllocationFailures(testing.allocator, decodeAll, .{dm.packets[0..3]});
+}
