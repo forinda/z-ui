@@ -6,6 +6,7 @@
 
 const std = @import("std");
 
+/// A box that doesn't fit what holds it.
 pub const Error = error{Malformed};
 
 /// Whether `bytes` start with an `ftyp` box naming one of `names` as its major or a compatible brand (not its
@@ -38,6 +39,7 @@ pub const Boxes = struct {
     bytes: []const u8,
     at: usize = 0,
 
+    /// The next box, null at the end; a size past the bytes `Malformed`.
     pub fn next(it: *Boxes) Error!?Box {
         if (it.at == it.bytes.len) return null;
         const rest = it.bytes[it.at..];
@@ -59,6 +61,7 @@ pub const Boxes = struct {
 /// A full box's version and flags, and what follows them.
 pub const Full = struct { version: u8, flags: u24, r: Reader };
 
+/// A full box's version, flags and the rest of its body.
 pub fn full(body: []const u8) Error!Full {
     if (body.len < 4) return error.Malformed;
     return .{ .version = body[0], .flags = std.mem.readInt(u24, body[1..4], .big), .r = .{ .buf = body[4..] } };
@@ -69,6 +72,7 @@ pub const Reader = struct {
     buf: []const u8,
     at: usize = 0,
 
+    /// The next big-endian integer of type `T`; past the end `Malformed`.
     pub fn int(r: *Reader, comptime T: type) Error!T {
         const n = @sizeOf(T);
         if (r.buf.len - r.at < n) return error.Malformed;
@@ -86,6 +90,7 @@ pub const Reader = struct {
         };
     }
 
+    /// The next four-character code.
     pub fn tag(r: *Reader) Error![4]u8 {
         if (r.buf.len - r.at < 4) return error.Malformed;
         defer r.at += 4;
@@ -93,6 +98,7 @@ pub const Reader = struct {
     }
 };
 
+/// Whether a box type is `name`.
 pub fn is(kind: [4]u8, comptime name: *const [4]u8) bool {
     return std.mem.eql(u8, &kind, name);
 }

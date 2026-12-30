@@ -306,6 +306,7 @@ pub const media = struct {
     /// #982: video files: `Video` (tracks, poster, packets), `video.Player` (playback); #985: VP8 in WebM and
     /// Matroska.
     pub const video = @import("media/video.zig");
+    /// #982: a video file opened: its tracks, poster and packets (`video.Video`).
     pub const Video = video.Video;
     /// #984: Matroska and WebM files' tracks and packets.
     pub const mkv = @import("media/mkv.zig");

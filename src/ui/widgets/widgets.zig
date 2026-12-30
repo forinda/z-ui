@@ -181,12 +181,17 @@ pub const DropZoneOptions = @import("drop_zone.zig").Options;
 pub const DropZoneResult = @import("drop_zone.zig").Result;
 /// #995: the cues of a subtitle track showing at a time, over a video.
 pub const captions = @import("captions.zig").captions;
+/// `captions`' options.
 pub const CaptionsOptions = @import("captions.zig").Options;
 /// #994: a video played in a rect, its controls and captions over it.
 pub const videoPlayer = @import("video_player.zig").videoPlayer;
+/// #994: a video player's state: its `media.video.Player`, caption track, controls' timing.
 pub const VideoView = @import("video_player.zig").VideoView;
+/// `videoPlayer`'s options.
 pub const VideoOptions = @import("video_player.zig").Options;
+/// What a frame of `videoPlayer` asked: fullscreen or back.
 pub const VideoResult = @import("video_player.zig").Result;
+/// A caption track a player offers: its menu label and cues.
 pub const VideoCaptionTrack = @import("video_player.zig").CaptionTrack;
 pub const focusEdge = @import("common.zig").focusEdge;
 pub const focusOutline = @import("common.zig").focusOutline;

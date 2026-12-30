@@ -103,6 +103,7 @@ pub const Bools = struct {
     /// so the second is where libwebp's reader sets `eof_`.
     missed: u2 = 0,
 
+    /// A boolean decoder over `data` (RFC 6386 §7.3).
     pub fn init(data: []const u8) Bools {
         var b: Bools = .{ .data = data };
         for (0..2) |_| b.load();
@@ -124,6 +125,7 @@ pub const Bools = struct {
         return b.missed >= 2;
     }
 
+    /// The next bool, `prob` its chance in 256 of being false.
     pub fn get(b: *Bools, prob: u8) bool {
         const split = 1 + (((b.range - 1) * prob) >> 8);
         const big = split << 8;
@@ -172,6 +174,7 @@ pub const Bools = struct {
         return if (b.get(128)) -z else z;
     }
 
+    /// A value read down a tree (§8.1): leaves negated, `probs` per node.
     pub fn tree(b: *Bools, t: []const i8, probs: []const u8) u8 {
         var i: i8 = 0;
         while (true) {
@@ -452,6 +455,7 @@ pub const Decoder = struct {
     above_modes: [][4]u8 = &.{},
     above_nz: [][9]u1 = &.{},
 
+    /// Frees its frame buffers.
     pub fn deinit(d: *Decoder) void {
         d.free();
     }
@@ -1260,6 +1264,7 @@ pub const TestEncoder = struct {
         }
     }
 
+    /// Writes a bool at `prob` (RFC 6386 §7.3's encoder).
     pub fn put(e: *TestEncoder, gpa: std.mem.Allocator, prob: u8, bit: bool) !void {
         const split = 1 + (((e.range - 1) * prob) >> 8);
         if (bit) {
@@ -1279,6 +1284,7 @@ pub const TestEncoder = struct {
         }
     }
 
+    /// Writes out what the encoder holds.
     pub fn flush(e: *TestEncoder, gpa: std.mem.Allocator) !void {
         var c = e.bit_count;
         var v = e.bottom;

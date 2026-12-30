@@ -18,7 +18,13 @@ ffmpeg -v error -y $S $A -c:v libvpx-vp9 -g 4 -b:v 100k -c:a libopus -b:a 16k $B
 ffmpeg -v error -y $S -c:v libaom-av1 -cpu-used 8 -g 4 $B av1.mp4
 # Faststart: the moov before the mdat.
 ffmpeg -v error -y -i h264_aac.mp4 -c copy -movflags +faststart $B faststart.mp4
+# Each probe checked before its lines are written (a pipe's status is its last command's), the listing
+# replaced only once every probe has worked.
+L=$(mktemp -d)
+: > "$L/packets.txt"
 for f in h264_aac.mp4 frag.mp4 frag_base.mp4 rot.mov vp9_opus.mp4 av1.mp4 faststart.mp4; do
-  ffprobe -v error -show_entries packet=stream_index,pts_time,dts_time,flags,size -of csv=p=0 "$f" \
-    | awk -F, -v f="$f" '{ printf "%s %d %.0f %.0f %d %d\n", f, $1, $2*1000000, $3*1000000, (index($5,"K")?1:0), $4 }'
-done > packets.txt
+  ffprobe -v error -show_entries packet=stream_index,pts_time,dts_time,flags,size -of csv=p=0 "$f" > "$L/probe.csv"
+  awk -F, -v f="$f" '{ printf "%s %d %.0f %.0f %d %d\n", f, $1, $2*1000000, $3*1000000, (index($5,"K")?1:0), $4 }' "$L/probe.csv" >> "$L/packets.txt"
+done
+mv "$L/packets.txt" packets.txt
+rm -r "$L"

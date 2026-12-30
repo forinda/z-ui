@@ -22,8 +22,10 @@
 const std = @import("std");
 const iso = @import("isobmff.zig");
 
+/// `parse`'s errors: a broken file, another format, past the limits, out of memory.
 pub const Error = error{ Malformed, Unsupported, TooLarge, OutOfMemory };
 
+/// What a file may hold before `parse` refuses it.
 pub const Limits = struct {
     /// Packets at most; past it `TooLarge`.
     max_packets: usize = 1 << 20,
@@ -31,11 +33,13 @@ pub const Limits = struct {
     max_tracks: usize = 64,
 };
 
+/// Which family a file is, by its `ftyp` or first box.
 pub const Flavor = enum { mp4, quicktime };
 
 /// What a track carries (its handler).
 pub const Kind = enum { video, audio, subtitle, other };
 
+/// A `trak`: its id, kind, first sample entry and what its codec needs.
 pub const Track = struct {
     id: u32,
     kind: Kind,
@@ -56,6 +60,7 @@ pub const Track = struct {
     channels: u16 = 0,
 };
 
+/// A sample: its track, times and bytes (the file's).
 pub const Packet = struct {
     /// Its track's id.
     track: u32,
@@ -68,6 +73,7 @@ pub const Packet = struct {
     data: []const u8,
 };
 
+/// A file's tracks and packets; `deinit` frees them.
 pub const Demuxed = struct {
     flavor: Flavor,
     tracks: []Track,
@@ -75,11 +81,13 @@ pub const Demuxed = struct {
     /// The movie's duration as `mvhd` says (it may lie: use the packets).
     duration_ns: ?i64,
 
+    /// Frees the tracks and packets (not the bytes they borrow).
     pub fn deinit(d: *Demuxed, gpa: std.mem.Allocator) void {
         gpa.free(d.tracks);
         gpa.free(d.packets);
     }
 
+    /// The track of a track id, null none.
     pub fn track(d: *const Demuxed, id: u32) ?*const Track {
         for (d.tracks) |*t| if (t.id == id) return t;
         return null;
@@ -96,7 +104,9 @@ const brands = [_]*const [4]u8{ "isom", "iso2", "iso3", "iso4", "iso5", "iso6", 
 /// QuickTime movie starting with one of its boxes.
 pub fn sniff(bytes: []const u8) ?Flavor {
     if (bytes.len >= 12 and std.mem.eql(u8, bytes[4..8], "ftyp")) {
-        if (std.mem.eql(u8, bytes[8..12], "qt  ")) return .quicktime;
+        // Review of #1083: the major brand after a 64-bit size when the 32-bit one is 1.
+        const head: usize = if (std.mem.readInt(u32, bytes[0..4], .big) == 1) 16 else 8;
+        if (bytes.len >= head + 4 and std.mem.eql(u8, bytes[head..][0..4], "qt  ")) return .quicktime;
         return if (iso.ftypNames(bytes, &brands)) .mp4 else null;
     }
     if (bytes.len < 8) return null;
@@ -316,7 +326,8 @@ const Parser = struct {
         var n = try sz.int(u32);
         if (fixed == 0 and (@as(u64, n) * field + 7) / 8 > t.stsz.len - sz.at) return error.Malformed;
         const sizes = t.stsz[sz.at..];
-        const chunked = fixed != 0 and t.track.kind == .audio;
+        // Review of #1083: one size for every sample says nothing of PCM; only raw audio's formats go by the chunk.
+        const chunked = fixed != 0 and t.track.kind == .audio and isPcm(t.track.format);
         // Raw audio's samples have bytes of their own: no more than the file holds (a packet takes up to
         // `pcm_samples` of them, so `max_packets` alone doesn't bound the walk).
         if (chunked) n = @intCast(@min(n, p.bytes.len / fixed));
@@ -431,6 +442,14 @@ const Parser = struct {
         }
     }
 };
+
+/// QuickTime's and ISO's raw audio formats: their samples are PCM frames, a packet a chunk.
+fn isPcm(format: [4]u8) bool {
+    for ([_]*const [4]u8{ "raw ", "twos", "sowt", "in24", "in32", "fl32", "fl64", "lpcm", "ipcm", "fpcm", "NONE", "ulaw", "alaw" }) |f| {
+        if (std.mem.eql(u8, &format, f)) return true;
+    }
+    return false;
+}
 
 /// A raw audio packet's samples at most (ffmpeg's, for PCM in chunks).
 const pcm_samples = 1024;
@@ -785,6 +804,43 @@ test "#983: an edit list: an empty edit delays the track, the media edit's start
     const bad = try test_mp4.write(gpa, &.{.{ .samples = &test_samples, .edit = .{ .start = -2 } }}, .{});
     defer gpa.free(bad);
     try testing.expectError(error.Malformed, parse(gpa, bad, .{}));
+}
+
+test "review of #1083: an odd delay split across two empty edits sums to all of it" {
+    const gpa = testing.allocator;
+    const one = try test_mp4.write(gpa, &.{.{ .samples = &test_samples, .edit = .{ .delay = 501 } }}, .{});
+    defer gpa.free(one);
+    const two = try test_mp4.write(gpa, &.{.{ .samples = &test_samples, .edit = .{ .delay = 501, .split = true } }}, .{});
+    defer gpa.free(two);
+    var a = try parse(gpa, one, .{});
+    defer a.deinit(gpa);
+    var b = try parse(gpa, two, .{});
+    defer b.deinit(gpa);
+    try testing.expectEqual(a.packets[0].pts_ns, b.packets[0].pts_ns);
+}
+
+test "review of #1083: an extended-size ftyp's major brand read after its 64-bit size" {
+    var b: [24]u8 = @splat(0);
+    std.mem.writeInt(u32, b[0..4], 1, .big);
+    @memcpy(b[4..8], "ftyp");
+    std.mem.writeInt(u64, b[8..16], 24, .big);
+    @memcpy(b[16..20], "qt  ");
+    try testing.expectEqual(@as(?Flavor, .quicktime), sniff(&b));
+}
+
+test "review of #1083: compressed audio of one sample size keeps a packet a sample; PCM alone goes by the chunk" {
+    const gpa = testing.allocator;
+    const opus = try test_mp4.write(gpa, &.{.{ .handler = "soun", .format = "Opus", .fixed = true, .samples = &.{ .{ .data = "ab", .duration = 1 }, .{ .data = "cd", .duration = 1 } } }}, .{});
+    defer gpa.free(opus);
+    var d = try parse(gpa, opus, .{});
+    defer d.deinit(gpa);
+    try testing.expectEqual(2, d.packets.len);
+    const pcm = try test_mp4.write(gpa, &.{.{ .handler = "soun", .format = "sowt", .fixed = true, .samples = &.{ .{ .data = "ab", .duration = 1 }, .{ .data = "cd", .duration = 1 } } }}, .{});
+    defer gpa.free(pcm);
+    var e = try parse(gpa, pcm, .{});
+    defer e.deinit(gpa);
+    try testing.expectEqual(1, e.packets.len);
+    try testing.expectEqualStrings("abcd", e.packets[0].data);
 }
 
 /// Test-only: `file` with the 4 bytes after the first `tag` set to `v`.

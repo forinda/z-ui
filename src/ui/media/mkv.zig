@@ -19,8 +19,10 @@
 
 const std = @import("std");
 
+/// `parse`'s errors: a broken file, another format, past the limits, out of memory.
 pub const Error = error{ Malformed, Unsupported, TooLarge, OutOfMemory };
 
+/// What a file may hold before `parse` refuses it.
 pub const Limits = struct {
     /// Packets at most (laced frames each one); past it `TooLarge`.
     max_packets: usize = 1 << 20,
@@ -28,11 +30,13 @@ pub const Limits = struct {
     max_tracks: usize = 64,
 };
 
+/// The EBML header's DocType.
 pub const DocType = enum { matroska, webm };
 
 /// What a track carries (TrackType).
 pub const Kind = enum { video, audio, subtitle, other };
 
+/// A TrackEntry: its number, kind, codec and what the codec needs.
 pub const Track = struct {
     number: u64,
     kind: Kind,
@@ -52,6 +56,7 @@ pub const Track = struct {
     encoded: bool = false,
 };
 
+/// A frame: its track, time and bytes (the file's).
 pub const Packet = struct {
     /// Its track's number.
     track: u64,
@@ -64,6 +69,7 @@ pub const Packet = struct {
     duration_ns: ?i64 = null,
 };
 
+/// A file's tracks and packets; `deinit` frees them.
 pub const Demuxed = struct {
     doc_type: DocType,
     tracks: []Track,
@@ -71,11 +77,13 @@ pub const Demuxed = struct {
     /// The Segment's Duration in ns, as the file says (it may lie: use the packets).
     duration_ns: ?i64,
 
+    /// Frees the tracks and packets (not the bytes they borrow).
     pub fn deinit(d: *Demuxed, gpa: std.mem.Allocator) void {
         gpa.free(d.tracks);
         gpa.free(d.packets);
     }
 
+    /// The track of a TrackNumber, null none.
     pub fn track(d: *const Demuxed, number: u64) ?*const Track {
         for (d.tracks) |*t| if (t.number == number) return t;
         return null;
@@ -225,20 +233,25 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!De
         p.tracks.deinit(gpa);
         p.packets.deinit(gpa);
     }
-    r.at = seg.start;
-    while (r.at < seg.end) {
-        const e = try r.element(seg.end);
-        switch (e.id) {
-            id.info => try p.info(e),
-            id.tracks => try p.trackList(e),
-            id.cluster => {
-                const end = try p.cluster(e);
-                r.at = end;
-                continue;
-            },
-            else => if (e.unknown) return error.Malformed,
+    // Review of #1083: RFC 9559 §6.1 lets Info and Tracks follow the first Cluster (a SeekHead says where), so
+    // a first pass reads them, clusters walked past, and a second turns clusters into packets.
+    inline for (.{ true, false }) |first_pass| {
+        p.walking = first_pass;
+        r.at = seg.start;
+        while (r.at < seg.end) {
+            const e = try r.element(seg.end);
+            switch (e.id) {
+                id.info => if (first_pass) try p.info(e),
+                id.tracks => if (first_pass) try p.trackList(e),
+                id.cluster => {
+                    const end = try p.cluster(e);
+                    r.at = end;
+                    continue;
+                },
+                else => if (e.unknown) return error.Malformed,
+            }
+            r.at = e.end;
         }
-        r.at = e.end;
     }
     const tracks = try p.tracks.toOwnedSlice(gpa);
     errdefer gpa.free(tracks);
@@ -259,6 +272,8 @@ const Parser = struct {
     duration_ticks: ?f64 = null,
     tracks: std.ArrayList(Track) = .empty,
     packets: std.ArrayList(Packet) = .empty,
+    /// The first pass over the Segment: clusters walked for their ends, their blocks not read.
+    walking: bool = false,
 
     fn info(p: *Parser, e: Element) Error!void {
         var r: Reader = .{ .bytes = p.bytes, .at = e.start };
@@ -364,12 +379,12 @@ const Parser = struct {
             if (e.unknown and segmentLevel(c.id)) return here;
             if (c.unknown) return error.Malformed;
             const b = p.bytes[c.start..c.end];
-            switch (c.id) {
+            if (!p.walking) switch (c.id) {
                 id.timestamp => ts = try uint(b),
                 id.simple_block => try p.block(b, ts orelse return error.Malformed, null),
                 id.block_group => try p.group(c, ts orelse return error.Malformed),
                 else => {},
-            }
+            };
             r.at = c.end;
         }
         return e.end;
@@ -455,12 +470,15 @@ const Parser = struct {
             0 => unreachable,
         }
         var at = lr.at;
-        for (sizes[0 .. n - 1]) |s| {
+        // Review of #1083: each frame a DefaultDuration after the one before (none: all at the block's time,
+        // ponytail: a BlockDuration over the frames not spread).
+        const step: i64 = std.math.cast(i64, t.default_duration_ns) orelse 0;
+        for (sizes[0 .. n - 1], 0..) |s, k| {
             if (rest.len - at < s) return error.Malformed;
-            try p.add(.{ .track = number, .pts_ns = ns, .keyframe = key, .data = rest[at..][0..s] });
+            try p.add(.{ .track = number, .pts_ns = ns +| step *| @as(i64, @intCast(k)), .keyframe = key, .data = rest[at..][0..s] });
             at += s;
         }
-        try p.add(.{ .track = number, .pts_ns = ns, .keyframe = key, .data = rest[at..] });
+        try p.add(.{ .track = number, .pts_ns = ns +| step *| @as(i64, @intCast(n - 1)), .keyframe = key, .data = rest[at..] });
     }
 
     fn add(p: *Parser, pk: Packet) Error!void {
@@ -557,7 +575,15 @@ fn el(gpa: std.mem.Allocator, out: *std.ArrayList(u8), e: u32, body: []const u8)
     try out.appendSlice(gpa, body);
 }
 
-fn lacedFile(gpa: std.mem.Allocator, block: []const u8) ![]u8 {
+/// Test-only: how `lacedFile` writes its track and Segment.
+const Laced = struct {
+    /// The track's DefaultDuration in ns (0: none).
+    default_ns: u64 = 0,
+    /// Tracks and an Info (a timestamp scale of 2 ms) after the cluster, as RFC 9559 allows with a SeekHead.
+    late: bool = false,
+};
+
+fn lacedFile(gpa: std.mem.Allocator, block: []const u8, how: Laced) ![]u8 {
     var tracks: std.ArrayList(u8) = .empty;
     defer tracks.deinit(gpa);
     var entry: std.ArrayList(u8) = .empty;
@@ -565,6 +591,11 @@ fn lacedFile(gpa: std.mem.Allocator, block: []const u8) ![]u8 {
     try el(gpa, &entry, id.track_number, &.{1});
     try el(gpa, &entry, id.track_type, &.{2});
     try el(gpa, &entry, id.codec_id, "A_VORBIS");
+    if (how.default_ns != 0) {
+        var d: [8]u8 = undefined;
+        std.mem.writeInt(u64, &d, how.default_ns, .big);
+        try el(gpa, &entry, id.default_duration, &d);
+    }
     try el(gpa, &tracks, id.track_entry, entry.items);
     var cluster: std.ArrayList(u8) = .empty;
     defer cluster.deinit(gpa);
@@ -572,13 +603,43 @@ fn lacedFile(gpa: std.mem.Allocator, block: []const u8) ![]u8 {
     try el(gpa, &cluster, id.simple_block, block);
     var seg: std.ArrayList(u8) = .empty;
     defer seg.deinit(gpa);
-    try el(gpa, &seg, id.tracks, tracks.items);
+    if (!how.late) try el(gpa, &seg, id.tracks, tracks.items);
     try el(gpa, &seg, id.cluster, cluster.items);
+    if (how.late) {
+        var info: std.ArrayList(u8) = .empty;
+        defer info.deinit(gpa);
+        try el(gpa, &info, id.timestamp_scale, &.{ 0x1E, 0x84, 0x80 }); // 2,000,000 ns
+        try el(gpa, &seg, id.info, info.items);
+        try el(gpa, &seg, id.tracks, tracks.items);
+    }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try el(gpa, &out, id.ebml, &.{ 0x42, 0x82, 0x88, 'm', 'a', 't', 'r', 'o', 's', 'k', 'a' });
     try el(gpa, &out, id.segment, seg.items);
     return out.toOwnedSlice(gpa);
+}
+
+test "review of #1083: a lace's frames each a DefaultDuration after the one before" {
+    const gpa = testing.allocator;
+    const blk = [_]u8{ 0x81, 0, 2, 0x80 | 0b100, 2, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
+    const bytes = try lacedFile(gpa, &blk, .{ .default_ns = 40 * std.time.ns_per_ms });
+    defer gpa.free(bytes);
+    var d = try parse(gpa, bytes, .{});
+    defer d.deinit(gpa);
+    try testing.expectEqual(3, d.packets.len);
+    for (d.packets, 0..) |pk, k| try testing.expectEqual(@as(i64, @intCast((12 + 40 * k) * std.time.ns_per_ms)), pk.pts_ns);
+}
+
+test "review of #1083: Tracks and Info after the first Cluster: its blocks kept, timed by the final scale" {
+    const gpa = testing.allocator;
+    const blk = [_]u8{ 0x81, 0, 2, 0x80, 1, 2, 3 };
+    const bytes = try lacedFile(gpa, &blk, .{ .late = true });
+    defer gpa.free(bytes);
+    var d = try parse(gpa, bytes, .{});
+    defer d.deinit(gpa);
+    try testing.expectEqual(1, d.tracks.len);
+    try testing.expectEqual(1, d.packets.len);
+    try testing.expectEqual(@as(i64, 24 * std.time.ns_per_ms), d.packets[0].pts_ns); // (10 + 2) × 2 ms
 }
 
 test "#984: lacing: Xiph, EBML and fixed, each frame a packet; sizes that don't add up refused" {
@@ -598,7 +659,7 @@ test "#984: lacing: Xiph, EBML and fixed, each frame a packet; sizes that don't 
         defer gpa.free(blk);
         @memcpy(blk[0..c.head.len], c.head);
         @memset(blk[c.head.len..], 7);
-        const bytes = try lacedFile(gpa, blk);
+        const bytes = try lacedFile(gpa, blk, .{});
         defer gpa.free(bytes);
         var d = try parse(gpa, bytes, .{});
         defer d.deinit(gpa);
@@ -611,7 +672,7 @@ test "#984: lacing: Xiph, EBML and fixed, each frame a packet; sizes that don't 
     }
     // Xiph sizes past the block; fixed sizes that don't divide it.
     for ([_][]const u8{ &.{ 0x81, 0, 0, 0x02, 1, 200, 1, 2 }, &.{ 0x81, 0, 0, 0x04, 1, 1, 2, 3 } }) |bad| {
-        const bytes = try lacedFile(gpa, bad);
+        const bytes = try lacedFile(gpa, bad, .{});
         defer gpa.free(bytes);
         try testing.expectError(error.Malformed, parse(gpa, bytes, .{}));
     }
@@ -726,7 +787,7 @@ test "#984 review: a lace of one frame, a timestamp and scale past what nanoseco
     const gpa = testing.allocator;
     // EBML and Xiph lacing of a single frame (count byte 0): the frame is the rest.
     for ([_]u8{ 0b110, 0b010, 0b100 }) |lacing| {
-        const bytes = try lacedFile(gpa, &.{ 0x81, 0, 0, 0x80 | lacing, 0, 'a', 'b' });
+        const bytes = try lacedFile(gpa, &.{ 0x81, 0, 0, 0x80 | lacing, 0, 'a', 'b' }, .{});
         defer gpa.free(bytes);
         var d = try parse(gpa, bytes, .{});
         defer d.deinit(gpa);

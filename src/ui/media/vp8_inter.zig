@@ -20,10 +20,15 @@ const Bools = @import("vp8.zig").Bools;
 pub const Mv = struct { x: i32 = 0, y: i32 = 0 };
 
 // The inter modes, after the intra ones (§20.5's prediction_mode).
+/// NEARESTMV: the nearest neighbour's vector.
 pub const nearest = 5;
+/// NEARMV: the next nearest's.
 pub const near = 6;
+/// ZEROMV: no motion.
 pub const zero = 7;
+/// NEWMV: a vector read, from the best one.
 pub const new = 8;
+/// SPLITMV: a vector per partition.
 pub const split = 9;
 
 /// What a macroblock is to its neighbours and to the loop filter.
@@ -44,6 +49,7 @@ pub const outside: Mb = .{};
 /// How far a "near" vector may point: a macroblock past the frame's edge, in eighth pixels.
 pub const Bounds = struct { left: i32, right: i32, top: i32, bottom: i32 };
 
+/// How far a macroblock's vectors may point: a macroblock past the frame's edges (§20.11's clamps).
 pub fn boundsOf(mx: usize, my: usize, mbw: usize, mbh: usize) Bounds {
     const x: i32 = @intCast(mx);
     const y: i32 = @intCast(my);
@@ -60,16 +66,21 @@ fn clampMv(v: Mv, b: Bounds) Mv {
 }
 
 // §20.13's tables.
+/// §20.12's vector probabilities, rows then columns.
 pub const default_mv_probs = [2][19]u8{
     .{ 162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254 },
     .{ 164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254 },
 };
+/// §20.12's chances that a frame updates each vector probability.
 pub const mv_update_probs = [2][19]u8{
     .{ 237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254 },
     .{ 231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254 },
 };
+/// Inter frames' intra luma mode probabilities to begin with (§16.2).
 pub const default_ymode_probs = [4]u8{ 112, 86, 140, 37 };
+/// Inter frames' intra chroma mode probabilities to begin with (§16.2).
 pub const default_uvmode_probs = [3]u8{ 162, 101, 204 };
+/// Inter frames' subblock mode probabilities (§16.2).
 pub const default_bmode_probs = [9]u8{ 120, 90, 79, 133, 87, 85, 80, 111, 151 };
 /// An intra macroblock's luma mode in an inter frame (no context, unlike a key frame's).
 /// (A leaf of 0 is written 0: the root, index 0, is never a branch's target.)
@@ -107,6 +118,7 @@ fn component(b: *Bools, p: *const [19]u8) i32 {
     return x * 2;
 }
 
+/// A vector difference read (§17.2), rows first: quarter pixels doubled, eighths as `Mv` keeps them.
 pub fn readMv(b: *Bools, probs: *const [2][19]u8) Mv {
     const y = component(b, &probs[0]);
     return .{ .x = component(b, &probs[1]), .y = y };
@@ -233,11 +245,13 @@ pub fn readInter(b: *Bools, ctx: *const Context, this: *Mb, left: *const Mb, abo
 /// A subpixel filter: six taps, the pixel itself the third (§18.3).
 pub const Filters = [8][6]i32;
 
+/// Version 0's six-tap filters (§18.3), by eighth-pixel position.
 pub const sixtap: Filters = .{
     .{ 0, 0, 128, 0, 0, 0 },     .{ 0, -6, 123, 12, -1, 0 }, .{ 2, -11, 108, 36, -8, 1 }, .{ 0, -9, 93, 50, -6, 0 },
     .{ 3, -16, 77, 77, -16, 3 }, .{ 0, -6, 50, 93, -9, 0 },  .{ 1, -8, 36, 108, -11, 2 }, .{ 0, -1, 12, 123, -6, 0 },
 };
 
+/// The other versions' bilinear filters (§18.3; version 3's vectors whole pixels).
 pub const bilinear: Filters = .{
     .{ 0, 0, 128, 0, 0, 0 }, .{ 0, 0, 112, 16, 0, 0 }, .{ 0, 0, 96, 32, 0, 0 }, .{ 0, 0, 80, 48, 0, 0 },
     .{ 0, 0, 64, 64, 0, 0 }, .{ 0, 0, 48, 80, 0, 0 },  .{ 0, 0, 32, 96, 0, 0 }, .{ 0, 0, 16, 112, 0, 0 },

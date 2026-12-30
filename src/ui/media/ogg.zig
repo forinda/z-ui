@@ -18,16 +18,21 @@
 //! with no header read; not in `media.load` until a codec here decodes (#990's Opus).
 const std = @import("std");
 
+/// `parse`'s errors: no Ogg, a broken stream's headers, past the limits, out of memory.
 pub const Error = error{ Unsupported, Malformed, TooLarge, OutOfMemory };
 
+/// What a file may hold before `parse` refuses it.
 pub const Limits = struct {
     max_packets: u32 = 1 << 20,
     max_tracks: u32 = 64,
 };
 
+/// A stream's codec, by its first packet.
 pub const Codec = enum { opus, vorbis, flac, theora, speex, unknown };
+/// What a stream carries.
 pub const Kind = enum { audio, video, other };
 
+/// A logical stream: its serial, codec and what its headers say.
 pub const Track = struct {
     serial: u32,
     codec: Codec,
@@ -52,6 +57,7 @@ pub const Track = struct {
     headers: u32 = 0,
 };
 
+/// A packet of a stream: its bytes and, where its codec says, its time.
 pub const Packet = struct {
     /// An index into `Demuxed.tracks`.
     track: u32,
@@ -65,11 +71,13 @@ pub const Packet = struct {
     eos: bool = false,
 };
 
+/// A file's streams and packets; `deinit` frees them.
 pub const Demuxed = struct {
     arena: std.heap.ArenaAllocator,
     tracks: []Track,
     packets: []Packet,
 
+    /// Frees the streams, packets and joined bytes.
     pub fn deinit(d: *Demuxed) void {
         d.arena.deinit();
     }
@@ -136,6 +144,7 @@ const Stream = struct {
     seen: u32 = 0,
 };
 
+/// `bytes`' streams and packets, pages checked by their CRC, lost ones passed over.
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!Demuxed {
     if (!sniff(bytes)) return error.Unsupported;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -342,28 +351,42 @@ fn time(t: *const Track, index: u32, packets: []Packet) void {
         .opus, .flac, .theora => {},
         else => return,
     }
-    // The first page with a granule anchors the start: its end less what ended there and before.
-    var sum: i64 = 0;
-    var start: ?i64 = null;
-    for (packets) |p| if (p.track == index) {
-        sum +|= lengthOf(t, p.data) orelse return;
-        if (p.granule) |g| {
-            const end = if (t.codec == .theora) theoraFrames(t, g) else g;
-            start = if (p.eos and end -| sum < 0) 0 else end -| sum;
-            break;
-        }
-    };
-    var at = start orelse return;
-    for (packets) |*p| if (p.track == index) {
+    // Page by page: the packets up to one with a granule (the last ending on its page) start at that granule
+    // less their lengths. The first such group anchors the stream (0 when its page ends the stream); after it,
+    // review of #1083: a group starting later than the packets before reach (pages lost) starts there.
+    var at: ?i64 = null;
+    var from: usize = 0;
+    for (packets, 0..) |p, i| {
+        if (p.track != index or p.granule == null) continue;
+        var sum: i64 = 0;
+        for (packets[from .. i + 1]) |q| if (q.track == index) {
+            sum +|= lengthOf(t, q.data) orelse if (at == null) return else 0;
+        };
+        const g = p.granule.?;
+        const end = if (t.codec == .theora) theoraFrames(t, g) else g;
+        const start = end -| sum;
+        if (at) |a| {
+            if (start > a) at = start; // a gap; an end trimmed starts earlier, never later
+        } else at = if (p.eos and start < 0) 0 else start;
+        assign(t, index, packets[from .. i + 1], &at.?);
+        from = i + 1;
+    }
+    // Packets after the last granule (a file cut short): on from there.
+    if (at) |*a| assign(t, index, packets[from..], a);
+}
+
+/// Times for `group`'s packets of the stream from `at` on, a last packet on the stream's last page trimmed to its
+/// granule.
+fn assign(t: *const Track, index: u32, group: []Packet, at: *i64) void {
+    for (group) |*p| if (p.track == index) {
         var len = lengthOf(t, p.data) orelse 0;
         if (p.eos) if (p.granule) |g| {
             const end = if (t.codec == .theora) theoraFrames(t, g) else g;
-            if (at +| len > end) len = @max(0, end -| at);
+            if (at.* +| len > end) len = @max(0, end -| at.*);
         };
-        const shown = at -| t.pre_skip;
-        p.pts_ns = nsOf(t, shown);
+        p.pts_ns = nsOf(t, at.* -| t.pre_skip);
         p.duration_ns = nsOf(t, len);
-        at +|= len;
+        at.* +|= len;
     };
 }
 
@@ -425,6 +448,13 @@ fn expectProbed(comptime fixture: []const u8, units: []const i64) !void {
         seen[w.stream] += 1;
         try testing.expectEqual(w.size, got.data.len);
         try testing.expectEqual(w.key, got.keyframe);
+        // Review of #1083: the codecs timed here must be; Vorbis is the one left untimed.
+        const timed = switch (d.tracks[w.stream].codec) {
+            .opus, .flac, .theora => true,
+            else => false,
+        };
+        try testing.expectEqual(timed, got.pts_ns != null);
+        try testing.expectEqual(timed, got.duration_ns != null);
         if (got.pts_ns) |pts| {
             const u = units[w.stream];
             try testing.expectEqual(w.pts, @divFloor(pts * u, std.time.ns_per_s));
@@ -666,6 +696,23 @@ test "#990: a packet across pages joined; a page lost or not marked as going on 
     var none = try parse(testing.allocator, out.items, .{});
     defer none.deinit();
     try testing.expectEqual(@as(?i64, null), none.packets[2].granule);
+}
+
+test "review of #1083: times after a lost page start again from the next page's granule" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const head = "OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00"; // no pre-skip
+    const celt: [1]u8 = .{0xF8}; // 20 ms
+    try testPage(&out, 7, 0, 2, 0, &.{head.len}, head);
+    try testPage(&out, 7, 1, 0, 0, &.{16}, "OpusTags\x00\x00\x00\x00\x00\x00\x00\x00");
+    try testPage(&out, 7, 2, 0, 960, &.{1}, &celt);
+    // Page 3, the packet ending at 1920, lost.
+    try testPage(&out, 7, 4, 4, 2880, &.{1}, &celt);
+    var d = try parse(testing.allocator, out.items, .{});
+    defer d.deinit();
+    try testing.expectEqual(2, d.packets.len);
+    try testing.expectEqual(@as(i64, 0), d.packets[0].pts_ns.?);
+    try testing.expectEqual(@as(i64, 40 * std.time.ns_per_ms), d.packets[1].pts_ns.?);
 }
 
 test "#990: a page going on with nothing begun drops its first part; pages after a stream's end passed over" {

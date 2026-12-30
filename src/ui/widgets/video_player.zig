@@ -15,6 +15,8 @@
 //! `Player.update` (the core's limit), so never buffering: no spinner.
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
+const DrawList = @import("../render/DrawList.zig");
+const path = @import("../render/path.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Color = @import("../render/color.zig").Color;
 const video = @import("../media/video.zig");
@@ -34,6 +36,7 @@ const preview = @import("preview.zig");
 pub const controls_ms = 3000;
 /// What J and L, and Left and Right, move by.
 pub const jump_ns = 10 * std.time.ns_per_s;
+/// What Left and Right move by.
 pub const step_ns = 5 * std.time.ns_per_s;
 
 /// A video being played: the app keeps it beside the `Video` it plays (which must outlive it).
@@ -50,10 +53,12 @@ pub const VideoView = struct {
     /// Where the pointer was last frame (pixels), so a move keeps the controls.
     last_pointer: ?[2]f32 = null,
 
+    /// A view of `v` (borrowed: it outlives the view) with a player of its own; nothing playing.
     pub fn init(gpa: std.mem.Allocator, v: *const video.Video, opts: video.PlayerOptions) error{OutOfMemory}!VideoView {
         return .{ .player = try .init(gpa, v, opts) };
     }
 
+    /// Frees the player.
     pub fn deinit(v: *VideoView) void {
         v.player.deinit();
     }
@@ -70,6 +75,7 @@ pub const CaptionTrack = struct {
     track: *const subtitles.Track,
 };
 
+/// How a player shows: its label, fit, the caption tracks offered, autoplay, its key.
 pub const Options = struct {
     /// Tells apart videos built by the same call.
     key: u64 = 0,
@@ -81,6 +87,7 @@ pub const Options = struct {
     autoplay: bool = false,
 };
 
+/// What a frame of the player asked of the app.
 pub const Result = struct {
     /// Fullscreen asked for (true) or left (false) this frame: the window's request is made; the app lays the
     /// video out over the window while it's fullscreen.
@@ -143,9 +150,20 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         break :blk s.image;
     } else &p.video.poster;
     try f.draw(.{ .rect = .{ .bounds = rect, .color = Color.hex(0x000000) } });
-    const pic = image.fitted(rect, @floatFromInt(shown.width), @floatFromInt(shown.height), opts.fit);
+    // Review of #1083: a track's turn (an MP4's matrix) fitted and drawn turned.
+    const turn = p.video.tracks[p.video.video_track].rotation % 360;
+    const sideways = turn == 90 or turn == 270;
+    const sw: f32 = @floatFromInt(if (sideways) shown.height else shown.width);
+    const sh: f32 = @floatFromInt(if (sideways) shown.width else shown.height);
+    const pic = image.fitted(rect, sw, sh, opts.fit);
     try f.draw(.{ .push_clip = rect });
-    try image.image(f, pic, .{ .pixels = shown.pixels, .width = shown.width, .height = shown.height }, .{ .fit = .fill });
+    if (shown.width > 0 and shown.height > 0) try f.draw(.{ .image = .{
+        .bounds = pic,
+        .pixel_width = shown.width,
+        .pixel_height = shown.height,
+        .pixels = shown.pixels,
+        .transform = turnInto(pic, turn),
+    } });
     try f.draw(.{ .pop_clip = {} });
 
     const now = p.clock.at(wall);
@@ -169,7 +187,16 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (view.playing() and view.active_until_ms > f.time_ms) f.redrawIn(@intCast(view.active_until_ms - f.time_ms));
     const fits = show and rect.h >= bar_h and rect.w >= 4 * ch;
     if (view.caption) |c| {
-        const under: Rect = if (fits) .{ .x = pic.x, .y = pic.y, .w = pic.w, .h = @max(0, @min(pic.y + pic.h, bar.y) - pic.y) } else pic;
+        // Review of #1083: what shows of the picture (cover's spills past the rect), above the bar when it shows.
+        const x0 = @max(pic.x, rect.x);
+        const y0 = @max(pic.y, rect.y);
+        const x1 = @min(pic.x + pic.w, rect.x + rect.w);
+        const y1 = @min(pic.y + pic.h, if (fits) bar.y else rect.y + rect.h);
+        const under: Rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) };
+        // Review of #1083: a cue showing or going is a change of its own, however far the next picture is.
+        if (opts.captions[c].track.nextChange(now)) |t_ns| if (p.clock.wallAt(t_ns)) |due| {
+            f.redrawIn(@intCast(std.math.clamp(@divFloor((due -| wall) +| (std.time.ns_per_ms - 1), std.time.ns_per_ms), 1, std.math.maxInt(u32))));
+        };
         // Review of #1083: a scope of their own, so a line's key never meets a control's.
         try f.pushId(f.id(src, opts.key *% 8 +% 5));
         defer f.popId();
@@ -220,6 +247,16 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (i.focused) try common.focusRing(f, rect, 0);
     f.endWithin();
     return result;
+}
+
+/// The image's unit square onto `pic` turned `turn` degrees counter-clockwise; null unturned (or not a right angle).
+fn turnInto(pic: Rect, turn: u16) ?path.Transform {
+    return switch (turn) {
+        90 => .{ .a = 0, .b = -pic.h, .c = pic.w, .d = 0, .e = pic.x, .f = pic.y + pic.h },
+        180 => .{ .a = -pic.w, .b = 0, .c = 0, .d = -pic.h, .e = pic.x + pic.w, .f = pic.y + pic.h },
+        270 => .{ .a = 0, .b = pic.h, .c = -pic.w, .d = 0, .e = pic.x + pic.w, .f = pic.y },
+        else => null,
+    };
 }
 
 fn contains(r: Rect, x: f32, y: f32) bool {
@@ -465,6 +502,78 @@ test "#994: a frame due ages away (a hostile packet time, a slow rate) asks a fr
     _ = try videoPlayer(&f, @src(), whole, &view, .{});
     try testing.expect(f.redraw_in != null);
     try f.end();
+}
+
+/// Test-only: the frame's video picture (the image command of the video's size).
+fn pictureOf(f: *Ui.Frame, w: usize, h: usize) ?@FieldType(DrawList.Command, "image") {
+    for (f.list.commands.items) |cmd| if (cmd == .image and cmd.image.pixel_width == w and cmd.image.pixel_height == h) return cmd.image;
+    return null;
+}
+
+test "review of #1083: a track turned a quarter is fitted turned and drawn through its turn" {
+    var s: Fixture = undefined;
+    try s.init(3);
+    defer s.deinit();
+    s.v.tracks[s.v.video_track].rotation = 90;
+    var f = try s.t.frame(320, 180, 1);
+    _ = try videoPlayer(&f, @src(), whole, &s.view, .{});
+    const pic = pictureOf(&f, 160, 90) orelse return error.TestUnexpectedResult;
+    try f.end();
+    // 90 × 160 shown: fitted 101.25 × 180, its top left the picture's bottom left (counter-clockwise).
+    try testing.expectApproxEqAbs(@as(f32, 180), pic.bounds.h, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 101.25), pic.bounds.w, 0.01);
+    const tr = pic.transform orelse return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(pic.bounds.x, tr.e, 0.01);
+    try testing.expectApproxEqAbs(pic.bounds.y + pic.bounds.h, tr.f, 0.01);
+    // Not turned: no transform.
+    s.v.tracks[s.v.video_track].rotation = 0;
+    var g = try s.t.frame(320, 180, 1);
+    _ = try videoPlayer(&g, @src(), whole, &s.view, .{});
+    try testing.expectEqual(null, (pictureOf(&g, 160, 90) orelse return error.TestUnexpectedResult).transform);
+    try g.end();
+}
+
+test "review of #1083: a cue showing or going asks a frame for it when the next picture is later" {
+    const bytes = try test_video.encode(testing.allocator, 4, 3, &.{
+        .{ .pts_ms = 0, .keyframe = true, .data = &.{ 1, 2, 3 } },
+        .{ .pts_ms = 10_000, .keyframe = true, .data = &.{ 4, 5, 6 } },
+    });
+    defer testing.allocator.free(bytes);
+    var v = try video.Video.open(testing.allocator, bytes, .{});
+    defer v.deinit();
+    var view = try VideoView.init(testing.allocator, &v, .{});
+    defer view.deinit();
+    var tr = try subtitles.parseVtt(testing.allocator, "WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n", .{});
+    defer tr.deinit();
+    view.caption = 0;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    start(&view, 0);
+    view.active_until_ms = 0; // the controls' own wait out of the way
+    var f = try t.frame(320, 180, 1);
+    _ = try videoPlayer(&f, @src(), whole, &view, .{ .captions = &.{.{ .label = "English", .track = &tr }} });
+    try testing.expect(f.redraw_in.? <= 1000);
+    try f.end();
+}
+
+test "review of #1083: cover's picture past the rect: captions within what shows" {
+    var s: Fixture = undefined;
+    try s.init(3);
+    defer s.deinit();
+    s.v.tracks[s.v.video_track].rotation = 90; // 90 × 160 covering 320 × 180: 568.9 tall
+    var tr = try subtitles.parseVtt(testing.allocator, "WEBVTT\n\n00:00.000 --> 00:05.000\nBottom\n", .{});
+    defer tr.deinit();
+    s.view.caption = 0;
+    start(&s.view, 0); // playing, the controls hidden: nothing cuts the picture's bottom off
+    s.view.active_until_ms = 0;
+    _ = try s.frame(0, .{ .fit = .cover, .captions = &.{.{ .label = "English", .track = &tr }} });
+    var seen = false;
+    for (s.nodes) |n| if (n.role == .status and std.mem.eql(u8, n.label, "Bottom")) {
+        seen = true;
+        try testing.expect(n.bounds.y >= 0 and n.bounds.y + n.bounds.h <= 180);
+    };
+    try testing.expect(seen);
 }
 
 test "review of #1083: a cue of many lines beside the captions menu: their widgets' state apart" {

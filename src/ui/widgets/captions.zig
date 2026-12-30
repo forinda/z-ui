@@ -24,6 +24,7 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const subtitles = @import("../media/subtitles.zig");
 const rich_label = @import("rich_label.zig");
 
+/// How captions draw: their key, text size and backdrop.
 pub const Options = struct {
     /// Text size in logical pixels; null: 5% of the video's height, 12 to 48.
     size: ?f32 = null,

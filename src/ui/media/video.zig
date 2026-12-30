@@ -27,6 +27,7 @@ const vp8 = @import("vp8.zig");
 
 const Image = png.Image;
 
+/// What a track carries.
 pub const TrackKind = enum { video, audio, subtitle };
 
 /// What a track's packets are, as decoders know them.
@@ -79,6 +80,7 @@ pub const Codec = enum {
     }
 };
 
+/// A track: its kind, codec, a video's size and turn.
 pub const Track = struct {
     kind: TrackKind,
     codec: Codec,
@@ -92,6 +94,7 @@ pub const Track = struct {
 /// A packet: one frame's coded bytes, borrowed from the video's.
 pub const Packet = struct { pts_ns: i64, keyframe: bool, data: []const u8 };
 
+/// How `Video.open` reads: its limits and whether it borrows the bytes.
 pub const Options = struct {
     /// A frame's pixels at most; past it `TooLarge`, before anything is decoded.
     max_pixels: u64 = 1 << 26,
@@ -99,6 +102,7 @@ pub const Options = struct {
     borrow: bool = false,
 };
 
+/// `open`'s errors: no codec or container known, a broken file, past the limits, out of memory.
 pub const Error = error{ Unsupported, Malformed, TooLarge, OutOfMemory };
 
 /// The containers read, one variant each: what the packets borrow from, freed with the video.
@@ -220,6 +224,7 @@ pub const Video = struct {
         };
     }
 
+    /// Frees its tracks, packets, poster and the bytes it copied.
     pub fn deinit(v: *Video) void {
         v.poster.deinit(v.gpa);
         v.gpa.free(v.packets);
@@ -232,6 +237,7 @@ pub const Video = struct {
     pub fn packetCount(v: *const Video) usize {
         return v.packets.len;
     }
+    /// The video track's `i`th packet in decode order.
     pub fn packet(v: *const Video, i: usize) Packet {
         return v.packets[i];
     }
@@ -252,11 +258,13 @@ pub const Video = struct {
             else => return error.Unsupported,
         };
         const number = m.tracks[track].number;
+        // Review of #1083: timed as the player's clock is, from the video's first packet.
+        const origin = if (v.packetCount() > 0) v.packet(0).pts_ns else 0;
         var list: std.ArrayList(subtitles_.Packet) = .empty;
         defer list.deinit(gpa);
         for (m.packets) |pk| if (pk.track == number) {
             if (list.items.len >= limits.max_cues) return error.TooLarge;
-            try list.append(gpa, .{ .pts_ns = pk.pts_ns, .duration_ns = pk.duration_ns, .data = pk.data });
+            try list.append(gpa, .{ .pts_ns = pk.pts_ns -| origin, .duration_ns = pk.duration_ns, .data = pk.data });
         };
         return subtitles_.fromPackets(gpa, list.items, kind, limits);
     }
@@ -397,7 +405,9 @@ pub const Clock = struct {
     base_ns: i64 = 0,
     base_wall_ns: i64 = 0,
 
+    /// The slowest rate: 1/16.
     pub const min_rate = 0.0625;
+    /// The fastest rate.
     pub const max_rate = 16;
 
     /// The media time at `wall_ns` (never before 0).
@@ -420,16 +430,19 @@ pub const Clock = struct {
         c.base_wall_ns = wall_ns;
     }
 
+    /// Moves from `wall_ns` on.
     pub fn play(c: *Clock, wall_ns: i64) void {
         c.rebase(wall_ns);
         c.playing = true;
     }
 
+    /// Stops where it is at `wall_ns`.
     pub fn pause(c: *Clock, wall_ns: i64) void {
         c.rebase(wall_ns);
         c.playing = false;
     }
 
+    /// Is at `t_ns` (never before 0) from `wall_ns`.
     pub fn seek(c: *Clock, t_ns: i64, wall_ns: i64) void {
         c.base_ns = @max(0, t_ns);
         c.base_wall_ns = wall_ns;
@@ -442,6 +455,7 @@ pub const Clock = struct {
     }
 };
 
+/// A player's frame queue: frames kept, bytes for them, packets decoded an `update`.
 pub const PlayerOptions = struct {
     /// Frames decoded ahead at most.
     max_frames: u32 = 8,
@@ -479,6 +493,7 @@ pub const Player = struct {
     /// `max_failures` reached: nothing more decoded; `failed` once the frames queued have shown.
     failing: bool = false,
 
+    /// Where a player is: playing or able to, at the end, or given up.
     pub const State = enum {
         ready,
         /// Its last frame shown, at its end: `play` again starts over.
@@ -487,6 +502,7 @@ pub const Player = struct {
         failed,
     };
 
+    /// A player of `video` (borrowed), its frame buffers made now, at the start and paused.
     pub fn init(gpa: std.mem.Allocator, video: *const Video, opts: PlayerOptions) error{OutOfMemory}!Player {
         const frame = @as(usize, video.width) * video.height;
         const frames = std.math.clamp(opts.max_bytes / @max(1, frame * 4), 1, @max(1, opts.max_frames));
@@ -513,6 +529,7 @@ pub const Player = struct {
         return p;
     }
 
+    /// Frees its buffers and decoder.
     pub fn deinit(p: *Player) void {
         p.decoder.deinit();
         for (p.slots) |s| p.gpa.free(s);
@@ -521,6 +538,7 @@ pub const Player = struct {
         p.gpa.free(p.shown.pixels);
     }
 
+    /// Plays from `wall_ns`; once ended, from the start.
     pub fn play(p: *Player, wall_ns: i64) void {
         if (p.state == .ended) {
             p.state = .ready; // review of #982: so it ends again
@@ -531,10 +549,12 @@ pub const Player = struct {
         p.clock.play(wall_ns);
     }
 
+    /// Pauses at `wall_ns`.
     pub fn pause(p: *Player, wall_ns: i64) void {
         p.clock.pause(wall_ns);
     }
 
+    /// Plays at `rate` from `wall_ns`, held to the clock's range.
     pub fn setRate(p: *Player, rate: f64, wall_ns: i64) void {
         p.clock.setRate(rate, wall_ns);
     }
@@ -983,6 +1003,18 @@ test "review of #982: played again it ends again; a seek's failures count; faili
     // Review of #1083: failed, the clock stops where the picture did.
     try testing.expect(!tp.clock.playing);
     try testing.expectEqual(tp.clock.at(50 * ms), tp.clock.at(10_000 * ms));
+}
+
+test "review of #1083: a text track's cues timed from the video's first frame, as the player's clock is" {
+    var v = try Video.open(testing.allocator, @embedFile("testdata/mkv/vtt_offset.webm"), .{});
+    defer v.deinit();
+    const track = for (v.tracks, 0..) |t, k| {
+        if (t.codec == .webvtt) break k;
+    } else return error.TestUnexpectedResult;
+    var t = try v.subtitles(testing.allocator, track, .{});
+    defer t.deinit();
+    try testing.expectEqual(@as(i64, 100 * ms), t.cues[0].start_ns);
+    try testing.expectEqual(@as(i64, 500 * ms), t.cues[0].end_ns);
 }
 
 test "review of #1083: S_TEXT/WEBVTT and D_WEBVTT/SUBTITLES told apart" {

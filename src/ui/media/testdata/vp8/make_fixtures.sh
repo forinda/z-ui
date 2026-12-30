@@ -22,6 +22,13 @@ enc bilinear 64x64 10 mandelbrot -g 60 -b:v 150k -profile:v 1
 enc bilinear2 64x64 10 mandelbrot -g 60 -b:v 150k -profile:v 2
 enc fullpel 64x64 10 mandelbrot -g 60 -b:v 150k -profile:v 3
 enc mandel 64x64 12 mandelbrot -g 60 -b:v 80k -qmin 4 -qmax 60 -sharpness 3
+# Each decode checked before its sums are written (a pipe's status is its last command's), frames.txt
+# replaced only once every fixture has decoded.
+L=$(mktemp -d)
+: > "$L/frames.txt"
 for f in motion altref odd parts resilient bilinear bilinear2 fullpel mandel; do
-  ffmpeg -v error -c:v vp8 -i "$f.webm" -f framemd5 - | awk -v f="$f" '!/^#/ { print f, NR, $6 }'
-done | awk '{ c[$1]++; print $1, c[$1]-1, $3 }' > frames.txt
+  ffmpeg -v error -c:v vp8 -i "$f.webm" -f framemd5 - > "$L/md5.txt"
+  awk -v f="$f" '!/^#/ { c++; print f, c-1, $6 }' "$L/md5.txt" >> "$L/frames.txt"
+done
+mv "$L/frames.txt" frames.txt
+rm -r "$L"

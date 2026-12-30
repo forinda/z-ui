@@ -19,8 +19,10 @@
 
 const std = @import("std");
 
+/// The parsers' errors: not a subtitle file, past the limits, out of memory.
 pub const Error = error{ Malformed, TooLarge, OutOfMemory };
 
+/// What a track may hold before it is cut or refused.
 pub const Limits = struct {
     max_bytes: usize = 8 << 20,
     max_cues: usize = 1 << 16,
@@ -31,11 +33,16 @@ pub const Limits = struct {
     max_depth: usize = 32,
 };
 
+/// A cue's writing direction (WebVTT's `vertical`).
 pub const Direction = enum { horizontal, rl, lr };
+/// Which part of a cue's box its line setting places.
 pub const LineAlign = enum { start, center, end };
+/// Which part of a cue's box its position places.
 pub const PositionAlign = enum { auto, line_left, center, line_right };
+/// A cue's lines' alignment in its box.
 pub const TextAlign = enum { start, center, end, left, right };
 
+/// A cue: its times, text (tags kept) and settings.
 pub const Cue = struct {
     id: []const u8 = "",
     start_ns: i64,
@@ -78,6 +85,7 @@ pub const Cue = struct {
     }
 };
 
+/// A WebVTT region: its id, size and anchors.
 pub const Region = struct {
     id: []const u8 = "",
     width: f64 = 100,
@@ -87,11 +95,13 @@ pub const Region = struct {
     scroll_up: bool = false,
 };
 
+/// A track's cues in file order and its regions, in its arena.
 pub const Track = struct {
     arena: std.heap.ArenaAllocator,
     cues: []Cue,
     regions: []Region,
 
+    /// Frees the arena.
     pub fn deinit(t: *Track) void {
         t.arena.deinit();
     }
@@ -99,36 +109,54 @@ pub const Track = struct {
     /// The cues showing at `t_ns` (start ≤ t < end), as indexes into `cues`, in the text track cue order (start,
     /// then the later end first, then the file's order), as many as `out` holds.
     pub fn active(t: *const Track, t_ns: i64, out: []usize) []usize {
+        // Review of #1083: the first `out.len` of the whole order, each showing cue put in its place (dropped past
+        // the end), so fewer slots get the start of what more would.
         var n: usize = 0;
         for (t.cues, 0..) |c, i| {
-            if (n == out.len) break;
-            if (c.start_ns <= t_ns and t_ns < c.end_ns) {
-                out[n] = i;
-                n += 1;
-            }
+            if (!(c.start_ns <= t_ns and t_ns < c.end_ns) or out.len == 0) continue;
+            var at = n;
+            while (at > 0 and before(t.cues, i, out[at - 1])) at -= 1;
+            if (at == out.len) continue;
+            const last = @min(n, out.len - 1);
+            var k = last;
+            while (k > at) : (k -= 1) out[k] = out[k - 1];
+            out[at] = i;
+            n = @min(n + 1, out.len);
         }
-        std.sort.insertion(usize, out[0..n], t.cues, struct {
-            fn lt(cues: []const Cue, a: usize, b: usize) bool {
-                if (cues[a].start_ns != cues[b].start_ns) return cues[a].start_ns < cues[b].start_ns;
-                if (cues[a].end_ns != cues[b].end_ns) return cues[a].end_ns > cues[b].end_ns;
-                return a < b;
-            }
-        }.lt);
         return out[0..n];
+    }
+
+    /// The first time after `t_ns` a cue starts or ends: when what `active` gives may change; null none.
+    /// ponytail: a walk of every cue each call, an index by start when tracks grow past thousands.
+    pub fn nextChange(t: *const Track, t_ns: i64) ?i64 {
+        var best: ?i64 = null;
+        for (t.cues) |c| for ([2]i64{ c.start_ns, c.end_ns }) |x| {
+            if (x > t_ns and (best == null or x < best.?)) best = x;
+        };
+        return best;
+    }
+
+    /// The text track cue order: start, then the later end first, then the file's order.
+    fn before(cues: []const Cue, a: usize, b: usize) bool {
+        if (cues[a].start_ns != cues[b].start_ns) return cues[a].start_ns < cues[b].start_ns;
+        if (cues[a].end_ns != cues[b].end_ns) return cues[a].end_ns > cues[b].end_ns;
+        return a < b;
     }
 };
 
+/// What `sniff` found.
 pub const Format = enum { webvtt, srt };
 
 /// What `bytes` are: WebVTT by its signature (past a BOM), SubRip by a timing line in its first block.
 pub fn sniff(bytes: []const u8) ?Format {
     const b = if (std.mem.startsWith(u8, bytes, "\xEF\xBB\xBF")) bytes[3..] else bytes;
     if (std.mem.startsWith(u8, b, "WEBVTT") and (b.len == 6 or b[6] == ' ' or b[6] == '\t' or b[6] == '\n' or b[6] == '\r')) return .webvtt;
-    var lines = std.mem.splitScalar(u8, b[0..@min(b.len, 512)], '\n');
+    // Lines end as `clean` ends them: LF, CR LF or CR alone (review of #1083).
+    var lines = std.mem.tokenizeAny(u8, b[0..@min(b.len, 512)], "\r\n");
     var k: usize = 0;
     while (lines.next()) |line| : (k += 1) {
         if (k > 3) break;
-        if (srtTimes(std.mem.trimEnd(u8, line, "\r")) != null) return .srt;
+        if (srtTimes(line) != null) return .srt;
     }
     return null;
 }
@@ -176,6 +204,19 @@ fn clean(a: std.mem.Allocator, bytes: []const u8) Error![]u8 {
 }
 
 /// `s` cut to at most `max` bytes on a character's start.
+/// `cut`, and a reference or tag `max` would split ("&am", "<b") left out whole (review of #1083: the limit holds
+/// the text as stored, after escaping and cleaning).
+fn cutText(s: []const u8, max: usize) []const u8 {
+    const c = cut(s, max);
+    if (c.len == s.len) return c;
+    const tail = c[c.len -| 8..];
+    if (std.mem.lastIndexOfAny(u8, tail, "&<")) |k| {
+        const rest = tail[k..];
+        if (std.mem.indexOfAny(u8, rest, ";>") == null) return c[0 .. c.len - rest.len];
+    }
+    return c;
+}
+
 fn cut(s: []const u8, max: usize) []const u8 {
     if (s.len <= max) return s;
     var n = max;
@@ -309,7 +350,7 @@ const Parser = struct {
             } else if (std.mem.eql(u8, name, "line")) {
                 const comma = std.mem.indexOfScalar(u8, value, ',');
                 const pos = value[0 .. comma orelse value.len];
-                var line_align = LineAlign.start;
+                var line_align = c.line_align; // review of #1083: kept unless this one says
                 if (comma) |k| line_align = std.meta.stringToEnum(LineAlign, value[k + 1 ..]) orelse continue;
                 if (std.mem.indexOfAny(u8, pos, "0123456789") == null) continue;
                 var n: f64 = undefined;
@@ -563,6 +604,7 @@ pub fn parseSrt(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error
     var cur: ?Cue = null;
     var text: std.ArrayList(u8) = .empty;
     var index_line: ?[]const u8 = null;
+    var rejected = false;
     while (true) {
         const raw = lines.next();
         const line = raw orelse "";
@@ -571,21 +613,23 @@ pub fn parseSrt(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error
             if (cur) |c0| {
                 if (cues.items.len >= limits.max_cues) return error.TooLarge;
                 var c = c0;
-                c.text = try srtText(a, cut(text.items, limits.max_text));
+                c.text = cutText(try srtText(a, cut(text.items, limits.max_text)), limits.max_text);
                 try cues.append(a, c);
             }
             cur = null;
             index_line = null;
+            rejected = false;
             text.clearRetainingCapacity();
             if (raw == null) break;
             continue;
         }
+        if (rejected) continue; // review of #1083: to the next blank line
         if (cur == null) {
             if (srtTimes(line)) |tm| {
                 cur = .{ .id = try a.dupe(u8, cut(index_line orelse "", 256)), .start_ns = tm[0], .end_ns = tm[1] };
             } else if (index_line == null) {
                 index_line = std.mem.trim(u8, line, " \t");
-            } else index_line = ""; // not a cue: the rest of the block passed over
+            } else rejected = true; // not a cue: the rest of the block passed over
             continue;
         }
         if (text.items.len > 0) try text.append(a, '\n');
@@ -615,14 +659,14 @@ pub fn fromPackets(gpa: std.mem.Allocator, packets: []const Packet, kind: Packet
         const end = if (pk.duration_ns) |d| pk.pts_ns +| @max(d, 0) else if (i + 1 < packets.len) packets[i + 1].pts_ns else pk.pts_ns +| default_last_ns;
         c.* = .{ .start_ns = pk.pts_ns, .end_ns = end };
         switch (kind) {
-            .srt => c.text = try srtText(a, raw),
-            .webvtt_text => c.text = raw,
+            .srt => c.text = cutText(try srtText(a, raw), limits.max_text),
+            .webvtt_text => c.text = cutText(raw, limits.max_text),
             .webvtt => {
                 var lines = std.mem.splitScalar(u8, raw, '\n');
                 const id = lines.next().?;
                 const settings = lines.next() orelse "";
                 c.id = id;
-                c.text = lines.rest();
+                c.text = cutText(lines.rest(), limits.max_text);
                 var p: Parser = .{ .a = a, .s = "", .limits = limits };
                 p.settings(settings, c);
             },
@@ -713,6 +757,11 @@ pub fn runs(a: std.mem.Allocator, text: []const u8, limits: Limits) Error![]Run 
             const end = std.mem.indexOfScalarPos(u8, text, i, '>') orelse text.len;
             const name = text[i + 1 .. end];
             i = @min(end + 1, text.len);
+            // Review of #1083: a tag ignored past the depth closes before any kept one does.
+            if (ignored > 0) {
+                ignored -= 1;
+                continue;
+            }
             if (stack.items.len == 0) continue;
             const top = stack.items[stack.items.len - 1].kind;
             const k = std.meta.stringToEnum(Kind, name) orelse continue;
@@ -808,10 +857,10 @@ fn reference(s: []const u8, i: *usize, extra: ?u8) ?u21 {
         if (v == 0 or v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF)) return 0xFFFD;
         return @intCast(v);
     }
-    const semi = std.mem.indexOfScalarPos(u8, s, k, ';') orelse return null;
-    if (semi - k > 8) return null;
-    for (named) |e| if (std.mem.eql(u8, s[k..semi], e[0])) {
-        i.* = semi + 1;
+    // Review of #1083: looked for only as far as a name may go, so text of `&`s stays linear.
+    const semi = std.mem.indexOfScalar(u8, s[k..@min(s.len, k + 9)], ';') orelse return null;
+    for (named) |e| if (std.mem.eql(u8, s[k..][0..semi], e[0])) {
+        i.* = k + semi + 1;
         return e[1];
     };
     return null;
@@ -1054,6 +1103,50 @@ test "#995: Matroska's text packets as cues; side files' names" {
     try testing.expectEqual(@as(?[]const u8, null), sideFile("Up.mkv", "Upside.srt"));
     try testing.expectEqual(@as(?[]const u8, null), sideFile("Up.mkv", "Up.txt"));
     try testing.expectEqual(@as(?[]const u8, null), sideFile("Up.mkv", "Up.a.b.srt"));
+}
+
+test "review of #1083: SubRip with CR line endings found by sniff as parseSrt reads it" {
+    var t = try parse(testing.allocator, "1\r00:00:01,000 --> 00:00:02,000\rHello\r", .{});
+    defer t.deinit();
+    try testing.expectEqual(1, t.cues.len);
+    try testing.expectEqualStrings("Hello", t.cues[0].text);
+}
+
+test "review of #1083: a SubRip block with no timing in its first two lines is passed over to its end" {
+    var t = try parseSrt(testing.allocator, "junk\njunk\n00:00:01,000 --> 00:00:02,000\nshown\n\n2\n00:00:03,000 --> 00:00:04,000\nkept\n", .{});
+    defer t.deinit();
+    try testing.expectEqual(1, t.cues.len);
+    try testing.expectEqualStrings("kept", t.cues[0].text);
+}
+
+test "review of #1083: max_text holds the text as stored, never cutting a reference or a character" {
+    var t = try parseSrt(testing.allocator, "1\n00:00:01,000 --> 00:00:02,000\n&&&&\n", .{ .max_text = 7 });
+    defer t.deinit();
+    try testing.expect(t.cues[0].text.len <= 7);
+    try testing.expectEqualStrings("&amp;", t.cues[0].text);
+    var w = try fromPackets(testing.allocator, &.{.{ .pts_ns = 0, .duration_ns = 1, .data = "\xff\xff\xffab" }}, .webvtt_text, .{ .max_text = 4 });
+    defer w.deinit();
+    try testing.expect(w.cues[0].text.len <= 4);
+    try testing.expect(std.unicode.utf8ValidateSlice(w.cues[0].text));
+}
+
+test "review of #1083: fewer slots than cues showing get the first in cue order" {
+    var t = try parseVtt(testing.allocator, "WEBVTT\n\n00:02.000 --> 00:05.000\na\n\n00:01.000 --> 00:03.000\nb\n\n00:01.000 --> 00:06.000\nc\n", .{});
+    defer t.deinit();
+    var one: [1]usize = undefined;
+    try testing.expectEqualSlices(usize, &.{2}, t.active(2500 * ms_ns, &one));
+    var all: [3]usize = undefined;
+    try testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, t.active(2500 * ms_ns, &all));
+}
+
+test "review of #1083: a tag past the depth limit doesn't end the one it's inside; a line setting keeps its alignment" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const r = try runs(arena.allocator(), "<b>x<b>y</b>z</b>", .{ .max_depth = 1 });
+    for (r) |x| if (std.mem.indexOfScalar(u8, x.text, 'z') != null) try testing.expect(x.bold);
+    var t = try parseVtt(testing.allocator, "WEBVTT\n\n00:00.000 --> 00:01.000 line:20%,end line:30%\nx\n", .{});
+    defer t.deinit();
+    try testing.expectEqual(LineAlign.end, t.cues[0].line_align);
 }
 
 test "review of #1083: Matroska's S_TEXT/WEBVTT is the cue's text alone; D_WEBVTT has its identifier and settings first" {

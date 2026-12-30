@@ -7,6 +7,7 @@
 
 const std = @import("std");
 
+/// A sample to write: its bytes, duration, offset and whether it's a sync sample.
 pub const Sample = struct {
     data: []const u8,
     /// Until the next sample, media units.
@@ -16,6 +17,7 @@ pub const Sample = struct {
     key: bool = true,
 };
 
+/// An edit list: an empty edit's delay and the media edit's start.
 pub const Edit = struct {
     /// An empty edit first, movie units (1000 a second); 0 none.
     delay: u32 = 0,
@@ -25,6 +27,7 @@ pub const Edit = struct {
     start: i64 = 0,
 };
 
+/// A track to write and its samples.
 pub const Track = struct {
     id: u32 = 1,
     handler: *const [4]u8 = "vide",
@@ -36,8 +39,11 @@ pub const Track = struct {
     /// Samples a chunk (the last chunk the rest).
     per_chunk: u32 = 2,
     edit: ?Edit = null,
+    /// stsz's one size for all samples (the first's) in place of a table.
+    fixed: bool = false,
 };
 
+/// How the file is written: offsets, sizes, ctts.
 pub const Options = struct {
     co64: bool = false,
     /// stz2's field size (4, 8 or 16) in place of stsz.
@@ -70,6 +76,7 @@ fn fullBox(out: *List, gpa: std.mem.Allocator, kind: *const [4]u8, version: u8, 
     try box(out, gpa, kind, b.items);
 }
 
+/// An MP4 of `tracks`, the caller freeing it.
 pub fn write(gpa: std.mem.Allocator, tracks: []const Track, opts: Options) ![]u8 {
     var out: List = .empty;
     errdefer out.deinit(gpa);
@@ -125,8 +132,9 @@ fn trak(moov: *List, gpa: std.mem.Allocator, t: Track, chunks: []const u64, opts
         defer elst.deinit(gpa);
         const empties: u32 = if (e.delay == 0) 0 else if (e.split) 2 else 1;
         try be(&elst, gpa, u32, empties + 1);
-        for (0..empties) |_| {
-            try be(&elst, gpa, u64, e.delay / empties);
+        for (0..empties) |k| {
+            // The remainder with the first, so they sum to the delay.
+            try be(&elst, gpa, u64, e.delay / empties + if (k == 0) e.delay % empties else 0);
             try be(&elst, gpa, i64, -1);
             try be(&elst, gpa, u32, 0x10000);
         }
@@ -233,6 +241,10 @@ fn tables(stbl: *List, gpa: std.mem.Allocator, t: Track, chunks: []const u64, op
             },
         };
         try fullBox(stbl, gpa, "stz2", 0, b.items);
+    } else if (t.fixed) {
+        try be(&b, gpa, u32, @intCast(t.samples[0].data.len));
+        try be(&b, gpa, u32, @intCast(t.samples.len));
+        try fullBox(stbl, gpa, "stsz", 0, b.items);
     } else {
         try be(&b, gpa, u32, 0);
         try be(&b, gpa, u32, @intCast(t.samples.len));
