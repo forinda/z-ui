@@ -349,7 +349,11 @@ const wm_getobject = 0x003D;
 /// #331: the frame just shown's semantic tree, what UI Automation's elements answer from (nothing until a
 /// client asked for the window's provider).
 pub fn setSemantics(w: *Window, nodes: []const semantics.Node, title: []const u8) void {
-    if (w.automation) |p| p.update(nodes, title);
+    if (w.automation) |p| {
+        // Review of #331: a background window's focused widget isn't the keyboard's focus.
+        p.active = w.activated;
+        p.update(nodes, title);
+    }
 }
 
 /// #331: a client asked for the window's provider and it has no tree yet: a frame wanted.
@@ -1120,9 +1124,15 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
 
 /// Any of the app's windows has events waiting.
 fn anyEvents(w: *const Window) bool {
-    if (w.events.len > 0) return true;
-    for (w.others.items) |o| if (o.events.len > 0) return true;
+    if (w.events.len > 0 or w.accessAsked()) return true;
+    for (w.others.items) |o| if (o.events.len > 0 or o.accessAsked()) return true;
     return false;
+}
+
+/// Review of #331: a client's request taken after the turn took the others (one calling back in while events were
+/// raised): the next turn comes without waiting for other input.
+fn accessAsked(w: *const Window) bool {
+    return if (w.automation) |p| p.requests.items.len > 0 else false;
 }
 
 /// Handles every message waiting, without blocking.
@@ -2243,6 +2253,7 @@ test "#331, #1080: a UI Automation client on another thread reads the window's t
         invoked: bool = false,
         text: [32]u16 = @splat(0),
         text_len: usize = 0,
+        invoke_hr: i32 = 0,
         fail: []const u8 = "",
 
         const Hr = i32;
@@ -2323,7 +2334,10 @@ test "#331, #1080: a UI Automation client on another thread reads the window's t
                 _ = m(*const fn (*anyopaque, i32, *?*anyopaque) callconv(.winapi) Hr, el, 16)(el, 10000, &pattern);
                 if (pattern) |p| {
                     defer release(p);
-                    c.invoked = m(*const fn (*anyopaque) callconv(.winapi) Hr, p, 3)(p) >= 0;
+                    c.invoke_hr = m(*const fn (*anyopaque) callconv(.winapi) Hr, p, 3)(p);
+                    c.invoked = c.invoke_hr >= 0;
+                } else {
+                    c.fail = "no Invoke pattern";
                 }
                 // #1080: the field (an Edit) among the children: its Text pattern's whole range read.
                 var sib: ?*anyopaque = null;
@@ -2380,6 +2394,7 @@ test "#331, #1080: a UI Automation client on another thread reads the window's t
     try testing.expectEqualStrings("", client.fail);
     try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Press me"), client.name[0..client.name_len]);
     try testing.expectEqual(@as(i32, 50000), client.control_type);
+    if (!client.invoked) std.debug.print("UI Automation client: Invoke 0x{x}\n", .{@as(u32, @bitCast(client.invoke_hr))});
     try testing.expect(client.invoked);
     try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("hello world"), client.text[0..client.text_len]);
     // The invoke's click is taken by the next turn.

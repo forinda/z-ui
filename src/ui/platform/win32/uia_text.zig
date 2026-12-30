@@ -19,27 +19,8 @@ const utf8 = @import("../../text/utf8.zig");
 /// UI Automation's `TextUnit`.
 pub const Unit = enum(i32) { character = 0, format = 1, word = 2, line = 3, paragraph = 4, page = 5, document = 6, _ };
 
-/// `text` (UTF-8, bad bytes U+FFFD) as UTF-16 into `out`'s memory.
-pub fn wide(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u16 {
-    var out: std.ArrayList(u16) = .empty;
-    errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, text.len);
-    var i: usize = 0;
-    while (i < text.len) {
-        const d = utf8.decode(text[i..]);
-        i += d.len;
-        try appendCode(gpa, &out, d.cp);
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-fn appendCode(gpa: std.mem.Allocator, out: *std.ArrayList(u16), cp: u21) !void {
-    if (cp >= 0x10000) {
-        const v = cp - 0x10000;
-        try out.append(gpa, @intCast(0xD800 + (v >> 10)));
-        try out.append(gpa, @intCast(0xDC00 + (v & 0x3FF)));
-    } else try out.append(gpa, @intCast(cp));
-}
+/// `text` (UTF-8, bad bytes U+FFFD) as UTF-16, line endings kept.
+pub const wide = @import("uia.zig").wide;
 
 /// The UTF-16 offset of byte `at` of `text` (past its end: its length); a byte inside a character counts from
 /// that character's start.
