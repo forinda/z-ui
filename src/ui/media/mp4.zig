@@ -157,7 +157,10 @@ const Parser = struct {
     }
 
     fn moov(p: *Parser, body: []const u8) Error!void {
+        // Review of #1083: the order of `moov`'s children is recommended, not required, so the movie header is
+        // read first (edit lists need its timescale) and `mvex` last (its `trex` defaults need their tracks).
         var it: iso.Boxes = .{ .bytes = body };
+        var mvex_body: ?[]const u8 = null;
         while (try it.next()) |b| {
             if (is(b.kind, "mvhd")) {
                 var f = try iso.full(b.body);
@@ -168,11 +171,14 @@ const Parser = struct {
                 const d = try f.r.sized(if (long) 8 else 4);
                 const all_ones: u64 = if (long) std.math.maxInt(u64) else std.math.maxInt(u32);
                 if (p.movie_timescale != 0 and d != all_ones) p.duration = nsOf(d, p.movie_timescale) catch null;
-            } else if (is(b.kind, "trak")) {
-                if (p.tracks.items.len >= p.limits.max_tracks) return error.Malformed;
-                try p.tracks.append(p.gpa, try p.trak(b.body));
-            } else if (is(b.kind, "mvex")) try p.mvex(b.body);
+            } else if (is(b.kind, "mvex") and mvex_body == null) mvex_body = b.body;
         }
+        it = .{ .bytes = body };
+        while (try it.next()) |b| if (is(b.kind, "trak")) {
+            if (p.tracks.items.len >= p.limits.max_tracks) return error.Malformed;
+            try p.tracks.append(p.gpa, try p.trak(b.body));
+        };
+        if (mvex_body) |m| try p.mvex(m);
     }
 
     fn mvex(p: *Parser, body: []const u8) Error!void {
@@ -182,7 +188,7 @@ const Parser = struct {
             const id = try f.r.int(u32);
             _ = try f.r.int(u32); // sample description index
             const d: Defaults = .{ .duration = try f.r.int(u32), .size = try f.r.int(u32), .flags = try f.r.int(u32) };
-            // `trak`s come first in every muxer's output; a `trex` before its track is passed over.
+            // Read after every `trak`, whatever their order; a `trex` of no track is passed over.
             if (p.find(id)) |t| t.defaults = d;
         };
     }
@@ -243,6 +249,15 @@ const Parser = struct {
     }
 
     fn mdia(p: *Parser, t: *Building, body: []const u8) Error!void {
+        // Review of #1083: the handler first, whatever the order: the sample entries are read by the track's kind.
+        var h: iso.Boxes = .{ .bytes = body };
+        while (try h.next()) |b| if (is(b.kind, "hdlr")) {
+            var f = try iso.full(b.body);
+            _ = try f.r.int(u32); // pre_defined (QuickTime: component type)
+            const k = try f.r.tag();
+            t.track.kind = if (is(k, "vide")) .video else if (is(k, "soun")) .audio else if (is(k, "subt") or is(k, "text") or is(k, "sbtl") or is(k, "clcp")) .subtitle else .other;
+            break;
+        };
         var it: iso.Boxes = .{ .bytes = body };
         while (try it.next()) |b| {
             if (is(b.kind, "mdhd")) {
@@ -252,11 +267,6 @@ const Parser = struct {
                 _ = try f.r.sized(if (long) 8 else 4);
                 t.track.timescale = try f.r.int(u32);
                 if (t.track.timescale == 0) return error.Malformed;
-            } else if (is(b.kind, "hdlr")) {
-                var f = try iso.full(b.body);
-                _ = try f.r.int(u32); // pre_defined (QuickTime: component type)
-                const h = try f.r.tag();
-                t.track.kind = if (is(h, "vide")) .video else if (is(h, "soun")) .audio else if (is(h, "subt") or is(h, "text") or is(h, "sbtl") or is(h, "clcp")) .subtitle else .other;
             } else if (is(b.kind, "minf")) {
                 var m: iso.Boxes = .{ .bytes = b.body };
                 while (try m.next()) |x| if (is(x.kind, "stbl")) try p.stbl(t, x.body);
@@ -1031,6 +1041,91 @@ test "#983: a fragment by hand: an explicit base offset, a second run going on w
     const start = ours[0].dts_ns;
     try testing.expectEqual(start + 50 * std.time.ns_per_ms, ours[1].dts_ns);
     try testing.expectEqual(start + 100 * std.time.ns_per_ms, ours[2].dts_ns);
+}
+
+/// Test-only: `file` with the child `kind` of the box at `path` (each a child of the one before, the first at the
+/// top) moved first or last among its siblings, every size on the way rewritten. 32-bit sizes only.
+fn testMoved(gpa: std.mem.Allocator, file: []const u8, path: []const *const [4]u8, kind: *const [4]u8, first: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var moved: ?[]const u8 = null;
+    var it: iso.Boxes = .{ .bytes = file };
+    var rest: std.ArrayList(u8) = .empty;
+    defer rest.deinit(gpa);
+    while (try it.next()) |b| {
+        const whole = file[b.body.ptr - file.ptr - 8 ..][0 .. b.body.len + 8];
+        if (path.len > 0 and std.mem.eql(u8, &b.kind, path[0])) {
+            const inner = try testMoved(gpa, b.body, path[1..], kind, first);
+            defer gpa.free(inner);
+            const re = try testBox(gpa, path[0], &.{inner});
+            defer gpa.free(re);
+            try rest.appendSlice(gpa, re);
+        } else if (path.len == 0 and std.mem.eql(u8, &b.kind, kind) and moved == null) {
+            moved = whole;
+        } else try rest.appendSlice(gpa, whole);
+    }
+    if (first) if (moved) |m| try out.appendSlice(gpa, m);
+    try out.appendSlice(gpa, rest.items);
+    if (!first) if (moved) |m| try out.appendSlice(gpa, m);
+    return out.toOwnedSlice(gpa);
+}
+
+test "review of #1083: mvhd after the tracks and hdlr after minf read as if first" {
+    const gpa = testing.allocator;
+    const file = try test_mp4.write(gpa, &.{.{ .samples = &test_samples, .edit = .{ .delay = 500 } }}, .{});
+    defer gpa.free(file);
+    var want = try parse(gpa, file, .{});
+    defer want.deinit(gpa);
+    const late_mvhd = try testMoved(gpa, file, &.{"moov"}, "mvhd", false);
+    defer gpa.free(late_mvhd);
+    var a = try parse(gpa, late_mvhd, .{});
+    defer a.deinit(gpa);
+    try testing.expectEqual(want.packets[0].pts_ns, a.packets[0].pts_ns);
+    const late_hdlr = try testMoved(gpa, file, &.{ "moov", "trak", "mdia" }, "hdlr", false);
+    defer gpa.free(late_hdlr);
+    var b = try parse(gpa, late_hdlr, .{});
+    defer b.deinit(gpa);
+    try testing.expectEqual(want.tracks[0].width, b.tracks[0].width);
+    try testing.expectEqual(Kind.video, b.tracks[0].kind);
+}
+
+test "review of #1083: trex defaults kept when mvex comes before the tracks" {
+    const gpa = testing.allocator;
+    const frag = @embedFile("testdata/mp4/frag.mp4");
+    var it: iso.Boxes = .{ .bytes = frag };
+    _ = (try it.next()).?;
+    _ = (try it.next()).?;
+    const head = try gpa.dupe(u8, frag[0..it.at]);
+    defer gpa.free(head);
+    // Track 1's trex: a default duration of 512 and size of 2.
+    const at = std.mem.indexOf(u8, head, "trex").? + 4 + 4;
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, head[at..][0..4], .big));
+    std.mem.writeInt(u32, head[at + 8 ..][0..4], 512, .big);
+    std.mem.writeInt(u32, head[at + 12 ..][0..4], 2, .big);
+    const mvex_first = try testMoved(gpa, head, &.{"moov"}, "mvex", true);
+    defer gpa.free(mvex_first);
+    for ([_][]const u8{ head, mvex_first }) |h| {
+        var w: [4]u8 = undefined;
+        std.mem.writeInt(u32, &w, @intCast(h.len + 8), .big);
+        const mdat = try testBox(gpa, "mdat", &.{"aabbcc"});
+        defer gpa.free(mdat);
+        // tfhd: the base offset alone; trun: three samples at it, nothing of their own.
+        const tfhd = try testBox(gpa, "tfhd", &.{ "\x00\x00\x00\x01", "\x00\x00\x00\x01", "\x00\x00\x00\x00", &w });
+        defer gpa.free(tfhd);
+        const trun = try testBox(gpa, "trun", &.{ "\x00\x00\x00\x00", "\x00\x00\x00\x03" });
+        defer gpa.free(trun);
+        const traf = try testBox(gpa, "traf", &.{ tfhd, trun });
+        defer gpa.free(traf);
+        const moof = try testBox(gpa, "moof", &.{traf});
+        defer gpa.free(moof);
+        const file = try std.mem.concat(gpa, u8, &.{ h, mdat, moof });
+        defer gpa.free(file);
+        var d = try parse(gpa, file, .{});
+        defer d.deinit(gpa);
+        const ours = d.packets[d.packets.len - 3 ..];
+        for (ours, [_][]const u8{ "aa", "bb", "cc" }) |pk, want| try testing.expectEqualStrings(want, pk.data);
+        try testing.expectEqual(ours[0].dts_ns + 50 * std.time.ns_per_ms, ours[1].dts_ns);
+    }
 }
 
 test "#983: hostile counts don't spin: a run of 2^32 samples past the file, PCM of 2^32 samples in one chunk" {

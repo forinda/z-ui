@@ -207,8 +207,13 @@ fn clean(a: std.mem.Allocator, bytes: []const u8) Error![]u8 {
 /// `cut`, and a reference or tag `max` would split ("&am", "<b") left out whole (review of #1083: the limit holds
 /// the text as stored, after escaping and cleaning).
 fn cutText(s: []const u8, max: usize) []const u8 {
+    return cropText(s, max, false);
+}
+
+/// `cutText` of text that may itself have been cut before (`cropped`): its end checked even when it fits.
+fn cropText(s: []const u8, max: usize, cropped: bool) []const u8 {
     const c = cut(s, max);
-    if (c.len == s.len) return c;
+    if (c.len == s.len and !cropped) return c;
     const tail = c[c.len -| 8..];
     if (std.mem.lastIndexOfAny(u8, tail, "&<")) |k| {
         const rest = tail[k..];
@@ -549,17 +554,23 @@ fn srtTime(s: []const u8) ?i64 {
 /// and `{\...}` overrides dropped, a `<` or `&` that isn't one written as a reference.
 fn srtText(a: std.mem.Allocator, s: []const u8) Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    // Review of #1083: where the next `>` and `}` are, looked for again only once passed (none: `s.len`), so
+    // text of many unclosed `<` stays linear.
+    var gt: ?usize = null;
+    var brace: ?usize = null;
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
         if (c == '{' and i + 1 < s.len and s[i + 1] == '\\') {
-            if (std.mem.indexOfScalarPos(u8, s, i, '}')) |e| {
-                i = e + 1;
+            if (brace == null or brace.? < i) brace = std.mem.indexOfScalarPos(u8, s, i, '}') orelse s.len;
+            if (brace.? < s.len) {
+                i = brace.? + 1;
                 continue;
             }
         }
         if (c == '<') {
-            if (std.mem.indexOfScalarPos(u8, s, i, '>')) |e| {
+            if (gt == null or gt.? < i) gt = std.mem.indexOfScalarPos(u8, s, i, '>') orelse s.len;
+            if (if (gt.? < s.len) gt.? else null) |e| {
                 const inner = s[i + 1 .. e];
                 const close = inner.len > 0 and inner[0] == '/';
                 const name = if (close) inner[1..] else inner;
@@ -655,18 +666,21 @@ pub fn fromPackets(gpa: std.mem.Allocator, packets: []const Packet, kind: Packet
     const a = arena.allocator();
     const cues = try a.alloc(Cue, packets.len);
     for (packets, cues, 0..) |pk, *c, i| {
-        const raw = try clean(a, cut(pk.data, limits.max_text));
+        // Review of #1083: cropped with room past `max_text`, so `cropText` sees a reference the limit splits whole.
+        const room = limits.max_text +| 1024;
+        const raw = try clean(a, cut(pk.data, room));
+        const cropped = pk.data.len > room;
         const end = if (pk.duration_ns) |d| pk.pts_ns +| @max(d, 0) else if (i + 1 < packets.len) packets[i + 1].pts_ns else pk.pts_ns +| default_last_ns;
         c.* = .{ .start_ns = pk.pts_ns, .end_ns = end };
         switch (kind) {
-            .srt => c.text = cutText(try srtText(a, raw), limits.max_text),
-            .webvtt_text => c.text = cutText(raw, limits.max_text),
+            .srt => c.text = cropText(try srtText(a, raw), limits.max_text, cropped),
+            .webvtt_text => c.text = cropText(raw, limits.max_text, cropped),
             .webvtt => {
                 var lines = std.mem.splitScalar(u8, raw, '\n');
                 const id = lines.next().?;
                 const settings = lines.next() orelse "";
                 c.id = id;
-                c.text = cutText(lines.rest(), limits.max_text);
+                c.text = cropText(lines.rest(), limits.max_text, cropped);
                 var p: Parser = .{ .a = a, .s = "", .limits = limits };
                 p.settings(settings, c);
             },
@@ -1130,6 +1144,33 @@ test "review of #1083: max_text holds the text as stored, never cutting a refere
     try testing.expect(std.unicode.utf8ValidateSlice(w.cues[0].text));
 }
 
+test "review of #1083: a packet's text cut at max_text never ends in part of a reference, either layout" {
+    var w = try fromPackets(testing.allocator, &.{.{ .pts_ns = 0, .duration_ns = 1, .data = "hello &amp; world" }}, .webvtt_text, .{ .max_text = 9 });
+    defer w.deinit();
+    try testing.expectEqualStrings("hello ", w.cues[0].text);
+    var v = try fromPackets(testing.allocator, &.{.{ .pts_ns = 0, .duration_ns = 1, .data = "\n\nhello &amp; world" }}, .webvtt, .{ .max_text = 10 });
+    defer v.deinit();
+    try testing.expectEqualStrings("hello ", v.cues[0].text);
+}
+
+test "review of #1083: SubRip text of many unclosed `<` and `{\\` stays linear" {
+    // 64 cues of 16 KiB of them: quadratic, ~10^10 comparisons (seconds); linear, a few megabytes' work.
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(testing.allocator);
+    for (0..64) |k| {
+        try file.print(testing.allocator, "{d}\n00:00:{d:0>2},000 --> 00:00:{d:0>2},500\n", .{ k + 1, k % 60, k % 60 });
+        for (0..(1 << 14) - 1) |m| try file.append(testing.allocator, if (m % 2 == 0) '<' else '{');
+        try file.appendSlice(testing.allocator, "\\\n\n");
+    }
+    const start = std.Io.Clock.awake.now(testing.io);
+    var t = try parseSrt(testing.allocator, file.items, .{});
+    defer t.deinit();
+    const took = start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expectEqual(64, t.cues.len);
+    try testing.expect(std.mem.startsWith(u8, t.cues[0].text, "&lt;{&lt;{"));
+    try testing.expect(took < std.time.ns_per_s);
+}
+
 test "review of #1083: fewer slots than cues showing get the first in cue order" {
     var t = try parseVtt(testing.allocator, "WEBVTT\n\n00:02.000 --> 00:05.000\na\n\n00:01.000 --> 00:03.000\nb\n\n00:01.000 --> 00:06.000\nc\n", .{});
     defer t.deinit();
@@ -1143,7 +1184,12 @@ test "review of #1083: a tag past the depth limit doesn't end the one it's insid
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const r = try runs(arena.allocator(), "<b>x<b>y</b>z</b>", .{ .max_depth = 1 });
-    for (r) |x| if (std.mem.indexOfScalar(u8, x.text, 'z') != null) try testing.expect(x.bold);
+    var z = false;
+    for (r) |x| if (std.mem.indexOfScalar(u8, x.text, 'z') != null) {
+        z = true;
+        try testing.expect(x.bold);
+    };
+    try testing.expect(z);
     var t = try parseVtt(testing.allocator, "WEBVTT\n\n00:00.000 --> 00:01.000 line:20%,end line:30%\nx\n", .{});
     defer t.deinit();
     try testing.expectEqual(LineAlign.end, t.cues[0].line_align);

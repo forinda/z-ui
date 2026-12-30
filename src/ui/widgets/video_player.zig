@@ -98,6 +98,9 @@ pub const Result = struct {
 pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, view: *VideoView, opts: Options) !Result {
     var result: Result = .{};
     const id = f.id(src, opts.key);
+    // Review of #1083: its controls and captions under its own id, so two players at one place never share one.
+    try f.pushId(id);
+    defer f.popId();
     const wall = f.time_ms * std.time.ns_per_ms;
     const p = &view.player;
     const length = p.video.duration_ns;
@@ -198,7 +201,7 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
             f.redrawIn(@intCast(std.math.clamp(@divFloor((due -| wall) +| (std.time.ns_per_ms - 1), std.time.ns_per_ms), 1, std.math.maxInt(u32))));
         };
         // Review of #1083: a scope of their own, so a line's key never meets a control's.
-        try f.pushId(f.id(src, opts.key *% 8 +% 5));
+        try f.pushId(f.id(src, 5));
         defer f.popId();
         try captions.captions(f, src, under, opts.captions[c].track, now, .{ .key = opts.key });
     }
@@ -210,12 +213,15 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         var end = bar.x + bar.w;
         const play_icon = if (p.state == .ended) lucide.rotate_ccw else if (view.playing()) lucide.pause else lucide.play;
         const play_text: []const u8 = if (p.state == .ended) "Replay" else if (view.playing()) "Pause" else "Play";
-        if (try button.iconButton(f, src, .{ .x = x, .y = bar.y, .w = ch, .h = ch }, play_icon, play_text, .{ .key = opts.key *% 8 +% 1, .variant = .flat })) toggle(view, wall);
+        if (try button.iconButton(f, src, .{ .x = x, .y = bar.y, .w = ch, .h = ch }, play_icon, play_text, .{ .key = 1, .variant = .flat })) {
+            toggle(view, wall);
+            f.redraw = true; // review of #1083: this frame was drawn before it: one more shows it
+        }
         x += ch + pad;
         end -= ch;
         const full_icon = if (f.window.state.fullscreen) lucide.minimize else lucide.maximize;
         const full_text: []const u8 = if (f.window.state.fullscreen) "Exit Fullscreen" else "Fullscreen";
-        if (try button.iconButton(f, src, .{ .x = end, .y = bar.y, .w = ch, .h = ch }, full_icon, full_text, .{ .key = opts.key *% 8 +% 2, .variant = .flat }))
+        if (try button.iconButton(f, src, .{ .x = end, .y = bar.y, .w = ch, .h = ch }, full_icon, full_text, .{ .key = 2, .variant = .flat }))
             result.fullscreen = !f.window.state.fullscreen;
         end -= pad;
         if (opts.captions.len > 0) {
@@ -224,9 +230,10 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
             const items = try f.arena.alloc(menu.Item, opts.captions.len + 1);
             items[0] = .{ .label = "Off", .checked = view.caption == null };
             for (opts.captions, items[1..], 0..) |c, *it, k| it.* = .{ .label = c.label, .checked = view.caption == k };
-            if (try menu_button.menuButton(f, src, .{ .x = end, .y = bar.y, .w = cw, .h = ch }, "", items, .{ .key = opts.key *% 8 +% 3, .icon = lucide.captions, .label = "Captions", .variant = .flat })) |pick| {
+            if (try menu_button.menuButton(f, src, .{ .x = end, .y = bar.y, .w = cw, .h = ch }, "", items, .{ .key = 3, .icon = lucide.captions, .label = "Captions", .variant = .flat })) |pick| {
                 if (view.caption) |c| view.last_caption = c;
                 view.caption = if (pick.item == 0) null else pick.item - 1;
+                f.redraw = true;
             }
             end -= pad;
         }
@@ -239,8 +246,10 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         if (end - x >= ch) {
             var at: f32 = @floatCast(@as(f64, @floatFromInt(now)) / std.time.ns_per_s);
             const total: f32 = @floatCast(@as(f64, @floatFromInt(length)) / std.time.ns_per_s);
-            if (try slider.slider(f, src, .{ .x = x, .y = bar.y, .w = end - x, .h = ch }, "Seek", &at, 0, total, .{ .key = opts.key *% 8 +% 4, .step = 5 }))
+            if (try slider.slider(f, src, .{ .x = x, .y = bar.y, .w = end - x, .h = ch }, "Seek", &at, 0, total, .{ .key = 4, .step = 5 })) {
                 seekTo(view, @intFromFloat(@as(f64, at) * std.time.ns_per_s), wall);
+                f.redraw = true;
+            }
         }
     }
     if (result.fullscreen) |on| f.window_request = if (on) .fullscreen else .unfullscreen;
@@ -310,6 +319,8 @@ const Fixture = struct {
     /// The last frame's nodes (its arena's, until the next frame).
     nodes: []const @import("../core/semantics.zig").Node = &.{},
     request: ?@import("../platform/frame.zig").Request = null,
+    /// Whether the last frame asked for another.
+    redraw: bool = false,
 
     fn init(s: *Fixture, n: usize) !void {
         s.bytes = try testBytes(testing.allocator, n);
@@ -336,6 +347,7 @@ const Fixture = struct {
         try f.end();
         s.nodes = f.semantics.nodes.items;
         s.request = f.window_request;
+        s.redraw = f.redraw;
         return r;
     }
 
@@ -574,6 +586,39 @@ test "review of #1083: cover's picture past the rect: captions within what shows
         try testing.expect(n.bounds.y >= 0 and n.bounds.y + n.bounds.h <= 180);
     };
     try testing.expect(seen);
+}
+
+test "review of #1083: two players built at one place, keys 0 and 1: no id of one is the other's" {
+    var s: Fixture = undefined;
+    try s.init(3);
+    defer s.deinit();
+    var other = try VideoView.init(testing.allocator, &s.v, .{});
+    defer other.deinit();
+    var f = try s.t.frame(640, 180, 1);
+    for ([_]*VideoView{ &s.view, &other }, 0..) |v, k| {
+        _ = try videoPlayer(&f, @src(), .{ .x = @floatFromInt(k * 320), .y = 0, .w = 320, .h = 180 }, v, .{ .key = k });
+    }
+    const nodes = f.semantics.nodes.items;
+    for (nodes, 0..) |a, i| {
+        if (a.id == .none) continue;
+        for (nodes[i + 1 ..]) |b| try testing.expect(a.id != b.id);
+    }
+    try f.end();
+}
+
+test "review of #1083: a click on Play under reduced motion asks the frame that shows it playing" {
+    var s: Fixture = undefined;
+    try s.init(30);
+    defer s.deinit();
+    s.t.ui.reduced_motion = true;
+    _ = try s.frame(0, .{});
+    const play = for (s.nodes) |n| {
+        if (n.role == .button and std.mem.eql(u8, n.label, "Play")) break n.bounds;
+    } else return error.TestUnexpectedResult;
+    t_ui.click(&s.t.ui, play.x + play.w / 2, play.y + play.h / 2);
+    _ = try s.frame(10, .{});
+    try testing.expect(s.view.playing());
+    try testing.expect(s.redraw);
 }
 
 test "review of #1083: a cue of many lines beside the captions menu: their widgets' state apart" {

@@ -492,6 +492,10 @@ pub const Player = struct {
     decodes: u64 = 0,
     /// `max_failures` reached: nothing more decoded; `failed` once the frames queued have shown.
     failing: bool = false,
+    /// A seek still decoding toward its time (review of #1083: `max_decodes` packets a call); null none.
+    seeking: ?i64 = null,
+    /// Whether that seek has decoded a picture yet.
+    seek_got: bool = false,
 
     /// Where a player is: playing or able to, at the end, or given up.
     pub const State = enum {
@@ -577,26 +581,31 @@ pub const Player = struct {
         p.failing = false;
         if (p.state == .failed) p.state = .ready;
         const v = p.video;
+        p.next = v.keyframeBefore(v.packet(0).pts_ns +| t_ns);
+        p.seeking = t_ns;
+        p.seek_got = false;
+        var budget = p.opts.max_decodes;
+        p.stepSeek(&budget);
+    }
+
+    /// Review of #1083: a seek's packets from its keyframe to its time decoded, at most `budget` of them; once
+    /// past its time (or failed) the seek is done.
+    fn stepSeek(p: *Player, budget: *u32) void {
+        const t_ns = p.seeking orelse return;
+        const v = p.video;
         const first = v.packet(0).pts_ns;
-        const key = v.keyframeBefore(first +| t_ns);
-        var i = key;
-        var got = false;
-        while (i < v.packetCount()) : (i += 1) {
+        var i = p.next;
+        defer p.next = i;
+        const done = while (i < v.packetCount()) : (i += 1) {
             const pk = v.packet(i);
             // Review of #982: a keyframe later than the time asked waits for its own time (black till then).
             // Times saturate: a hostile file's are anywhere in an i64.
-            if (pk.pts_ns -| first > t_ns) break;
+            if (pk.pts_ns -| first > t_ns) break true;
+            if (budget.* == 0) break false;
+            budget.* -= 1;
             // Review of #982: a seek's failures count as playing's do.
             p.decodes += 1;
-            const pic = p.decoder.decode(pk, p.shown.pixels, v.width, v.height) catch {
-                p.failures += 1;
-                if (p.failures >= p.opts.max_failures) {
-                    i += 1;
-                    p.state = .failed;
-                    break;
-                }
-                continue;
-            };
+            const pic = p.decoder.decode(pk, p.shown.pixels, v.width, v.height) catch false;
             // #985 security review: a packet with no picture (an altref) counts as a failure until one shows,
             // so a stream of them can't be decoded without end.
             if (!pic) {
@@ -604,17 +613,18 @@ pub const Player = struct {
                 if (p.failures >= p.opts.max_failures) {
                     i += 1;
                     p.state = .failed;
-                    break;
+                    break true;
                 }
                 continue;
             }
             p.failures = 0;
-            got = true;
-        }
+            p.seek_got = true;
+        } else true;
+        if (!done) return;
         // Nothing at the time asked decoded: black there, never a picture of another time.
-        if (!got) @memset(p.shown.pixels, 0xFF000000);
+        if (!p.seek_got) @memset(p.shown.pixels, 0xFF000000);
         p.shown_pts = t_ns;
-        p.next = i;
+        p.seeking = null;
     }
 
     /// What `update` gives: the frame to draw and when the next is due on the wall clock (null: none is, paused,
@@ -625,9 +635,17 @@ pub const Player = struct {
     pub fn update(p: *Player, wall_ns: i64) Shown {
         const v = p.video;
         const first = v.packet(0).pts_ns;
+        var budget = p.opts.max_decodes;
+        // Review of #1083: a seek still decoding goes on within the budget, the clock held at its time, a frame
+        // asked at once till it's done.
+        if (p.seeking) |t| {
+            p.stepSeek(&budget);
+            p.clock.seek(t, wall_ns);
+            if (p.state == .failed) p.clock.pause(wall_ns);
+            if (p.seeking != null) return .{ .image = &p.shown, .next_wall_ns = wall_ns };
+        }
         const now = p.clock.at(wall_ns);
         var took = false;
-        var budget = p.opts.max_decodes;
         // Review of #1083: behind all that's queued, a keyframe at or before now past the next packet starts it
         // again from there, the packets between never decoded.
         const queued_end = if (p.ahead > 0) p.pts[(p.head + p.ahead - 1) % p.slots.len] else p.shown_pts;
@@ -1003,6 +1021,37 @@ test "review of #982: played again it ends again; a seek's failures count; faili
     // Review of #1083: failed, the clock stops where the picture did.
     try testing.expect(!tp.clock.playing);
     try testing.expectEqual(tp.clock.at(50 * ms), tp.clock.at(10_000 * ms));
+}
+
+test "review of #1083: a seek far from its keyframe decodes in steps of the budget, the clock held at it" {
+    const bytes = try testVideo(testing.allocator, 400, 400);
+    defer testing.allocator.free(bytes);
+    var v = try Video.open(testing.allocator, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(testing.allocator, &v, .{ .max_decodes = 32 });
+    defer p.deinit();
+    p.play(0);
+    var before = p.decodes;
+    p.seek(250 * 40 * ms, 0); // frame 250: 251 packets from the keyframe
+    try testing.expect(p.decodes - before <= 32);
+    var wall: i64 = 0;
+    var steps: usize = 0;
+    while (p.seeking != null) : (steps += 1) {
+        try testing.expect(steps < 20);
+        wall += 16 * ms;
+        before = p.decodes;
+        const s = p.update(wall);
+        try testing.expect(p.decodes - before <= 32);
+        if (p.seeking != null) {
+            try testing.expectEqual(@as(?i64, wall), s.next_wall_ns); // a frame at once till it's done
+            try testing.expectEqual(@as(i64, 250 * 40 * ms), p.clock.at(wall));
+        }
+    }
+    try testing.expectEqual(@as(u8, 250), red(&p.shown));
+    try testing.expectEqual(@as(i64, 250 * 40 * ms), p.clock.at(wall));
+    // Playing on from there.
+    _ = p.update(wall + 45 * ms);
+    try testing.expectEqual(@as(u8, 251), red(&p.shown));
 }
 
 test "review of #1083: a text track's cues timed from the video's first frame, as the player's clock is" {

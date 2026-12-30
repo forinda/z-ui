@@ -472,13 +472,15 @@ const Parser = struct {
         var at = lr.at;
         // Review of #1083: each frame a DefaultDuration after the one before (none: all at the block's time,
         // ponytail: a BlockDuration over the frames not spread).
-        const step: i64 = std.math.cast(i64, t.default_duration_ns) orelse 0;
+        // Review of #1083: the last frame's time checked first: past an i64 of ns `Malformed`, never clamped.
+        const step: i128 = t.default_duration_ns;
+        _ = std.math.cast(i64, @as(i128, ns) + step * @as(i128, @intCast(n - 1))) orelse return error.Malformed;
         for (sizes[0 .. n - 1], 0..) |s, k| {
             if (rest.len - at < s) return error.Malformed;
-            try p.add(.{ .track = number, .pts_ns = ns +| step *| @as(i64, @intCast(k)), .keyframe = key, .data = rest[at..][0..s] });
+            try p.add(.{ .track = number, .pts_ns = @intCast(@as(i128, ns) + step * @as(i128, @intCast(k))), .keyframe = key, .data = rest[at..][0..s] });
             at += s;
         }
-        try p.add(.{ .track = number, .pts_ns = ns +| step *| @as(i64, @intCast(n - 1)), .keyframe = key, .data = rest[at..] });
+        try p.add(.{ .track = number, .pts_ns = @intCast(@as(i128, ns) + step * @as(i128, @intCast(n - 1))), .keyframe = key, .data = rest[at..] });
     }
 
     fn add(p: *Parser, pk: Packet) Error!void {
@@ -628,6 +630,16 @@ test "review of #1083: a lace's frames each a DefaultDuration after the one befo
     defer d.deinit(gpa);
     try testing.expectEqual(3, d.packets.len);
     for (d.packets, 0..) |pk, k| try testing.expectEqual(@as(i64, @intCast((12 + 40 * k) * std.time.ns_per_ms)), pk.pts_ns);
+}
+
+test "review of #1083: a lace whose DefaultDuration takes a frame past an i64 of ns refused" {
+    const gpa = testing.allocator;
+    const blk = [_]u8{ 0x81, 0, 2, 0x80 | 0b100, 1, 7, 7 };
+    for ([_]u64{ std.math.maxInt(i64), std.math.maxInt(u64) }) |dd| {
+        const bytes = try lacedFile(gpa, &blk, .{ .default_ns = dd });
+        defer gpa.free(bytes);
+        try testing.expectError(error.Malformed, parse(gpa, bytes, .{}));
+    }
 }
 
 test "review of #1083: Tracks and Info after the first Cluster: its blocks kept, timed by the final scale" {
