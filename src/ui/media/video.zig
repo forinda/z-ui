@@ -361,12 +361,14 @@ pub const Player = struct {
         if (p.state == .failed) p.state = .ready;
         const v = p.video;
         const first = v.packet(0).pts_ns;
-        const key = v.keyframeBefore(first + t_ns);
+        const key = v.keyframeBefore(first +| t_ns);
         var i = key;
         var got = false;
         while (i < v.packetCount()) : (i += 1) {
             const pk = v.packet(i);
-            if (pk.pts_ns - first > t_ns and i > key) break;
+            // Review of #982: a keyframe later than the time asked waits for its own time (black till then).
+            // Times saturate: a hostile file's are anywhere in an i64.
+            if (pk.pts_ns -| first > t_ns) break;
             // Review of #982: a seek's failures count as playing's do.
             p.decoder.decode(pk, p.shown.pixels) catch {
                 p.failures += 1;
@@ -434,7 +436,7 @@ pub const Player = struct {
                 continue;
             };
             p.failures = 0;
-            p.pts[slot] = pk.pts_ns - first;
+            p.pts[slot] = pk.pts_ns -| first;
             p.ahead += 1;
         }
     }
@@ -689,4 +691,25 @@ test "review of #982: played again it ends again; a seek's failures count; faili
     try testing.expectEqual(@as(u8, 2), red(second.image));
     try testing.expectEqual(Player.State.failed, tp.state);
     try testing.expectEqual(@as(?i64, null), second.next_wall_ns);
+}
+
+test "review of #982: a seek before the first keyframe shows black, the keyframe at its own time" {
+    const gpa = testing.allocator;
+    // A delta at 0 ms (nothing to apply it to), the keyframe at 40, a delta at 80.
+    const packets = [_]test_video.Packet{
+        .{ .pts_ms = 0, .keyframe = false, .data = &.{ 1, 0, 0 } },
+        .{ .pts_ms = 40, .keyframe = true, .data = &.{ 50, 0, 0 } },
+        .{ .pts_ms = 80, .keyframe = false, .data = &.{ 1, 0, 0 } },
+    };
+    const bytes = try test_video.encode(gpa, 4, 3, &packets);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{});
+    defer p.deinit();
+    p.seek(0, 0);
+    try testing.expectEqual(@as(u8, 0), red(p.update(0).image));
+    p.play(0);
+    try testing.expectEqual(@as(u8, 50), red(p.update(40 * ms).image));
+    try testing.expectEqual(@as(u8, 51), red(p.update(80 * ms).image));
 }
