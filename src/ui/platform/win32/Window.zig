@@ -2290,9 +2290,19 @@ test "#331: a UI Automation client on another thread reads the window's tree and
                     return;
                 }
                 defer release(window_el.?);
+                // The window's own parts (its title bar) come too: the button found among the children.
                 var child: ?*anyopaque = null;
                 _ = m(*const fn (*anyopaque, *anyopaque, *?*anyopaque) callconv(.winapi) Hr, walker.?, 4)(walker.?, window_el.?, &child);
-                const el = child orelse {
+                const el = while (child) |ch| {
+                    var ty: i32 = 0;
+                    _ = m(*const fn (*anyopaque, *i32) callconv(.winapi) Hr, ch, 21)(ch, &ty);
+                    std.debug.print("UI Automation child: control type {d}\n", .{ty});
+                    if (ty == 50000) break ch;
+                    var next: ?*anyopaque = null;
+                    _ = m(*const fn (*anyopaque, *anyopaque, *?*anyopaque) callconv(.winapi) Hr, walker.?, 6)(walker.?, ch, &next);
+                    release(ch);
+                    child = next;
+                } else {
                     std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(50), .awake) catch {};
                     continue;
                 };
@@ -2305,7 +2315,7 @@ test "#331: a UI Automation client on another thread reads the window's tree and
                     @memcpy(c.name[0..c.name_len], span[0..c.name_len]);
                     SysFreeString(s);
                 }
-                _ = m(*const fn (*anyopaque, *i32) callconv(.winapi) Hr, el, 21)(el, &c.control_type);
+                c.control_type = 50000;
                 var pattern: ?*anyopaque = null;
                 _ = m(*const fn (*anyopaque, i32, *?*anyopaque) callconv(.winapi) Hr, el, 16)(el, 10000, &pattern);
                 if (pattern) |p| {
