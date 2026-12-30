@@ -138,7 +138,8 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // The picture: the poster until playback starts, then the frame due.
     const shown: *const @import("../media/load.zig").Image = if (view.started) blk: {
         const s = p.update(wall);
-        if (s.next_wall_ns) |due| f.redrawIn(@intCast(@max(1, @divFloor(due - wall + std.time.ns_per_ms - 1, std.time.ns_per_ms))));
+        // A wait past a u32 of ms (a hostile time, a slow rate) asks at the limit; `update` works it out again then.
+        if (s.next_wall_ns) |due| f.redrawIn(@intCast(std.math.clamp(@divFloor((due -| wall) +| (std.time.ns_per_ms - 1), std.time.ns_per_ms), 1, std.math.maxInt(u32))));
         break :blk s.image;
     } else &p.video.poster;
     try f.draw(.{ .rect = .{ .bounds = rect, .color = Color.hex(0x000000) } });
@@ -440,6 +441,27 @@ test "#994: the controls show while paused, go once a playing video is left alon
     _ = try s.frame(2 * controls_ms + 50, .{});
     _ = try s.frame(4 * controls_ms, .{});
     try testing.expect(has(&s, "Pause"));
+}
+
+test "#994: a frame due ages away (a hostile packet time, a slow rate) asks a frame no later than the wait fits" {
+    const bytes = try test_video.encode(testing.allocator, 4, 3, &.{
+        .{ .pts_ms = 0, .keyframe = true, .data = &.{ 1, 2, 3 } },
+        .{ .pts_ms = std.math.maxInt(u32), .keyframe = true, .data = &.{ 4, 5, 6 } },
+    });
+    defer testing.allocator.free(bytes);
+    var v = try video.Video.open(testing.allocator, bytes, .{});
+    defer v.deinit();
+    var view = try VideoView.init(testing.allocator, &v, .{});
+    defer view.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    start(&view, 0);
+    view.player.setRate(video.Clock.min_rate, 0);
+    var f = try t.frame(320, 180, 1);
+    _ = try videoPlayer(&f, @src(), whole, &view, .{});
+    try testing.expect(f.redraw_in != null);
+    try f.end();
 }
 
 test "#994: a caption track gone from the list turns captions off" {
