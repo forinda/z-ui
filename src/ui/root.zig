@@ -311,6 +311,10 @@ pub const media = struct {
     pub const mkv = @import("media/mkv.zig");
     /// #983: MP4 and QuickTime: tracks and packets.
     pub const mp4 = @import("media/mp4.zig");
+    /// #995: WebVTT, SubRip and Matroska text tracks.
+    pub const subtitles = @import("media/subtitles.zig");
+    /// #990: the Ogg container: its streams' packets, Opus, Vorbis, FLAC and Theora headers.
+    pub const ogg = @import("media/ogg.zig");
     /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
     pub const vp8 = @import("media/vp8.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
@@ -602,6 +606,8 @@ test {
     _ = @import("widgets/table.zig");
     _ = @import("widgets/ellipse.zig");
     _ = @import("widgets/drop_zone.zig");
+    _ = @import("widgets/captions.zig");
+    _ = @import("widgets/video_player.zig");
     _ = @import("core/Task.zig");
     _ = @import("media/thumbnail.zig");
     _ = @import("icons/icons.zig");
@@ -642,6 +648,8 @@ test {
     _ = @import("media/vp8_inter.zig");
     _ = @import("media/isobmff.zig");
     _ = @import("media/mp4.zig");
+    _ = @import("media/subtitles.zig");
+    _ = @import("media/ogg.zig");
     _ = @import("media/xml.zig");
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");
