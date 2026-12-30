@@ -22,13 +22,14 @@ pub fn build(b: *std.Build) void {
     _ = notices.addCopyDirectory(b.path("src/ui/font/bundled"), "", .{ .include_extensions = &.{".txt"} });
     b.addNamedLazyPath("licenses", notices.getDirectory());
 
-    // zui-mcp: the debug server as MCP tools, for agents (stdio). Linux
-    // only, as the debug server is.
-    if (target.result.os.tag == .linux) {
+    // zui-mcp: the debug server as MCP tools, for agents (stdio), and
+    // zui, its command line: Linux and Windows, as the debug server is
+    // (#1067).
+    if (target.result.os.tag == .linux or target.result.os.tag == .windows) {
         const mcp = b.addExecutable(.{
             .name = "zui-mcp",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/ui/debug/mcp_main.zig"),
+                .root_source_file = b.path("src/ui/mcp_main.zig"),
                 .target = target,
                 .optimize = optimize,
             }),
@@ -46,9 +47,10 @@ pub fn build(b: *std.Build) void {
         });
         b.installArtifact(zui_cli);
         b.step("zui-cli", "Build zui, the command line for running apps' debug servers").dependOn(&b.addInstallArtifact(zui_cli, .{}).step);
-
-        // zui-docs-mcp: the published docs as MCP tools, for AI tools
-        // (stdio), with the examples' sources embedded.
+    }
+    // zui-docs-mcp: the published docs as MCP tools, for AI tools
+    // (stdio), with the examples' sources embedded. Linux only.
+    if (target.result.os.tag == .linux) {
         const embedded = b.addWriteFiles();
         var list: std.ArrayList(u8) = .empty;
         list.appendSlice(b.allocator, "pub const names = [_][]const u8{") catch @panic("OOM");

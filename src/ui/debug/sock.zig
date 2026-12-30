@@ -369,6 +369,11 @@ const win = struct {
     extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) c_int;
     extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+    extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+    const WSAPOLLFD = extern struct { fd: usize, events: i16, revents: i16 };
+    const POLLRDNORM: i16 = 0x0100;
+    const POLLWRNORM: i16 = 0x0010;
+    extern "ws2_32" fn WSAPoll(fds: [*]WSAPOLLFD, n: u32, timeout: i32) callconv(.winapi) i32;
 
     var started: std.atomic.Value(bool) = .init(false);
 
@@ -417,6 +422,97 @@ const win = struct {
         return s;
     }
 };
+
+/// #1067: a tool's connection to an app's debug server (`zui`, `zui-mcp`), on Linux and Windows: nonblocking, each
+/// wait to a deadline (ms on `nowMs`'s clock), so an app that stops reading can't hold a tool.
+pub const Client = struct {
+    fd: Fd,
+
+    pub const Error = error{ TimedOut, DebugServerGone };
+
+    /// Connected to `path` by `deadline`. Windows connects at once or not at all (`ponytail:` no wait for a full
+    /// backlog there).
+    pub fn connect(path: []const u8, deadline: i64) Error!Client {
+        const addr = addrOf(path) catch return error.DebugServerGone;
+        if (windows) {
+            win.startup() catch return error.DebugServerGone;
+            const s = win.socket(1, 1, 0);
+            if (s == no_fd) return error.DebugServerGone;
+            errdefer _ = win.closesocket(s);
+            if (win.connect(s, &addr, @sizeOf(SockaddrUn)) != 0) return error.DebugServerGone;
+            var on: u32 = 1;
+            if (win.ioctlsocket(s, win.FIONBIO, &on) != 0) return error.DebugServerGone;
+            return .{ .fd = s };
+        }
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.DebugServerGone;
+        const c: Client = .{ .fd = @intCast(rc) };
+        errdefer c.close();
+        while (true) switch (linux.errno(linux.connect(c.fd, @ptrCast(&addr), @sizeOf(SockaddrUn)))) {
+            .SUCCESS => break,
+            .INTR => {},
+            .AGAIN => try c.waitFor(true, deadline), // its backlog is full
+            else => return error.DebugServerGone,
+        };
+        return c;
+    }
+
+    pub fn close(c: Client) void {
+        sock_close(c.fd);
+    }
+
+    /// All of `bytes` sent by `deadline`.
+    pub fn writeAll(c: Client, bytes: []const u8, deadline: i64) Error!void {
+        var done: usize = 0;
+        while (done < bytes.len) switch (send(c.fd, bytes[done..])) {
+            .bytes => |n| done += n,
+            .again => try c.waitFor(true, deadline),
+            .failed => return error.DebugServerGone,
+        };
+    }
+
+    /// What came, into `buf`, waiting until `deadline` (null: for as long as it takes); 0 once the app hung up.
+    pub fn read(c: Client, buf: []u8, deadline: ?i64) Error!usize {
+        // Review of #1078: past it, even with bytes waiting (an app sending lines but never the reply).
+        while (true) switch (if (deadline != null and nowMs() >= deadline.?) return error.TimedOut else recv(c.fd, buf)) {
+            .bytes => |n| return n,
+            .eof => return 0,
+            .again => try c.waitFor(false, deadline),
+            .failed => return error.DebugServerGone,
+        };
+    }
+
+    fn waitFor(c: Client, out: bool, deadline: ?i64) Error!void {
+        while (true) {
+            const left: i32 = if (deadline) |d| @intCast(std.math.clamp(d - nowMs(), 0, std.math.maxInt(i32))) else -1;
+            if (left == 0) return error.TimedOut;
+            if (windows) {
+                var pfd = [_]win.WSAPOLLFD{.{ .fd = c.fd, .events = if (out) win.POLLWRNORM else win.POLLRDNORM, .revents = 0 }};
+                const ready = win.WSAPoll(&pfd, 1, left);
+                if (ready < 0) return error.DebugServerGone;
+                if (ready > 0) return;
+                continue;
+            }
+            var pfd = [_]linux.pollfd{.{ .fd = c.fd, .events = if (out) linux.POLL.OUT else linux.POLL.IN, .revents = 0 }};
+            const ready = linux.poll(&pfd, 1, left);
+            switch (linux.errno(ready)) {
+                .SUCCESS => if (ready > 0) return,
+                .INTR => {},
+                else => return error.DebugServerGone,
+            }
+        }
+    }
+};
+
+const sock_close = close;
+
+/// The monotonic clock in ms: `Client`'s deadlines.
+pub fn nowMs() i64 {
+    if (windows) return @intCast(win.GetTickCount64());
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
 
 /// Test-only: a client connected to `path`; its reads never block.
 pub fn testConnect(path: []const u8) !Fd {
@@ -512,4 +608,44 @@ test "#467: a socket left by a crash (nobody listening) is replaced" {
     const l = try listenAt(path);
     close(l);
     unlink(path);
+}
+
+test "#1067: a tool's client connects, writes and reads its answer to a deadline; one past it TimedOut, none listening gone" {
+    if (builtin.os.tag != .linux and !windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [max_path + 1]u8 = undefined;
+    const path = tempSocket(&tmp, &path_buf) catch return error.SkipZigTest;
+    const l = try listenAt(path);
+    defer {
+        close(l);
+        unlink(path);
+    }
+    const c = try Client.connect(path, nowMs() + 2000);
+    defer c.close();
+    var server: Fd = no_fd;
+    var tries: usize = 0;
+    while (server == no_fd and tries < 1000) : (tries += 1) switch (accept(l)) {
+        .fd => |fd| server = fd,
+        else => testing.io.sleep(.fromMilliseconds(1), .awake) catch {},
+    };
+    try testing.expect(server != no_fd);
+    defer close(server);
+    try c.writeAll("ping\n", nowMs() + 2000);
+    var buf: [16]u8 = undefined;
+    var got: usize = 0;
+    tries = 0;
+    while (got < 5 and tries < 1000) : (tries += 1) switch (recv(server, buf[got..])) {
+        .bytes => |n| got += n,
+        else => testing.io.sleep(.fromMilliseconds(1), .awake) catch {},
+    };
+    try testing.expectEqualStrings("ping\n", buf[0..got]);
+    try testing.expectError(error.TimedOut, c.read(&buf, nowMs() + 30));
+    _ = send(server, "pong");
+    try testing.expectEqualStrings("pong", buf[0..try c.read(&buf, nowMs() + 2000)]);
+    close(server);
+    server = no_fd;
+    try testing.expectEqual(0, try c.read(&buf, nowMs() + 2000));
+    unlink(path);
+    try testing.expectError(error.DebugServerGone, Client.connect(path, nowMs() + 100));
 }

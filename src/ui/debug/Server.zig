@@ -430,9 +430,9 @@ pub fn wanted(mode: Mode, debug_build: bool, env: *const std.process.Environ.Map
 /// directory: null, logged at info (never a socket in /tmp). Where it
 /// listens is logged at info.
 pub fn listenRuntime(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, app_id: []const u8) ListenError!?Server {
-    if (builtin.os.tag != .linux) return null;
+    if (builtin.os.tag != .linux and builtin.os.tag != .windows) return null;
     const runtime = discover.runtimeDir(env) orelse {
-        log.info("debug server: no XDG_RUNTIME_DIR, so no socket", .{});
+        log.info("debug server: no " ++ discover.runtime_var ++ ", so no socket", .{});
         return null;
     };
     try discover.ensureDir(runtime);

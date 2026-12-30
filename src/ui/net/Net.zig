@@ -2078,10 +2078,10 @@ fn public6(b: [16]u8) bool {
 /// checked again once made (`peerOf`): a name may answer otherwise the
 /// second time (DNS rebinding).
 fn vetHost(net: *Net, uri: std.Uri) Error!void {
-    // ponytail: std has no getpeername on Windows, so a rebound name
-    // couldn't be caught there: refused, fail closed; Winsock's own call
-    // when zui runs there (#70).
-    if (@import("builtin").os.tag == .windows) return error.RefusedAddress;
+    // ponytail: on Windows std's sockets are AFD handles, which Winsock's
+    // getpeername can't read (#1065), so a rebound name couldn't be caught
+    // there: refused, fail closed, until std can say a connection's peer.
+    if (builtin.os.tag == .windows) return error.RefusedAddress;
     const io = net.io.?;
     const HostName = std.Io.net.HostName;
     var buf: [HostName.max_len]u8 = undefined;
@@ -2195,7 +2195,7 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         errdefer if (req.connection) |c| {
             c.closing = true;
         };
-        if (job.public_only and @import("builtin").os.tag != .windows) {
+        if (job.public_only and builtin.os.tag != .windows) {
             const peer = peerOf(req.connection.?) orelse return error.RefusedAddress;
             if (!net.allowed(peer)) return error.RefusedAddress;
         }
@@ -3550,8 +3550,8 @@ test "answers taken without memory stay for the next take" {
 }
 
 test "live: a GET over TLS with the system's certificates, and one the store refuses (ZUI_NET_LIVE=1)" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    if (testing.environ.getPosix("ZUI_NET_LIVE") == null) return error.SkipZigTest;
+    // #1065: on Windows too, the system's store read by std's bundle.
+    if (!(testing.environ.contains(testing.allocator, "ZUI_NET_LIVE") catch false)) return error.SkipZigTest;
     var net: Net = .init(testing.allocator);
     defer net.deinit();
     net.io = testing.io;

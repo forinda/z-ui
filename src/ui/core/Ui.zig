@@ -3545,7 +3545,7 @@ pub const app_options: Options = if (@hasDecl(@import("root"), "zui_options")) @
 
 /// #944: `ZUI_DEBUG` may start a debug server in this build at all; not,
 /// and none of it is compiled in.
-const debug_built = builtin.os.tag == .linux and switch (app_options.debug_server) {
+const debug_built = (builtin.os.tag == .linux or builtin.os.tag == .windows) and switch (app_options.debug_server) {
     .auto => builtin.mode == .debug,
     .allow => true,
     .never => false,
@@ -3721,10 +3721,10 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     ui.awake_reason = f.awake_reason;
     try ui.syncAwake();
     // The tray shows what the main window's frames ask (`Frame.tray`).
-    if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) {
+    if (builtin.os.tag == .linux or builtin.os.tag == .windows) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) {
         try ui.syncTray(d, &f);
-        try syncShortcuts(d, &f);
     };
+    if (builtin.os.tag == .linux or builtin.os.tag == .windows) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) try syncShortcuts(d, &f);
     // The window's frame goes over the app's, taking presses first.
     f.scale = scale;
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
@@ -3812,7 +3812,7 @@ fn notePortals(d: *DebugServer, window: u32, opened: []const Opened, chosen: []c
 /// The window being built has its own in `ui`, every other open one in
 /// its `PerWindow` (the main one's too, while another's is in `ui`).
 fn syncAwake(ui: *Ui) error{OutOfMemory}!void {
-    if (builtin.os.tag != .linux) return;
+    if (builtin.os.tag != .linux and builtin.os.tag != .windows) return;
     const d = if (ui.desktop) |*d| d else return;
     var what = ui.keep_awake;
     var reason = ui.awake_reason;
@@ -3973,10 +3973,11 @@ fn syncOutputs(ui: *Ui, window: anytype, f: *const Frame) !void {
 /// Sends the desktop the shortcuts frame `f` asked to bind
 /// (`Frame.globalShortcuts`): each action with a shortcut, by name.
 fn syncShortcuts(d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
-    const Shortcut = @import("../platform/portal/GlobalShortcuts.zig").Shortcut;
+    // Windows' own type: the portal's would bring its Linux tests there.
+    const Shortcut = if (builtin.os.tag == .windows) @import("../platform/win32/services.zig").Shortcut else @import("../platform/portal/GlobalShortcuts.zig").Shortcut;
     var list: std.ArrayList(Shortcut) = .empty;
     for (f.global_ask) |a| if (a.shortcut) |s| {
-        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}) });
+        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}), .key = s.key, .mods = s.mods });
     };
     try d.setShortcuts(list.items);
 }
@@ -4507,6 +4508,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     if (comptime debug_built and @hasDecl(W, "zoneEnv")) if (ui.debug == null and !ui.debug_tried) {
         ui.debug_tried = true;
         if (window.zoneEnv()) |env| ui.startDebug(env);
+    };
+    // #1067: Windows' window keeps only what the debug server reads.
+    if (comptime debug_built and @hasDecl(W, "debugEnv")) if (ui.debug == null and !ui.debug_tried) {
+        ui.debug_tried = true;
+        if (window.debugEnv()) |env| ui.startDebug(env);
     };
     if (ui.debug) |d| if (d.appId().len == 0) d.setAppId(ui.app_id);
     // Other windows left open by an earlier run were of this type.
@@ -5261,7 +5267,12 @@ fn retireMain(ui: *Ui, window: anytype) bool {
     if (!@hasDecl(W, "retire")) return false;
     var open = ui.windows.queued.items.len > 0; // to open next turn
     for (ui.windows.open.items) |x| open = open or !x.close_now;
-    if (!open) return false;
+    if (!open) {
+        // Review of #1078: the last window's hold let go as `run` returns, not at the desktop's end.
+        ui.keep_awake = .{};
+        ui.syncAwake() catch {};
+        return false;
+    }
     window.retire();
     ui.windows.main_gone = true;
     // Its reads go too: nothing it read is kept for it (#835's sweep).
@@ -5966,7 +5977,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         d.clearActivations();
         tray_events = try arena.dupe(TrayEvent, d.tray.events.items);
         d.tray.clearEvents();
-        if (builtin.os.tag == .linux) {
+        if (builtin.os.tag == .linux or builtin.os.tag == .windows) {
             const names = try arena.alloc([]const u8, d.shortcuts.activated.items.len);
             for (names, d.shortcuts.activated.items) |*name, *p| name.* = try arena.dupe(u8, p.id());
             global_shortcuts = names;

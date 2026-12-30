@@ -21,14 +21,25 @@
 //! Spec: XDG Base Directory (`XDG_RUNTIME_DIR`),
 //! https://specifications.freedesktop.org/basedir-spec/latest/; unix(7);
 //! kill(2) (signal 0: is the pid there).
+//!
+//! #1067: on Windows the runtime directory is `%LOCALAPPDATA%` (the
+//! user's own profile), `zui` in it made with a protected DACL granting
+//! the user alone, inherited by the sockets in it (`acl.ownerOnly`); a
+//! socket whose process is gone (OpenProcess, GetExitCodeProcess) is
+//! removed. No pid namespaces there, so no probe.
 // ponytail: a pid reused by another process keeps a dead app's socket
 // listed until that process goes (probe every socket, not only gone
-// pids', if that shows); Linux only (off Linux: nothing found, no
-// directory).
+// pids', if that shows); Linux and Windows only (elsewhere: nothing
+// found, no directory).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const acl = @import("../platform/win32/acl.zig");
+
+const windows = builtin.os.tag == .windows;
+/// The variable naming the runtime directory: what a tool says is missing.
+pub const runtime_var = if (windows) "LOCALAPPDATA" else "XDG_RUNTIME_DIR";
 
 const log = std.log.scoped(.core);
 
@@ -68,10 +79,12 @@ pub const Found = struct {
     }
 };
 
-/// `$XDG_RUNTIME_DIR` when set to an absolute path, else null.
+/// `$XDG_RUNTIME_DIR` (Windows: `%LOCALAPPDATA%`) when set to an absolute path, else null.
 pub fn runtimeDir(env: *const std.process.Environ.Map) ?[]const u8 {
-    const dir = env.get("XDG_RUNTIME_DIR") orelse return null;
-    if (dir.len == 0 or dir[0] != '/') return null;
+    const dir = env.get(runtime_var) orelse return null;
+    if (dir.len == 0) return null;
+    if (windows) return if (std.fs.path.isAbsoluteWindows(dir)) dir else null;
+    if (dir[0] != '/') return null;
     return dir;
 }
 
@@ -116,7 +129,8 @@ fn programName(buf: *[max_app_id]u8) []const u8 {
 pub fn socketPath(buf: *[max_path]u8, runtime: []const u8, app_id: []const u8, pid: i32) error{NameTooLong}![:0]const u8 {
     var id_buf: [max_app_id]u8 = undefined;
     const id = if (app_id.len == 0) "zui" else clean(&id_buf, app_id);
-    return std.fmt.bufPrintSentinel(buf, "{s}/zui/{s}-{d}.sock", .{ runtime, id, pid }, 0) catch error.NameTooLong;
+    const sep = std.fs.path.sep;
+    return std.fmt.bufPrintSentinel(buf, "{s}{c}zui{c}{s}-{d}.sock", .{ runtime, sep, sep, id, pid }, 0) catch error.NameTooLong;
 }
 
 /// The name `parseName` reads: app id and pid.
@@ -145,6 +159,7 @@ pub const DirError = error{ AccessDenied, NameTooLong, Unexpected };
 /// (no group or other bits), else `AccessDenied`; so too a runtime
 /// directory not ours or that others may write in.
 pub fn ensureDir(runtime: []const u8) DirError!void {
+    if (windows) return win.ensureDir(runtime);
     if (builtin.os.tag != .linux) return error.AccessDenied;
     if (!runtimeOk(runtime)) return error.AccessDenied;
     var buf: [max_path]u8 = undefined;
@@ -197,6 +212,7 @@ pub fn list(runtime: []const u8, out: []Found) usize {
 /// directory that isn't ours, a link, open to others or not there: none
 /// (a runtime directory as `ensureDir` wants it too).
 pub fn listing(runtime: []const u8, out: []Found) Listing {
+    if (windows) return win.listing(runtime, out);
     if (builtin.os.tag != .linux) return .{};
     if (!runtimeOk(runtime)) return .{};
     var buf: [max_path]u8 = undefined;
@@ -249,22 +265,171 @@ pub fn listing(runtime: []const u8, out: []Found) Listing {
             @memcpy(f.app_id_buf[0..parsed.app_id.len], parsed.app_id);
             f.app_id_len = parsed.app_id.len;
             total += 1;
-            if (n < room) {
-                out[n] = f;
-                n += 1;
-                continue;
-            }
-            if (n == 0) continue; // no room at all
-            // Full: it takes the place of the largest kept, if smaller.
-            var largest: usize = 0;
-            for (out[1..n], 1..) |*k, i| {
-                if (Found.lessThan({}, out[largest], k.*)) largest = i;
-            }
-            if (Found.lessThan({}, f, out[largest])) out[largest] = f;
+            keep(out[0..room], &n, f);
         }
     }
     std.mem.sort(Found, out[0..n], {}, Found.lessThan);
     return .{ .len = n, .total = total, .cut = cut };
+}
+
+/// `f` into `out` (`n` of it filled): appended while there's room, else in the place of the largest kept if smaller,
+/// so the first by app id then pid stay whatever the order they come in.
+fn keep(out: []Found, n: *usize, f: Found) void {
+    if (n.* < out.len) {
+        out[n.*] = f;
+        n.* += 1;
+        return;
+    }
+    if (n.* == 0) return; // no room at all
+    var largest: usize = 0;
+    for (out[1..n.*], 1..) |*k, i| {
+        if (Found.lessThan({}, out[largest], k.*)) largest = i;
+    }
+    if (Found.lessThan({}, f, out[largest])) out[largest] = f;
+}
+
+/// #1067: Windows' runtime directory and listing.
+const win = struct {
+    const HANDLE = *anyopaque;
+    const FILE_ATTRIBUTE_DIRECTORY = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+    /// An AF_UNIX socket's file: a reparse point of this tag.
+    const IO_REPARSE_TAG_AF_UNIX = 0x80000023;
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
+    const ERROR_ALREADY_EXISTS = 183;
+    const ERROR_INVALID_PARAMETER = 87;
+    const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    const STILL_ACTIVE = 259;
+    const WIN32_FIND_DATAW = extern struct {
+        attributes: u32,
+        times: [6]u32,
+        size_high: u32,
+        size_low: u32,
+        reserved: [2]u32,
+        name: [260]u16,
+        alternate: [14]u16,
+        // Past these, fields only some SDKs declare: room for them.
+        extra: [3]u32,
+    };
+    extern "kernel32" fn CreateDirectoryW(path: [*:0]const u16, attrs: ?*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn GetFileAttributesW(path: [*:0]const u16) callconv(.winapi) u32;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+    extern "kernel32" fn FindFirstFileW(pattern: [*:0]const u16, data: *WIN32_FIND_DATAW) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn FindNextFileW(h: HANDLE, data: *WIN32_FIND_DATAW) callconv(.winapi) i32;
+    extern "kernel32" fn FindClose(h: HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn DeleteFileW(path: [*:0]const u16) callconv(.winapi) i32;
+    extern "kernel32" fn OpenProcess(access: u32, inherit: i32, pid: u32) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn GetExitCodeProcess(h: HANDLE, code: *u32) callconv(.winapi) i32;
+    extern "kernel32" fn CloseHandle(h: HANDLE) callconv(.winapi) i32;
+    const invalid: usize = ~@as(usize, 0);
+
+    fn ensureDir(runtime: []const u8) DirError!void {
+        var buf: [max_path]u8 = undefined;
+        const dir = std.fmt.bufPrint(&buf, "{s}\\zui", .{runtime}) catch return error.NameTooLong;
+        var w: [max_path + 1]u16 = undefined;
+        const wd = acl.wide(&w, dir) orelse return error.NameTooLong;
+        if (CreateDirectoryW(wd, null) == 0 and GetLastError() != ERROR_ALREADY_EXISTS) return error.AccessDenied;
+        if (!isDir(wd)) return error.AccessDenied;
+        // The user's alone, whoever made it: what's inside inherits it.
+        acl.ownerOnly(wd, .{ .inherit = true }) catch return error.AccessDenied;
+    }
+
+    /// A directory, not a link or junction to one.
+    fn isDir(path: [*:0]const u16) bool {
+        const a = GetFileAttributesW(path);
+        return a != INVALID_FILE_ATTRIBUTES and a & FILE_ATTRIBUTE_DIRECTORY != 0 and a & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+    }
+
+    /// Whether process `pid` may be running: only no such process (`ERROR_INVALID_PARAMETER`) says it isn't; a
+    /// process we may not query (review of #1078) is kept.
+    fn alive(pid: i32) bool {
+        const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, @bitCast(pid)) orelse return GetLastError() != ERROR_INVALID_PARAMETER;
+        defer _ = CloseHandle(h);
+        var code: u32 = 0;
+        return GetExitCodeProcess(h, &code) == 0 or code == STILL_ACTIVE;
+    }
+
+    fn listing(runtime: []const u8, out: []Found) Listing {
+        var dir_buf: [max_path]u8 = undefined;
+        const dir = std.fmt.bufPrint(&dir_buf, "{s}\\zui", .{runtime}) catch return .{};
+        var w: [max_path + 8]u16 = undefined;
+        const wd = acl.wide(&w, dir) orelse return .{};
+        if (!isDir(wd)) return .{};
+        var pattern_buf: [max_path + 8]u8 = undefined;
+        const pattern = std.fmt.bufPrint(&pattern_buf, "{s}\\*.sock", .{dir}) catch return .{};
+        var wp: [max_path + 8]u16 = undefined;
+        var data: WIN32_FIND_DATAW = undefined;
+        const h = FindFirstFileW(acl.wide(&wp, pattern) orelse return .{}, &data) orelse return .{};
+        if (@intFromPtr(h) == invalid) return .{};
+        defer _ = FindClose(h);
+        const room = @min(out.len, max_found);
+        var n: usize = 0;
+        var total: usize = 0;
+        var scanned: usize = 0;
+        var cut = false;
+        while (true) {
+            scanned += 1;
+            if (scanned > max_scan) {
+                cut = true;
+                break;
+            }
+            // Sockets only: not a directory, a reparse point of the AF_UNIX tag.
+            if (data.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 and data.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 and data.reserved[0] == IO_REPARSE_TAG_AF_UNIX) consider(dir, &data, out[0..room], &n, &total);
+            if (FindNextFileW(h, &data) == 0) break;
+        }
+        std.mem.sort(Found, out[0..n], {}, Found.lessThan);
+        return .{ .len = n, .total = total, .cut = cut };
+    }
+
+    fn consider(dir: []const u8, data: *const WIN32_FIND_DATAW, out: []Found, n: *usize, total: *usize) void {
+        const wname = std.mem.sliceTo(&data.name, 0);
+        var name_buf: [260 * 3]u8 = undefined;
+        const len = std.unicode.utf16LeToUtf8(&name_buf, wname) catch return;
+        const name = name_buf[0..len];
+        const parsed = parseName(name) orelse return;
+        var f: Found = .{ .pid = parsed.pid };
+        const p = std.fmt.bufPrint(&f.path_buf, "{s}\\{s}", .{ dir, name }) catch return;
+        f.path_len = p.len;
+        if (!alive(parsed.pid)) {
+            var wp: [max_path + 1]u16 = undefined;
+            if (acl.wide(&wp, p)) |x| _ = DeleteFileW(x); // a socket of ours its app left
+            return;
+        }
+        @memcpy(f.app_id_buf[0..parsed.app_id.len], parsed.app_id);
+        f.app_id_len = parsed.app_id.len;
+        total.* += 1;
+        keep(out, n, f);
+    }
+};
+
+test "#1067: Windows: the zui folder made the user's, an app's socket listed, a gone process's removed, others passed over" {
+    if (!windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rt_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rt = rt_buf[0..try tmp.dir.realPath(testing.io, &rt_buf)];
+    if (rt.len > 60) return error.SkipZigTest; // past a socket path's room
+    try ensureDir(rt);
+    try ensureDir(rt); // there already
+    var path_buf: [max_path]u8 = undefined;
+    const me = try socketPath(&path_buf, rt, "org.example.App", @import("sock.zig").pid());
+    const l = try @import("sock.zig").listenAt(me);
+    defer {
+        @import("sock.zig").close(l);
+        @import("sock.zig").unlink(me);
+    }
+    // A socket its process left: listened on, closed, its file kept.
+    var gone_buf: [max_path]u8 = undefined;
+    const gone = try socketPath(&gone_buf, rt, "gone.app", 2147483000);
+    @import("sock.zig").close(try @import("sock.zig").listenAt(gone));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zui\\not.app-1.sock", .data = "" }); // a file, not a socket
+    var out: [4]Found = undefined;
+    const got = listing(rt, &out);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("org.example.App", out[0].appId());
+    try testing.expectEqualStrings(me, out[0].path());
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "zui\\gone.app-2147483000.sock", .{}));
+    try tmp.dir.access(testing.io, "zui\\not.app-1.sock", .{}); // never removed
 }
 
 /// No one listens at `path`: a nonblocking connect refused (a live
@@ -416,6 +581,7 @@ test "#944: parseName reads only <app id>-<pid>.sock" {
 }
 
 test "#944: runtimeDir is XDG_RUNTIME_DIR only when absolute" {
+    if (windows) return error.SkipZigTest; // LOCALAPPDATA's (#1067)
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try testing.expectEqual(null, runtimeDir(&env));
@@ -667,4 +833,15 @@ test "#944 review: pick: a scan cut at max_scan with one app seen is several, no
     try testing.expectEqual(.several, std.meta.activeTag(got));
     try testing.expect(got.several.cut);
     try testing.expectEqual(3, got.status());
+}
+
+test "#1067: Windows: runtimeDir is LOCALAPPDATA only when absolute" {
+    if (!windows) return error.SkipZigTest;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(null, runtimeDir(&env));
+    try env.put("LOCALAPPDATA", "AppData\\Local");
+    try testing.expectEqual(null, runtimeDir(&env));
+    try env.put("LOCALAPPDATA", "C:\\Users\\ada\\AppData\\Local");
+    try testing.expectEqualStrings("C:\\Users\\ada\\AppData\\Local", runtimeDir(&env).?);
 }
