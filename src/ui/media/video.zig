@@ -810,3 +810,26 @@ test "review of #982: a seek before the first keyframe shows black, the keyframe
     try testing.expectEqual(@as(u8, 50), red(p.update(40 * ms).image));
     try testing.expectEqual(@as(u8, 51), red(p.update(80 * ms).image));
 }
+
+test "review of #982: packet times near either end of an i64 never overflow" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 4, 2);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    // A Matroska file's times can be anywhere in an i64.
+    v.packets[0].pts_ns = std.math.minInt(i64);
+    v.packets[1].pts_ns = std.math.maxInt(i64);
+    v.packets[2].pts_ns = 0;
+    v.packets[3].pts_ns = std.math.maxInt(i64);
+    v.duration_ns = durationOf(v.packets);
+    var p = try Player.init(gpa, &v, .{});
+    defer p.deinit();
+    p.play(0);
+    _ = p.update(0);
+    _ = p.update(std.math.maxInt(i64));
+    p.seek(std.math.maxInt(i64), 0);
+    _ = p.update(1);
+    p.seek(0, 5);
+    _ = p.update(std.math.maxInt(i64));
+}
