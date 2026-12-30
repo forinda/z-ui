@@ -24,6 +24,7 @@ const mkv = @import("mkv.zig");
 const mp4 = @import("mp4.zig");
 const subtitles_ = @import("subtitles.zig");
 const vp8 = @import("vp8.zig");
+const vp9 = @import("vp9/vp9.zig");
 
 const Image = png.Image;
 
@@ -76,7 +77,7 @@ pub const Codec = enum {
 
     /// Whether zui decodes it yet.
     pub fn decodable(c: Codec) bool {
-        return c == .test_intra or c == .vp8;
+        return c == .test_intra or c == .vp8 or c == .vp9;
     }
 };
 
@@ -125,6 +126,8 @@ const Decoder = union(enum) {
     test_intra: test_video.Decoder,
     /// #985: VP8 (`vp8.zig`), WebM's V_VP8.
     vp8: vp8.Decoder,
+    /// #986: VP9 (`vp9/`), WebM's V_VP9, MP4's vp09.
+    vp9: vp9.Decoder,
 
     /// The decoder of `codec`; only for one that's `decodable`. Frames past `max_pixels` don't decode: the
     /// track's size (#985 security review: a key frame bigger than the track would only be cut).
@@ -132,6 +135,7 @@ const Decoder = union(enum) {
         return switch (codec) {
             .test_intra => .{ .test_intra = .{} },
             .vp8 => .{ .vp8 = .{ .gpa = gpa, .max_pixels = max_pixels } },
+            .vp9 => .{ .vp9 = .init(gpa, max_pixels) },
             else => unreachable,
         };
     }
@@ -140,6 +144,7 @@ const Decoder = union(enum) {
         switch (d.*) {
             .test_intra => {},
             .vp8 => |*v| v.deinit(),
+            .vp9 => |*v| v.deinit(),
         }
     }
 
@@ -147,6 +152,7 @@ const Decoder = union(enum) {
         switch (d.*) {
             .test_intra => |*t| t.reset(),
             .vp8 => |*v| v.reset(),
+            .vp9 => |*v| v.reset(),
         }
     }
 
@@ -159,6 +165,15 @@ const Decoder = union(enum) {
             .vp8 => |*v| {
                 const frame = (v.decodeFrame(p.data) catch return error.Malformed) orelse return false;
                 vp8.toRgbInto(frame, out, w, h);
+            },
+            .vp9 => |*v| {
+                // A superframe's frames in turn; its last shown one shown (a hidden alt-ref and its frame).
+                var buf: [vp9.max_frames][]const u8 = undefined;
+                var shown: ?*const vp9.Picture = null;
+                for (vp9.frames(p.data, &buf) catch return error.Malformed) |fr| {
+                    if (v.decode(fr) catch return error.Malformed) |pic| shown = pic;
+                }
+                vp9.toRgbInto(shown orelse return false, out, w, h);
             },
         }
         return true;
@@ -943,6 +958,50 @@ test "#985: a VP8 video plays: the poster its first frame, each frame at its tim
     }
     try testing.expectEqual(@as(u64, 0), p.dropped);
     // A seek into the middle: decoded from the key frame, the same picture.
+    p.seek(times.items[13], 1_000_000_000);
+    try testing.expectEqualSlices(u32, want.items[13], p.update(1_000_000_000).image.pixels);
+}
+
+test "#986: a VP9 video plays: superframes' hidden alt-refs never shown, each frame at its time, a seek the same" {
+    const gpa = testing.allocator;
+    const bytes = @embedFile("testdata/vp9/altref.webm");
+    var want: std.ArrayList([]u32) = .empty;
+    defer {
+        for (want.items) |f| gpa.free(f);
+        want.deinit(gpa);
+    }
+    var times: std.ArrayList(i64) = .empty;
+    defer times.deinit(gpa);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    try testing.expectEqual(Codec.vp9, v.tracks[v.video_track].codec);
+    {
+        var d: vp9.Decoder = .init(gpa, 1 << 20);
+        defer d.deinit();
+        for (v.packets) |pk| {
+            var buf: [vp9.max_frames][]const u8 = undefined;
+            var shown: ?*const vp9.Picture = null;
+            for (try vp9.frames(pk.data, &buf)) |fr| if (try d.decode(fr)) |pic| {
+                shown = pic;
+            };
+            const pic = shown orelse continue;
+            const px = try gpa.alloc(u32, @as(usize, v.width) * v.height);
+            errdefer gpa.free(px);
+            vp9.toRgbInto(pic, px, v.width, v.height);
+            try want.append(gpa, px);
+            try times.append(gpa, pk.pts_ns - v.packets[0].pts_ns);
+        }
+    }
+    try testing.expectEqual(@as(usize, 20), want.items.len);
+    try testing.expectEqualSlices(u32, want.items[0], v.poster.pixels);
+    var p = try Player.init(gpa, &v, .{ .max_frames = 3 });
+    defer p.deinit();
+    p.play(0);
+    for (want.items, times.items) |f, t| {
+        const shown = p.update(t);
+        try testing.expectEqualSlices(u32, f, shown.image.pixels);
+    }
+    try testing.expectEqual(@as(u64, 0), p.dropped);
     p.seek(times.items[13], 1_000_000_000);
     try testing.expectEqualSlices(u32, want.items[13], p.update(1_000_000_000).image.pixels);
 }

@@ -14,6 +14,7 @@ const tile = @import("tile.zig");
 const intra = @import("intra.zig");
 const loopfilter = @import("loopfilter.zig");
 const adapt = @import("adapt.zig");
+const av1 = @import("../av1/av1.zig");
 
 pub const Error = error{ Malformed, Unsupported, TooLarge, OutOfMemory };
 
@@ -25,6 +26,9 @@ pub const Picture = struct {
     bit_depth: u8 = 8,
     subsampling_x: u1 = 1,
     subsampling_y: u1 = 1,
+    color_space: header.ColorSpace = .bt601,
+    /// 1: full range (§7.2.2's color_range).
+    color_range: u1 = 0,
     planes: [3]intra.Plane = undefined,
     data: []u16 = &.{},
 
@@ -45,7 +49,8 @@ const Buffer = struct {
 
 pub const Decoder = struct {
     gpa: std.mem.Allocator,
-    /// The most samples a frame's luma plane may have, decoded to whole superblocks: larger ones `TooLarge`.
+    /// The most pixels a frame may have (`media.Video`: its track's), larger ones `TooLarge` before anything is
+    /// allocated; its planes are decoded to whole superblocks, at most 63 rows and columns more.
     max_pixels: u64,
     st: header.State = .{},
     contexts: [4]probs.Probs = @splat(probs.Probs.defaults),
@@ -84,7 +89,7 @@ pub const Decoder = struct {
             return &d.pool[k].pic;
         }
         errdefer d.dropReferences();
-        if (@as(u64, h.sb64Cols()) * 64 * @as(u64, h.sb64Rows()) * 64 > d.max_pixels) return error.TooLarge;
+        if (@as(u64, h.width) * h.height > d.max_pixels) return error.TooLarge;
         const cur = try d.decodeFrame(&h, frame);
         header.refresh(&d.st, &h);
         for (0..8) |k| if (h.refresh_frame_flags >> @intCast(k) & 1 == 1) {
@@ -95,6 +100,13 @@ pub const Decoder = struct {
         if (!h.show_frame) return null;
         d.shown = cur;
         return &d.pool[cur].pic;
+    }
+
+    /// Forgets every reference and the header state: the next frame decodes only if it's a key frame (a seek).
+    pub fn reset(d: *Decoder) void {
+        d.dropReferences();
+        d.st = .{};
+        d.shown = null;
     }
 
     fn dropReferences(d: *Decoder) void {
@@ -133,6 +145,8 @@ pub const Decoder = struct {
             .bit_depth = h.bit_depth,
             .subsampling_x = h.subsampling_x,
             .subsampling_y = h.subsampling_y,
+            .color_space = h.color_space,
+            .color_range = h.color_range,
             .data = b.pic.data,
             .planes = .{
                 .{ .data = b.pic.data[0 .. w * hh], .stride = w, .max_x = mi_w - 1, .max_y = mi_h - 1 },
@@ -231,6 +245,38 @@ pub const Decoder = struct {
     }
 };
 
+/// `pic` as opaque 8-bit ARGB pixels in a `w` × `h` image (cut or black around it), by its colour space's
+/// matrix (H.273's: unknown and BT.601 as SMPTE 170M) and range, chroma brought up bilinearly as AV1's are
+/// (`av1.toPixelsInto`).
+pub fn toRgbInto(pic: *const Picture, out: []u32, w: usize, h: usize) void {
+    var view: av1.Picture = .{
+        .gpa = undefined,
+        .planes = undefined,
+        .stride = undefined,
+        .width = undefined,
+        .height = undefined,
+        .num_planes = 3,
+        .bit_depth = @intCast(pic.bit_depth),
+        .sub_x = pic.subsampling_x,
+        .sub_y = pic.subsampling_y,
+        .matrix = switch (pic.color_space) {
+            .bt709 => 1,
+            .smpte240 => 7,
+            .bt2020 => 9,
+            else => 6,
+        },
+        .full_range = pic.color_range == 1,
+    };
+    for (0..3) |p| {
+        const sz = pic.planeSize(p);
+        view.planes[p] = pic.planes[p].data;
+        view.stride[p] = pic.planes[p].stride;
+        view.width[p] = sz[0];
+        view.height[p] = sz[1];
+    }
+    av1.toPixelsInto(&view, av1.Colour.of(&view), out, w, h);
+}
+
 const testing = std.testing;
 const mkv = @import("../mkv.zig");
 
@@ -316,16 +362,15 @@ test "#986: every fixture's first frame: odd sizes, two tile columns, lossless, 
     }
 }
 
-test "#986: a frame past max_pixels (its superblocks whole) is refused before anything is allocated" {
+test "#986: a frame past max_pixels is refused before anything is allocated" {
     var dm = try fixture("intra");
     defer dm.deinit(testing.allocator);
     var buf: [header.max_frames][]const u8 = undefined;
     const fr = (try header.frames(dm.packets[0].data, &buf))[0];
-    // 64×48 is one superblock: 64×64 decoded.
-    var small: Decoder = .init(testing.allocator, 64 * 64 - 1);
+    var small: Decoder = .init(testing.allocator, 64 * 48 - 1);
     defer small.deinit();
     try testing.expectError(error.TooLarge, small.decode(fr));
-    var fits: Decoder = .init(testing.allocator, 64 * 64);
+    var fits: Decoder = .init(testing.allocator, 64 * 48);
     defer fits.deinit();
     _ = try fits.decode(fr);
 }
