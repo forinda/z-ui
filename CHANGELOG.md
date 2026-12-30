@@ -10,6 +10,48 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-30
+
+### Added
+
+- **build:** Windows packages: a .zip and an MSIX layout of an app, its logos drawn from its icon ([#470](https://github.com/forinda/z-ui/pull/470))
+- **win32:** printing on Windows: the print dialog's printer and page setup, pages drawn on it ([#1063](https://github.com/forinda/z-ui/pull/1063))
+- **win32:** the tray icon and notifications (balloons) on Windows ([#1061](https://github.com/forinda/z-ui/pull/1061))
+- **debug:** ZUI_DEBUG, the zui command line and zui-mcp on Windows: sockets under %LOCALAPPDATA%\\zui, listed and cleaned ([#1067](https://github.com/forinda/z-ui/pull/1067))
+- **win32:** the keyring through Credential Manager, keeping awake and global shortcuts as hotkeys on Windows ([#1062](https://github.com/forinda/z-ui/pull/1062))
+- **net:** public_only requests on Windows, the connection's peer read through Winsock ([#1065](https://github.com/forinda/z-ui/pull/1065))
+- **win32:** one instance per user on Windows: a second launch hands its files and links to the first over a user-only pipe, the window comes to the front ([#1060](https://github.com/forinda/z-ui/pull/1060))
+- **win32:** drag and drop on Windows: files, text and PNG dropped in, the app's drags out, its own windows' drags its own ([#1057](https://github.com/forinda/z-ui/pull/1057))
+- **win32:** file dialogs and opening links, files and folders on Windows; file: links local drives only, dangerous types shown not run ([#1058](https://github.com/forinda/z-ui/pull/1058))
+- **time:** the local time zone on Windows, named by CLDR's IANA name for its registry key ([#584](https://github.com/forinda/z-ui/pull/584))
+- **examples:** focus, a Pomodoro and yoga timer with looping rain and a chime through zui.Audio ([#1006](https://github.com/forinda/z-ui/pull/1006))
+- **audio:** zui.Audio plays sounds and app-filled streams through the desktop's sound server; WAV decoding ([#815](https://github.com/forinda/z-ui/pull/815))
+- **audio:** the PulseAudio native protocol client: playback streams through pipewire-pulse or PulseAudio ([#1073](https://github.com/forinda/z-ui/pull/1073))
+
+### Fixed
+
+- **build:** review of #1079: Windows' device names and names ending in a space or period refused as package and file names
+- **win32:** review of #1079: the page rastered at one resolution both ways, EndDoc's failure reported, Print to File hidden; tools/winpack.zig in the package, its logger scoped
+- **win32:** review of #1078: credentials named in hex (Credential Manager ignores case), long shortcut ids unbound, the tray's window top-level for TaskbarCreated, its icon made only when its pixels change and dropped when gone, queued balloons told apart, a refused balloon an error; a debug socket of a process we can't query kept; a tool's read past its deadline TimedOut; the last window's hold let go as run returns
+- **win32:** review of the Windows run: public_only refused again on Windows (std's sockets are AFD handles, no peer to read); a logon session with no credential store NoKeyring; debug sockets listed by their AF_UNIX reparse tag
+- **win32:** review of #1077: a launch's hand-off all or nothing (its batches held until the launch's end); a drop before any frame read as every kind offered, each target given its own (Drags.payloadAs); the Desktop's stubs documented
+- **win32:** a job refused for its answer's room frees itself alone, its contents the caller's (#1058 review)
+- **win32:** review of #1077: drags out start from the window's own procedure, a drop before any frame read as its first kind, a long path's CF_HDROP kept; hand-offs checked whole first, written and answered within a deadline, answered only once kept, a client that came and went or stalls let go; dialogs owned by the asking window, their answers' room kept first, paths with spaces opened, jobs on an allocator of their own; a Windows zone's StandardBias only with its transition, its fixed dates kept
+- **win32:** single instance: a launch that connects and sends nothing no longer holds the first's stop; clients at a lower integrity level refused (#1060 review)
+- **win32:** single instance: the server thread joined at stop, each integrity level its own pipe and a lower one never handed to, actions and the environment refused; the Desktop's answers freed before its shared state (#1060, #1058 review)
+- **win32:** a drag out's data owns its bytes, a drop target may keep it past the drag (#1057 review)
+- **win32:** short 8.3 names expanded before a file's type is checked (#1058 review)
+- **win32:** a file opened is the path Windows resolves, checked as opened: trailing dots and spaces, streams and either separator; links never checked as files (#1058 review)
+- **audio:** sounds play out before the stream corks, short credit is written, the app hears status changes; bounded server waits; WAV subformats checked whole (review of #1074)
+- **audio:** the live sound tests build for Windows and macOS (#815, #1073)
+- **audio:** the live sound test builds for Windows and macOS ([#815](https://github.com/forinda/z-ui/pull/815))
+- **audio:** a sound plays from the Audio's own copy of its samples, so freeing or reloading the caller's can't reach the audio thread ([#815](https://github.com/forinda/z-ui/pull/815))
+- **audio:** a frame sent only in part ends the sound server connection instead of leaving the next frame mid-stream ([#1073](https://github.com/forinda/z-ui/pull/1073))
+
+### Other
+
+- wip(win32): file dialogs and opens on Windows ([#1058](https://github.com/forinda/z-ui/pull/1058))
+
 ## [0.18.0] - 2026-12-29
 
 ### Added
@@ -864,7 +906,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/forinda/z-ui/releases/tag/v0.19.0
 [0.18.0]: https://github.com/forinda/z-ui/releases/tag/v0.18.0
 [0.17.1]: https://github.com/forinda/z-ui/releases/tag/v0.17.1
 [0.17.0]: https://github.com/forinda/z-ui/releases/tag/v0.17.0
