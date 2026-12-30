@@ -85,6 +85,23 @@ pub fn rasterDpi(printer_dpi: i32) i32 {
     return std.math.clamp(printer_dpi, 72, max_dpi);
 }
 
+/// The raster a page is drawn into: the physical page at one resolution both ways (the smaller axis'
+/// `rasterDpi`), so a printer with unequal resolutions still gets the page's own shape.
+pub fn rasterSize(c: Caps) struct { w: usize, h: usize } {
+    const dpi: i64 = rasterDpi(@min(c.dpi_x, c.dpi_y));
+    return .{
+        .w = @intCast(@max(1, @divTrunc(@as(i64, c.physical_w) * dpi, @max(1, c.dpi_x)))),
+        .h = @intCast(@max(1, @divTrunc(@as(i64, c.physical_h) * dpi, @max(1, c.dpi_y)))),
+    };
+}
+
+test "#1079 review: a printer of 360 by 180 dpi gets a raster of the page's shape" {
+    // 8 × 10 inches.
+    const s = rasterSize(.{ .dpi_x = 360, .dpi_y = 180, .physical_w = 2880, .physical_h = 1800, .offset_x = 0, .offset_y = 0, .printable_w = 2880, .printable_h = 1800 });
+    try std.testing.expectEqual(@as(usize, 1440), s.w);
+    try std.testing.expectEqual(@as(usize, 1800), s.h);
+}
+
 test "#1063: the page set up from the printer's pixels: A4 at 600 dpi, its margins, landscape turned back" {
     // A4 at 600 dpi: 4960 × 7016, the printable part 100 px in on each side.
     const c: Caps = .{ .dpi_x = 600, .dpi_y = 600, .physical_w = 4960, .physical_h = 7016, .offset_x = 100, .offset_y = 100, .printable_w = 4760, .printable_h = 6816 };
@@ -188,6 +205,7 @@ const PD_NOSELECTION = 0x4;
 const PD_NOPAGENUMS = 0x8;
 const PD_USEDEVMODECOPIESANDCOLLATE = 0x40000;
 const PD_NOCURRENTPAGE = 0x800000;
+const PD_HIDEPRINTTOFILE = 0x100000;
 const PD_RESULT_PRINT = 1;
 const PD_RESULT_APPLY = 2;
 const HORZRES = 8;
@@ -298,7 +316,8 @@ fn capsOf(dc: HDC) Caps {
 pub fn ask(gpa: std.mem.Allocator, parent: usize) Asked {
     var pd: PRINTDLGEXW = .{
         .hwndOwner = @ptrFromInt(parent),
-        .Flags = PD_RETURNDC | PD_NOSELECTION | PD_NOPAGENUMS | PD_NOCURRENTPAGE | PD_USEDEVMODECOPIESANDCOLLATE,
+        // ponytail: Print to File hidden: its file isn't asked for; zui's own Export as PDF covers it.
+        .Flags = PD_RETURNDC | PD_NOSELECTION | PD_NOPAGENUMS | PD_NOCURRENTPAGE | PD_USEDEVMODECOPIESANDCOLLATE | PD_HIDEPRINTTOFILE,
     };
     const hr = api.PrintDlgExW(&pd);
     defer {
@@ -371,8 +390,10 @@ fn printTo(gpa: std.mem.Allocator, chosen: *const Chosen, title: []const u8, byt
     title_w[n] = 0;
     const docinfo: DOCINFOW = .{ .lpszDocName = if (n > 0) title_w[0..n :0].ptr else null, .lpszOutput = output };
     if (api.StartDocW(dc, &docinfo) <= 0) return if (api.GetLastError() == ERROR_CANCELLED) .cancelled else .failed;
-    var ok = false;
-    defer _ = if (ok) api.EndDoc(dc) else api.AbortDoc(dc);
+    var ended = false;
+    defer if (!ended) {
+        _ = api.AbortDoc(dc);
+    };
     var r = Rasterizer.init(gpa, 1, 1) catch return .failed;
     defer r.deinit(gpa);
     var glyphs = GlyphCache.init(gpa, 8 << 20);
@@ -382,7 +403,8 @@ fn printTo(gpa: std.mem.Allocator, chosen: *const Chosen, title: []const u8, byt
         drawPage(gpa, &doc, i, dc, c, &r, &glyphs) catch return .failed;
         if (api.EndPage(dc) <= 0) return .failed;
     }
-    ok = true;
+    ended = true;
+    if (api.EndDoc(dc) <= 0) return if (api.GetLastError() == ERROR_CANCELLED) .cancelled else .failed;
     return .printed;
 }
 
@@ -391,9 +413,9 @@ fn printTo(gpa: std.mem.Allocator, chosen: *const Chosen, title: []const u8, byt
 fn drawPage(gpa: std.mem.Allocator, doc: *pdf.Document, i: usize, dc: HDC, c: Caps, r: *Rasterizer, glyphs: *GlyphCache) !void {
     var page = try doc.page(gpa, i);
     defer page.deinit();
-    const dpi = rasterDpi(c.dpi_x);
-    const w: usize = @intCast(@max(1, @divTrunc(@as(i64, c.physical_w) * dpi, c.dpi_x)));
-    const h: usize = @intCast(@max(1, @divTrunc(@as(i64, c.physical_h) * rasterDpi(c.dpi_y), c.dpi_y)));
+    const size = rasterSize(c);
+    const w = size.w;
+    const h = size.h;
     const rows = @min(band_rows, h);
     const px = try gpa.alloc(u32, w * rows);
     defer gpa.free(px);

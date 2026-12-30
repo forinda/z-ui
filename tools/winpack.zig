@@ -13,6 +13,7 @@
 // app asks for them.
 
 const std = @import("std");
+const log = std.log.scoped(.winpack);
 const zui = @import("zui");
 
 /// One file of a package, a `/`-separated path below its root.
@@ -307,7 +308,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (opt.get("msix")) |out| {
         const files = msixFiles(arena, app) catch |err| {
-            std.log.err("the MSIX layout: {t} (an app id of letters, digits, `.` and `-`, a publisher, a version, a PNG or SVG icon)", .{err});
+            log.err("the MSIX layout: {t} (an app id of letters, digits, `.` and `-`, a publisher, a version, a PNG or SVG icon)", .{err});
             return err;
         };
         var dir = try cwd.createDirPathOpen(io, out, .{});
@@ -320,7 +321,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage() error{Usage} {
-    std.log.err("usage: winpack --binary B --name N [--zip OUT] [--msix DIR --id ID --title T --publisher P --version V --icon I] [--publisher-name N] [--description D] [--licenses DIR]", .{});
+    log.err("usage: winpack --binary B --name N [--zip OUT] [--msix DIR --id ID --title T --publisher P --version V --icon I] [--publisher-name N] [--description D] [--licenses DIR]", .{});
     return error.Usage;
 }
 
