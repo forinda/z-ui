@@ -22,6 +22,7 @@ const test_video = @import("test_video.zig");
 const test_mp4 = @import("test_mp4.zig");
 const mkv = @import("mkv.zig");
 const mp4 = @import("mp4.zig");
+const subtitles_ = @import("subtitles.zig");
 const vp8 = @import("vp8.zig");
 
 const Image = png.Image;
@@ -231,6 +232,30 @@ pub const Video = struct {
     }
     pub fn packet(v: *const Video, i: usize) Packet {
         return v.packets[i];
+    }
+
+    /// #995: a text track's cues (a Matroska S_TEXT/UTF8, S_TEXT/WEBVTT or D_WEBVTT/SUBTITLES track), as
+    /// `subtitles.Track`; the caller's to free. `Unsupported` for any other track (MP4's text tracks too:
+    /// ponytail, tx3g and wvtt unread).
+    pub fn subtitles(v: *const Video, gpa: std.mem.Allocator, track: usize, limits: subtitles_.Limits) (Error || subtitles_.Error)!subtitles_.Track {
+        if (track >= v.tracks.len) return error.Unsupported;
+        const kind: subtitles_.PacketText = switch (v.tracks[track].codec) {
+            .text => .srt,
+            .webvtt => .webvtt,
+            else => return error.Unsupported,
+        };
+        const m = switch (v.container) {
+            .matroska => |m| m,
+            else => return error.Unsupported,
+        };
+        const number = m.tracks[track].number;
+        var list: std.ArrayList(subtitles_.Packet) = .empty;
+        defer list.deinit(gpa);
+        for (m.packets) |pk| if (pk.track == number) {
+            if (list.items.len >= limits.max_cues) return error.TooLarge;
+            try list.append(gpa, .{ .pts_ns = pk.pts_ns, .duration_ns = pk.duration_ns, .data = pk.data });
+        };
+        return subtitles_.fromPackets(gpa, list.items, kind, limits);
     }
 
     /// The keyframe a seek to `t_ns` starts decoding from: the last at or before it, else the first.
@@ -1033,5 +1058,25 @@ test "#983: an MP4's tracks named; a VP8 track in MP4 plays as its WebM does; H.
     var t: i64 = 0;
     while (t < webm.duration_ns) : (t += 20 * std.time.ns_per_ms) {
         try testing.expectEqualSlices(u32, a.update(t).image.pixels, b.update(t).image.pixels);
+    }
+}
+
+test "#995: a Matroska text track's cues through the video; other tracks Unsupported" {
+    const gpa = testing.allocator;
+    inline for (.{ .{ "srt.mkv", "Hello <i>there</i>" }, .{ "vtt.webm", "Hello" } }) |c| {
+        var v = try Video.open(gpa, @embedFile("testdata/mkv/" ++ c[0]), .{});
+        defer v.deinit();
+        const text_track = for (v.tracks, 0..) |t, i| {
+            if (t.kind == .subtitle) break i;
+        } else unreachable;
+        var t = try v.subtitles(gpa, text_track, .{});
+        defer t.deinit();
+        try testing.expectEqual(2, t.cues.len);
+        try testing.expectEqualStrings(c[1], t.cues[0].text);
+        try testing.expectEqual(100 * std.time.ns_per_ms, t.cues[0].start_ns);
+        try testing.expectEqual(500 * std.time.ns_per_ms, t.cues[0].end_ns);
+        try testing.expectError(error.Unsupported, v.subtitles(gpa, v.video_track, .{}));
+        try testing.expectError(error.Unsupported, v.subtitles(gpa, 99, .{}));
+        try testing.expectError(error.TooLarge, v.subtitles(gpa, text_track, .{ .max_cues = 1 }));
     }
 }

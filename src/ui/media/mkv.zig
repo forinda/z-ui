@@ -60,6 +60,8 @@ pub const Packet = struct {
     keyframe: bool,
     /// The frame's bytes (borrowed).
     data: []const u8,
+    /// #995: how long it lasts, ns, when its BlockGroup says (BlockDuration): a subtitle's.
+    duration_ns: ?i64 = null,
 };
 
 pub const Demuxed = struct {
@@ -109,6 +111,7 @@ const id = struct {
     const block_group = 0xA0;
     const block = 0xA1;
     const reference_block = 0xFB;
+    const block_duration = 0x9B;
     const cues = 0x1C53BB6B;
     const seek_head = 0x114D9B74;
     const chapters = 0x1043A770;
@@ -376,17 +379,25 @@ const Parser = struct {
         var r: Reader = .{ .bytes = p.bytes, .at = e.start };
         var body: ?[]const u8 = null;
         var referenced = false;
+        var ticks: ?u64 = null;
         while (r.at < e.end) {
             const c = try r.element(e.end);
             switch (c.id) {
                 id.block => body = p.bytes[c.start..c.end],
                 id.reference_block => referenced = true,
+                id.block_duration => ticks = try uint(p.bytes[c.start..c.end]),
                 else => {},
             }
             r.at = c.end;
         }
+        const first = p.packets.items.len;
         // A Block's keyframe: no ReferenceBlock in its group.
         try p.block(body orelse return error.Malformed, ts, !referenced);
+        // Its duration (in the scale), past an i64 of ns none.
+        if (ticks) |d| {
+            const ns = std.math.cast(i64, std.math.mul(u128, d, p.scale) catch return) orelse return;
+            for (p.packets.items[first..]) |*pk| pk.duration_ns = ns;
+        }
     }
 
     /// A block's frames as packets; `keyframe` a BlockGroup's (null: the SimpleBlock's flag).
@@ -739,4 +750,24 @@ test "#984 review: a lace of one frame, a timestamp and scale past what nanoseco
     try el(gpa, &file, id.ebml, &.{ 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm' });
     try el(gpa, &file, id.segment, seg.items);
     try testing.expectError(error.Malformed, parse(gpa, file.items, .{}));
+}
+
+test "#995: a text track's packets carry their BlockDuration; others none" {
+    inline for (.{ "srt.mkv", "vtt.webm" }) |name| {
+        var d = try parse(testing.allocator, @embedFile("testdata/mkv/" ++ name), .{});
+        defer d.deinit(testing.allocator);
+        var texts: usize = 0;
+        for (d.packets) |pk| {
+            if (d.track(pk.track).?.kind == .subtitle) {
+                texts += 1;
+                try testing.expect(pk.duration_ns != null);
+            }
+        }
+        try testing.expectEqual(2, texts);
+        const first = for (d.packets) |pk| {
+            if (d.track(pk.track).?.kind == .subtitle) break pk;
+        } else unreachable;
+        try testing.expectEqual(@as(?i64, 400 * std.time.ns_per_ms), first.duration_ns);
+        try testing.expectEqual(@as(i64, 100 * std.time.ns_per_ms), first.pts_ns);
+    }
 }

@@ -179,6 +179,9 @@ pub const EllipseOptions = @import("ellipse.zig").Options;
 pub const dropZone = @import("drop_zone.zig").dropZone;
 pub const DropZoneOptions = @import("drop_zone.zig").Options;
 pub const DropZoneResult = @import("drop_zone.zig").Result;
+/// #995: the cues of a subtitle track showing at a time, over a video.
+pub const captions = @import("captions.zig").captions;
+pub const CaptionsOptions = @import("captions.zig").Options;
 pub const focusEdge = @import("common.zig").focusEdge;
 pub const focusOutline = @import("common.zig").focusOutline;
 pub const focusEdgeWith = @import("common.zig").focusEdgeWith;
