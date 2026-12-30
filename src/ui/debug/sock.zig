@@ -610,6 +610,7 @@ test "#467: a socket left by a crash (nobody listening) is replaced" {
 }
 
 test "#1067: a tool's client connects, writes and reads its answer to a deadline; one past it TimedOut, none listening gone" {
+    if (builtin.os.tag != .linux and !windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [max_path + 1]u8 = undefined;

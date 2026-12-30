@@ -15,9 +15,9 @@
 //! https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew,
 //! https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shopenfolderandselectitems
 //!
-//! ponytail: MIME-only filters left out (Windows filters by pattern); no notifications, tray, printing or
-//! colour picking here yet (#1061, #1063: `NoPortal`); the keyring, keeping awake and global shortcuts are
-//! `services.zig`'s (#1062); a dialog's thread is never joined.
+//! ponytail: MIME-only filters left out (Windows filters by pattern); no printing or
+//! colour picking here yet (#1063: `NoPortal`); the keyring, keeping awake and global shortcuts are
+//! `services.zig`'s (#1062), the tray and balloons `tray.zig`'s (#1061); a dialog's thread is never joined.
 
 const std = @import("std");
 const Waker = @import("../../core/wake.zig");
@@ -33,6 +33,7 @@ const tray_ = @import("../../core/tray.zig");
 const dialog = @import("dialog.zig");
 const instance = @import("instance.zig");
 const services = @import("services.zig");
+const tray_win = @import("tray.zig");
 const Inhibit = @import("../portal/inhibit.zig").Inhibit;
 
 const log = std.log.scoped(.win32);
@@ -60,13 +61,8 @@ printed: std.ArrayList(print_portal.Printed) = .empty,
 shortcuts: services.Hotkeys,
 /// #1062: what the frame's thread last told Windows it holds off (`keepAwake`).
 awake: u32 = 0,
-tray: struct {
-    events: std.ArrayList(tray_.Event) = .empty,
-    pub fn clearEvents(_: *@This()) void {}
-    pub fn shown(_: *const @This()) bool {
-        return false;
-    }
-} = .{},
+/// #1061: the tray icon and balloons.
+tray: tray_win.Tray,
 /// #1062: Credential Manager.
 keyring: services.Keyring,
 
@@ -150,13 +146,15 @@ pub fn open(gpa: std.mem.Allocator, waker: *Waker) error{OutOfMemory}!Desktop {
 pub fn openWith(gpa: std.mem.Allocator, shared_gpa: std.mem.Allocator, waker: *Waker) error{OutOfMemory}!Desktop {
     const s = try shared_gpa.create(Shared);
     s.* = .{ .gpa = shared_gpa, .waker = waker };
-    return .{ .gpa = gpa, .shared = s, .shortcuts = .{ .gpa = gpa }, .keyring = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .shared = s, .shortcuts = .{ .gpa = gpa }, .keyring = .{ .gpa = gpa }, .tray = .{ .gpa = gpa } };
 }
 
 /// Lets go of everything: the server stopped, answers not taken freed; dialogs still open answer nobody.
 pub fn deinit(d: *Desktop) void {
     if (d.server) |s| s.stop();
     d.keyring.deinit();
+    d.tray.deinit();
+    d.actions.deinit(d.gpa);
     d.shortcuts.deinit();
     services.keepAwake(&d.awake, .{}); // let go
     d.clearActivations();
@@ -192,6 +190,7 @@ pub fn poll(d: *Desktop, _: *settings.System) error{OutOfMemory}!bool {
     };
     s.done.clearRetainingCapacity();
     _ = try d.shortcuts.take();
+    try d.tray.pull(&d.actions, d.gpa);
     if (d.server) |srv| {
         const got = try srv.take(d.gpa);
         defer {
@@ -323,13 +322,18 @@ pub fn wantsWrite(_: *const Desktop) bool {
 pub fn shortcutsWaitMs(_: *const Desktop) ?i32 {
     return null;
 }
-/// No notifications on Windows yet (#1061): `NoPortal`.
-pub fn notify(_: *Desktop, _: notification.Notification) notification.Error!void {
-    return error.NoPortal;
+/// #1061: a balloon on the tray icon (`tray.zig`); a click on it the notification's `default_action`.
+pub fn notify(d: *Desktop, n: notification.Notification) notification.Error!void {
+    return d.tray.notify(n);
 }
-/// No notifications on Windows yet (#1061): `NoPortal`.
-pub fn withdraw(_: *Desktop, _: []const u8) notification.Error!void {
-    return error.NoPortal;
+/// #1061: the balloon of `id` taken away, if it shows.
+pub fn withdraw(d: *Desktop, which: []const u8) notification.Error!void {
+    d.tray.withdraw(which);
+}
+
+/// #1061: the tray icon `item` (null: none), on the frame's thread.
+pub fn setTray(d: *Desktop, item: ?@import("../portal/tray.zig").Item) error{OutOfMemory}!void {
+    try d.tray.set(item);
 }
 /// #1062: a secret kept in Credential Manager (`services.Keyring`), answered in the next frame's `secrets`.
 pub fn storeSecret(d: *Desktop, key: secrets.Key, secret: []const u8, label: []const u8) secrets.StartError!u32 {

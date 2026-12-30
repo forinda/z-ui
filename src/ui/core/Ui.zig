@@ -3721,7 +3721,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     ui.awake_reason = f.awake_reason;
     try ui.syncAwake();
     // The tray shows what the main window's frames ask (`Frame.tray`).
-    if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) {
+    if (builtin.os.tag == .linux or builtin.os.tag == .windows) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) {
         try ui.syncTray(d, &f);
     };
     if (builtin.os.tag == .linux or builtin.os.tag == .windows) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) try syncShortcuts(d, &f);

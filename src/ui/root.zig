@@ -545,6 +545,7 @@ test {
     _ = @import("platform/win32/dragdrop.zig");
     _ = @import("platform/win32/instance.zig");
     _ = @import("platform/win32/services.zig");
+    _ = @import("platform/win32/tray.zig");
     if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/Desktop.zig");
     if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/ole.zig");
     _ = @import("platform/x11/auth.zig");
