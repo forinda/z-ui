@@ -165,20 +165,20 @@ const FragmentVt = extern struct {
     QueryInterface: *const fn (*IFragment, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
     AddRef: *const fn (*IFragment) callconv(.winapi) u32,
     Release: *const fn (*IFragment) callconv(.winapi) u32,
-    Navigate: *const fn (*IFragment, i32, *?*anyopaque) callconv(.winapi) HRESULT,
+    Navigate: *const fn (*IFragment, i32, *?*IFragment) callconv(.winapi) HRESULT,
     GetRuntimeId: *const fn (*IFragment, *?*SAFEARRAY) callconv(.winapi) HRESULT,
     get_BoundingRectangle: *const fn (*IFragment, *UiaRect) callconv(.winapi) HRESULT,
     GetEmbeddedFragmentRoots: *const fn (*IFragment, *?*SAFEARRAY) callconv(.winapi) HRESULT,
     SetFocus: *const fn (*IFragment) callconv(.winapi) HRESULT,
-    get_FragmentRoot: *const fn (*IFragment, *?*anyopaque) callconv(.winapi) HRESULT,
+    get_FragmentRoot: *const fn (*IFragment, *?*IRoot) callconv(.winapi) HRESULT,
 };
 const IRoot = Iface(RootVt);
 const RootVt = extern struct {
     QueryInterface: *const fn (*IRoot, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
     AddRef: *const fn (*IRoot) callconv(.winapi) u32,
     Release: *const fn (*IRoot) callconv(.winapi) u32,
-    ElementProviderFromPoint: *const fn (*IRoot, f64, f64, *?*anyopaque) callconv(.winapi) HRESULT,
-    GetFocus: *const fn (*IRoot, *?*anyopaque) callconv(.winapi) HRESULT,
+    ElementProviderFromPoint: *const fn (*IRoot, f64, f64, *?*IFragment) callconv(.winapi) HRESULT,
+    GetFocus: *const fn (*IRoot, *?*IFragment) callconv(.winapi) HRESULT,
 };
 const IInvoke = Iface(InvokeVt);
 const InvokeVt = extern struct {
@@ -451,14 +451,14 @@ const fragment_vt: FragmentVt = blk: {
 
 /// `out` the element for node `i` (null: none) as the `IRawElementProviderFragment` Navigate,
 /// ElementProviderFromPoint and GetFocus return (review of #331), one reference the caller's.
-fn give(p: *Provider, i: ?u32, out: *?*anyopaque) HRESULT {
+fn give(p: *Provider, i: ?u32, out: *?*IFragment) HRESULT {
     const at = i orelse return S_OK;
     const e = p.elementFor(p.snap.keys[at]) catch return E_OUTOFMEMORY;
     out.* = &e.fragment;
     return S_OK;
 }
 
-fn fragmentNavigate(s: *IFragment, dir: i32, out: *?*anyopaque) callconv(.winapi) HRESULT {
+fn fragmentNavigate(s: *IFragment, dir: i32, out: *?*IFragment) callconv(.winapi) HRESULT {
     out.* = null;
     const e = ofFragment(s);
     const p, const at = e.live() catch return UIA_E_ELEMENTNOTAVAILABLE;
@@ -526,7 +526,7 @@ fn fragmentFocus(s: *IFragment) callconv(.winapi) HRESULT {
     return p.ask(.{ .focus = n.id });
 }
 
-fn fragmentRoot(s: *IFragment, out: *?*anyopaque) callconv(.winapi) HRESULT {
+fn fragmentRoot(s: *IFragment, out: *?*IRoot) callconv(.winapi) HRESULT {
     out.* = null;
     const e = ofFragment(s);
     const p, _ = e.live() catch return UIA_E_ELEMENTNOTAVAILABLE;
@@ -540,7 +540,7 @@ const root_vt: RootVt = blk: {
     break :blk .{ .QueryInterface = u.qi, .AddRef = u.add, .Release = u.rel, .ElementProviderFromPoint = rootAt, .GetFocus = rootFocus };
 };
 
-fn rootAt(s: *IRoot, x: f64, y: f64, out: *?*anyopaque) callconv(.winapi) HRESULT {
+fn rootAt(s: *IRoot, x: f64, y: f64, out: *?*IFragment) callconv(.winapi) HRESULT {
     out.* = null;
     const p, _ = ofRoot(s).live() catch return UIA_E_ELEMENTNOTAVAILABLE;
     var o: w32.POINT = .{};
@@ -549,7 +549,7 @@ fn rootAt(s: *IRoot, x: f64, y: f64, out: *?*anyopaque) callconv(.winapi) HRESUL
     return give(p, p.snap.at(@floatCast(x - @as(f64, @floatFromInt(o.x))), @floatCast(y - @as(f64, @floatFromInt(o.y)))), out);
 }
 
-fn rootFocus(s: *IRoot, out: *?*anyopaque) callconv(.winapi) HRESULT {
+fn rootFocus(s: *IRoot, out: *?*IFragment) callconv(.winapi) HRESULT {
     out.* = null;
     const p, _ = ofRoot(s).live() catch return UIA_E_ELEMENTNOTAVAILABLE;
     return give(p, if (p.active) p.snap.focused() else null, out);
@@ -1317,6 +1317,15 @@ pub const Provider = struct {
     }
 };
 
+/// Test-only: the simple interface of a fragment Navigate or GetFocus gave, through its QueryInterface (as a
+/// client asks), the fragment's own reference let go.
+fn simpleOf(f: *IFragment) !*ISimple {
+    var s: ?*anyopaque = null;
+    try std.testing.expectEqual(S_OK, f.vt.QueryInterface(f, &iid_simple, &s));
+    _ = f.vt.Release(f);
+    return @ptrCast(@alignCast(s.?));
+}
+
 test "#331: elements answer from the tree, navigate it, and their patterns' requests queue (Windows)" {
     const builtin = @import("builtin");
     if (builtin.os.tag != .windows) return error.SkipZigTest;
@@ -1331,19 +1340,18 @@ test "#331: elements answer from the tree, navigate it, and their patterns' requ
     // Elements live past the provider in COM's hands; freeing them is the test's.
     defer p.close();
     p.update(&nodes, "Test");
-    var out: ?*anyopaque = null;
+    var out: ?*IFragment = null;
     try std.testing.expectEqual(S_OK, p.root.fragment.vt.Navigate(&p.root.fragment, 3, &out));
     // Review of #331: Navigate gives the fragment interface, whose vtable is the fragment's.
-    const main_fragment: *IFragment = @ptrCast(@alignCast(out.?));
-    try std.testing.expectEqual(&fragment_vt, main_fragment.vt);
-    const main = &ofFragment(main_fragment).simple;
+    try std.testing.expectEqual(&fragment_vt, out.?.vt);
+    const main = try simpleOf(out.?);
     defer _ = main.vt.Release(main);
     var v: VARIANT = .{};
     try std.testing.expectEqual(S_OK, main.vt.GetPropertyValue(main, prop_control_type, &v));
     try std.testing.expectEqual(@as(i32, 50026), v.v.i);
     const me = ofSimple(main);
     try std.testing.expectEqual(S_OK, me.fragment.vt.Navigate(&me.fragment, 3, &out));
-    const ok = &ofFragment(@ptrCast(@alignCast(out.?))).simple;
+    const ok = try simpleOf(out.?);
     defer _ = ok.vt.Release(ok);
     try std.testing.expectEqual(S_OK, ok.vt.GetPropertyValue(ok, prop_name, &v));
     try std.testing.expectEqual(VT_BSTR, v.vt);
@@ -1359,10 +1367,11 @@ test "#331: elements answer from the tree, navigate it, and their patterns' requ
     try std.testing.expectEqual(@as(?*anyopaque, null), pat);
     const ue = ofSimple(ok);
     try std.testing.expectEqual(S_OK, ue.fragment.vt.Navigate(&ue.fragment, 1, &out));
-    const slider = &ofFragment(@ptrCast(@alignCast(out.?))).simple;
+    const slider = try simpleOf(out.?);
     // Its fragment root is the root's FragmentRoot interface.
-    try std.testing.expectEqual(S_OK, ue.fragment.vt.get_FragmentRoot(&ue.fragment, &out));
-    try std.testing.expectEqual(@as(?*anyopaque, &p.root.root), out);
+    var root_out: ?*IRoot = null;
+    try std.testing.expectEqual(S_OK, ue.fragment.vt.get_FragmentRoot(&ue.fragment, &root_out));
+    try std.testing.expectEqual(@as(?*IRoot, &p.root.root), root_out);
     _ = p.root.release();
     // A focused node, its window in the background: no keyboard focus (review of #331).
     nodes[1].state.focused = true;
@@ -1371,7 +1380,7 @@ test "#331: elements answer from the tree, navigate it, and their patterns' requ
     try std.testing.expectEqual(S_OK, ok.vt.GetPropertyValue(ok, prop_has_focus, &v));
     try std.testing.expectEqual(@as(i16, 0), v.v.b);
     try std.testing.expectEqual(S_OK, p.root.root.vt.GetFocus(&p.root.root, &out));
-    try std.testing.expectEqual(@as(?*anyopaque, null), out);
+    try std.testing.expectEqual(@as(?*IFragment, null), out);
     // Its frames meanwhile tell no focus; back in front, the same widget's focus is told again.
     p.update(&nodes, "Test");
     try std.testing.expectEqual(@as(u64, 0), p.focus_key);
