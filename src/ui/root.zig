@@ -313,6 +313,8 @@ pub const media = struct {
     pub const mp4 = @import("media/mp4.zig");
     /// #995: WebVTT, SubRip and Matroska text tracks.
     pub const subtitles = @import("media/subtitles.zig");
+    /// #990: the Ogg container: its streams' packets, Opus, Vorbis, FLAC and Theora headers.
+    pub const ogg = @import("media/ogg.zig");
     /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
     pub const vp8 = @import("media/vp8.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
@@ -647,6 +649,7 @@ test {
     _ = @import("media/isobmff.zig");
     _ = @import("media/mp4.zig");
     _ = @import("media/subtitles.zig");
+    _ = @import("media/ogg.zig");
     _ = @import("media/xml.zig");
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");
