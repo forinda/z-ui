@@ -3644,6 +3644,21 @@ test "live: a GET over TLS with the system's certificates, and one the store ref
     try testing.expect(got[0].id != got[1].id);
 }
 
+test "live: #1065: public_only over TLS, the certificates read first and the host named to the server (ZUI_NET_LIVE=1)" {
+    if (!(testing.environ.contains(testing.allocator, "ZUI_NET_LIVE") catch false)) return error.SkipZigTest;
+    var net: Net = .init(testing.allocator);
+    defer net.deinit();
+    net.io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    _ = try net.fetch(.{ .url = "https://example.com/", .public_only = true }, 0);
+    const got = try waitAnswersFor(&net, arena.allocator(), 1, 60_000);
+    if (got[0].result) |r| {
+        std.debug.print("\nnet live public_only: {d} {s}, {d} bytes\n", .{ r.status, r.url, r.body.len });
+    } else |err| std.debug.print("\nnet live public_only: {t}\n", .{err});
+    try testing.expectEqual(200, (try got[0].result).status);
+}
+
 test "review: chunk sizes a server makes up are refused, never a panic" {
     var t: TestCase = try .init();
     defer t.deinit();
