@@ -1,34 +1,35 @@
 // SPDX-License-Identifier: MIT
 
-//! WebP lossy decoding: a 'VP8 ' chunk's key frame to RGB pixels.
+//! VP8: WebP's lossy key frames and a VP8 video's frames, to YUV planes and RGB pixels.
 //!
-//! Spec: RFC 6386, "VP8 Data Format and Decoding Guide" (key frames
-//! only: WebP holds one; its reference decoder, §20, settles the exact
-//! arithmetic); the conversion to RGB is libwebp's, what browsers show.
+//! Spec: RFC 6386, "VP8 Data Format and Decoding Guide" (its reference decoder, §20, settles the exact
+//! arithmetic); WebP's conversion to RGB is libwebp's, what browsers show.
 //! https://www.rfc-editor.org/rfc/rfc6386
 //!
-//! A key frame is a 10-byte header (frame tag, start code, size), a
-//! first partition read with a boolean (arithmetic) decoder: the frame
-//! header (segments, loop filter, quantizers, token probability updates)
-//! and each macroblock's segment, skip flag and intra modes (a 16×16
-//! luma mode or sixteen 4×4 ones, a chroma mode); then 1 to 8 token
-//! partitions, one per macroblock row in turn, of DCT coefficients
-//! (a tree of tokens with contexts from the blocks above and left, the
-//! luma DCs of a 16×16 macroblock in their own block through a
-//! Walsh-Hadamard transform). Each block is predicted from the pixels
-//! above and left, its inverse DCT added; then the whole frame goes
-//! through the loop filter, edge by edge in macroblock order. The YUV
-//! 4:2:0 result is made RGB with libwebp's "fancy" chroma upsampling and
-//! its integer BT.601 conversion.
+//! A frame is a frame tag (a key frame's followed by a start code and its size), a first partition read
+//! with a boolean (arithmetic) decoder: the frame header (segments, loop filter, quantizers, which
+//! reference frames it updates, probability updates) and each macroblock's segment, skip flag and modes;
+//! then 1 to 8 token partitions, one per macroblock row in turn, of DCT coefficients (a tree of tokens
+//! with contexts from the blocks above and left, the luma DCs of most macroblocks in their own block
+//! through a Walsh-Hadamard transform). A key frame's macroblocks are predicted from the pixels above and
+//! left (a 16×16 luma mode or sixteen 4×4 ones, a chroma mode); an inter frame's mostly from one of three
+//! reference frames, the last, golden and altref, moved by motion vectors (`vp8_inter.zig`). Each
+//! block's inverse DCT is added; then the whole frame goes through the loop filter, edge by edge in
+//! macroblock order, and becomes the references the header says. The probabilities a frame updates are
+//! kept for the next unless it says otherwise; a key frame starts them over. The YUV 4:2:0 result is
+//! made RGB with libwebp's "fancy" chroma upsampling and its integer BT.601 conversion.
 //!
-//! Untrusted input: partition sizes are checked against the data; the
-//! boolean decoder reads zeros past its end (as the spec's does), so a
-//! short stream decodes to something, never out of bounds. The size is
-//! capped before memory is taken.
-// ponytail: inter frames aren't decoded (WebP has none); no dithering.
+//! `Decoder` keeps what a video's frames share; WebP decodes one key frame with libwebp's stricter
+//! rules (`Decoder.webp`).
+//!
+//! Untrusted input: partition sizes are checked against the data; the boolean decoder reads zeros past
+//! its end (as the spec's does), so a short stream decodes to something, never out of bounds; motion
+//! vectors read only inside their reference frame. The size is capped before memory is taken.
+// ponytail: no dithering; a frame that fails leaves no reference frames until the next key frame.
 
 const std = @import("std");
 const tables = @import("vp8_tables.zig");
+const inter = @import("vp8_inter.zig");
 
 /// Why a VP8 frame couldn't be decoded.
 pub const Error = error{
@@ -92,7 +93,7 @@ pub const Yuv = struct {
 };
 
 /// The boolean entropy decoder (RFC 6386 §7, §20.2).
-const Bools = struct {
+pub const Bools = struct {
     data: []const u8,
     pos: usize = 0,
     value: u32 = 0,
@@ -102,7 +103,7 @@ const Bools = struct {
     /// so the second is where libwebp's reader sets `eof_`.
     missed: u2 = 0,
 
-    fn init(data: []const u8) Bools {
+    pub fn init(data: []const u8) Bools {
         var b: Bools = .{ .data = data };
         for (0..2) |_| b.load();
         return b;
@@ -123,7 +124,7 @@ const Bools = struct {
         return b.missed >= 2;
     }
 
-    fn get(b: *Bools, prob: u8) bool {
+    pub fn get(b: *Bools, prob: u8) bool {
         const split = 1 + (((b.range - 1) * prob) >> 8);
         const big = split << 8;
         var one = false;
@@ -164,7 +165,7 @@ const Bools = struct {
         return if (b.get(128)) -z else z;
     }
 
-    fn tree(b: *Bools, t: []const i8, probs: []const u8) u8 {
+    pub fn tree(b: *Bools, t: []const i8, probs: []const u8) u8 {
         var i: i8 = 0;
         while (true) {
             i = t[@as(usize, @intCast(i)) + @intFromBool(b.get(probs[@as(usize, @intCast(i)) >> 1]))];
@@ -214,6 +215,8 @@ fn impliedBmode(ymode: u8) u8 {
 /// What the loop filter needs of a macroblock.
 const Filter = struct { level: u8, interior: u8, hev: u8, inner: bool };
 
+/// The frame header's segment and loop filter fields; a key frame starts them over, an inter frame keeps
+/// those it doesn't update.
 const Header = struct {
     segmentation: bool = false,
     update_map: bool = false,
@@ -230,6 +233,15 @@ const Header = struct {
     skip_prob: ?u8 = null,
 };
 
+/// Token, vector and mode probabilities: what a frame's header updates and the next frames keep, unless
+/// it says not to; a key frame starts them over.
+const Probs = struct {
+    coeff: [4][8][3][11]u8 = tables.default_coeff_probs,
+    mv: [2][19]u8 = inter.default_mv_probs,
+    ymode: [4]u8 = inter.default_ymode_probs,
+    uvmode: [3]u8 = inter.default_uvmode_probs,
+};
+
 /// Dequantization factors of one segment: [Y, Y2, UV][DC, AC].
 const Quant = [3][2]i32;
 
@@ -237,22 +249,36 @@ fn clampQ(q: i32) usize {
     return @intCast(std.math.clamp(q, 0, 127));
 }
 
-/// The frame header after the frame tag (§9.2 to §9.11, §19.2): what
-/// decoding the macroblocks needs.
+/// The frame header's fields for this frame alone (§9.2 to §9.11, §19.2).
 const FrameHeader = struct {
-    hdr: Header,
     parts_n: usize,
     q_index: i32,
     /// Y1 DC, Y2 DC, Y2 AC, UV DC, UV AC.
     q_deltas: [5]i32,
+    refresh_golden: bool = true,
+    refresh_alt: bool = true,
+    /// 1: the last frame, 2: altref (for golden) or golden (for altref); 0 and 3 nothing.
+    copy_golden: u2 = 0,
+    copy_alt: u2 = 0,
+    /// Per reference frame (intra, last, golden, altref).
+    sign_bias: [4]bool = @splat(false),
+    refresh_last: bool = true,
+    /// The probabilities to go back to after this frame, when it doesn't keep its own.
+    saved: ?Probs = null,
+    prob_intra: u8 = 0,
+    prob_last: u8 = 0,
+    prob_gf: u8 = 0,
 };
 
-/// Reads the frame header from the first partition, and the token
-/// probabilities into `probs`.
-fn readHeader(bd: *Bools, probs: *[4][8][3][11]u8) FrameHeader {
-    var hdr: Header = .{};
-    _ = bd.uint(2); // color space and clamping: both ignored, as libwebp does
+/// Reads the frame header from the first partition into `hdr` and `probs` (§19.2, §20.4's decode_frame).
+fn readHeader(bd: *Bools, hdr: *Header, probs: *Probs, key: bool) FrameHeader {
+    if (key) {
+        hdr.* = .{};
+        probs.* = .{};
+        _ = bd.uint(2); // color space and clamping: both ignored, as libwebp does
+    }
     hdr.segmentation = bd.get(128);
+    hdr.update_map = false;
     if (hdr.segmentation) {
         hdr.update_map = bd.get(128);
         if (bd.get(128)) {
@@ -272,22 +298,46 @@ fn readHeader(bd: *Bools, probs: *[4][8][3][11]u8) FrameHeader {
         for (&hdr.ref_delta) |*d| d.* = bd.maybeInt(6);
         for (&hdr.mode_delta) |*d| d.* = bd.maybeInt(6);
     }
-    const parts_n = @as(usize, 1) << @intCast(bd.uint(2));
-    const q_index: i32 = @intCast(bd.uint(7));
-    var d: [5]i32 = undefined;
-    for (&d) |*x| x.* = bd.maybeInt(4);
-    _ = bd.get(128); // refresh_entropy_probs: one frame, nothing to keep
-    probs.* = tables.default_coeff_probs;
-    for (probs, 0..) |*t, i| for (t, 0..) |*b, j| for (b, 0..) |*c, k| for (c, 0..) |*p, l| {
+    var fh: FrameHeader = .{ .parts_n = @as(usize, 1) << @intCast(bd.uint(2)), .q_index = @intCast(bd.uint(7)), .q_deltas = undefined };
+    for (&fh.q_deltas) |*x| x.* = bd.maybeInt(4);
+    if (!key) {
+        fh.refresh_golden = bd.get(128);
+        fh.refresh_alt = bd.get(128);
+        if (!fh.refresh_golden) fh.copy_golden = @intCast(bd.uint(2));
+        if (!fh.refresh_alt) fh.copy_alt = @intCast(bd.uint(2));
+        fh.sign_bias[2] = bd.get(128);
+        fh.sign_bias[3] = bd.get(128);
+    }
+    const refresh_entropy = bd.get(128);
+    if (!key) fh.refresh_last = bd.get(128);
+    if (!refresh_entropy) fh.saved = probs.*;
+    for (&probs.coeff, 0..) |*t, i| for (t, 0..) |*b, j| for (b, 0..) |*c, k| for (c, 0..) |*p, l| {
         if (bd.get(tables.coeff_update_probs[i][j][k][l])) p.* = @intCast(bd.uint(8));
     };
-    if (bd.get(128)) hdr.skip_prob = @intCast(bd.uint(8));
-    return .{ .hdr = hdr, .parts_n = parts_n, .q_index = q_index, .q_deltas = d };
+    hdr.skip_prob = if (bd.get(128)) @intCast(bd.uint(8)) else null;
+    if (!key) {
+        fh.prob_intra = @intCast(bd.uint(8));
+        fh.prob_last = @intCast(bd.uint(8));
+        fh.prob_gf = @intCast(bd.uint(8));
+        if (bd.get(128)) for (&probs.ymode) |*p| {
+            p.* = @intCast(bd.uint(8));
+        };
+        if (bd.get(128)) for (&probs.uvmode) |*p| {
+            p.* = @intCast(bd.uint(8));
+        };
+        for (&probs.mv, inter.mv_update_probs) |*c, u| for (c, u) |*p, up| {
+            if (bd.get(up)) {
+                const x = bd.uint(7);
+                p.* = if (x != 0) @intCast(x << 1) else 1;
+            }
+        };
+    }
+    return fh;
 }
 
-/// The token partitions after the first (§9.5): their sizes, three bytes
-/// each but the last's, then their data, each within the bytes.
-fn partitions(rest: []const u8, n: usize, parts: *[8]Bools) Error!void {
+/// The token partitions after the first (§9.5): their sizes, three bytes each but the last's, then their
+/// data, each within the bytes. `strict`: the last holds something (libwebp's ParsePartitions).
+fn partitions(rest: []const u8, n: usize, parts: *[8]Bools, strict: bool) Error!void {
     if (rest.len < 3 * (n - 1)) return error.Malformed;
     var at: usize = 3 * (n - 1);
     for (0..n) |i| {
@@ -296,15 +346,13 @@ fn partitions(rest: []const u8, n: usize, parts: *[8]Bools) Error!void {
         else
             rest.len - at;
         if (len > rest.len - at) return error.Malformed;
-        // libwebp's ParsePartitions: the last holds something.
-        if (i == n - 1 and len == 0) return error.Malformed;
+        if (strict and i == n - 1 and len == 0) return error.Malformed;
         parts[i] = Bools.init(rest[at..][0..len]);
         at += len;
     }
 }
 
-/// Each segment's dequantization factors (§9.6, §14.1, §20.4's
-/// dequant_init).
+/// Each segment's dequantization factors (§9.6, §14.1, §20.4's dequant_init).
 fn quantsOf(hdr: *const Header, q_index: i32, d: [5]i32) [4]Quant {
     var quants: [4]Quant = undefined;
     for (&quants, 0..) |*qf, s| {
@@ -317,35 +365,20 @@ fn quantsOf(hdr: *const Header, q_index: i32, d: [5]i32) [4]Quant {
     return quants;
 }
 
-/// Decodes a key frame to its planes; the caller frees them with
-/// `Yuv.deinit`.
+/// Decodes a WebP's key frame to its planes; the caller frees them with `Yuv.deinit`.
 pub fn decodeYuv(gpa: std.mem.Allocator, data: []const u8, max_pixels: u64) Error!Yuv {
-    const wh = try size(data);
-    const w = wh[0];
-    const h = wh[1];
-    if (@as(u64, w) * h > max_pixels) return error.TooLarge;
-    const tag = @as(u32, data[0]) | @as(u32, data[1]) << 8 | @as(u32, data[2]) << 16;
-    if (tag >> 1 & 7 > 3) return error.Malformed;
-    if (tag >> 4 & 1 == 0) return error.Unsupported;
-    const part0_len = tag >> 5;
-    if (part0_len > data.len - 10) return error.Malformed;
-    var bd = Bools.init(data[10..][0..part0_len]);
-    var probs: [4][8][3][11]u8 = undefined;
-    const fh = readHeader(&bd, &probs);
-    if (bd.eof()) return error.Malformed;
-    const hdr = fh.hdr;
-    const parts_n = fh.parts_n;
-    var parts: [8]Bools = undefined;
-    try partitions(data[10 + part0_len ..], parts_n, &parts);
-    const quants = quantsOf(&hdr, fh.q_index, fh.q_deltas);
+    var d: Decoder = .{ .gpa = gpa, .max_pixels = max_pixels, .webp = true };
+    defer d.deinit();
+    _ = try d.decodeFrame(data);
+    const i = d.refs[1];
+    const yuv = d.frames[i].?;
+    d.frames[i] = null;
+    return yuv;
+}
 
-    // Planes with a border: 127 above, 129 left (§12.2, §20.14).
-    const mbw: usize = (w + 15) / 16;
-    const mbh: usize = (h + 15) / 16;
-    // The partitions rows read (row r reads r mod n); one that no row
-    // reads may be empty, as libwebp takes it (the last never is).
-    const used = parts[0..@min(parts_n, mbh)];
-    for (used) |*p| if (p.eof()) return error.Malformed;
+/// A frame's planes: a border row above and column left, 127 and 129, four more columns right of luma
+/// (the last macroblock's above right), all made once and never written by decoding.
+fn newYuv(gpa: std.mem.Allocator, w: u32, h: u32, mbw: usize, mbh: usize) Error!Yuv {
     var yuv: Yuv = .{
         .width = w,
         .height = h,
@@ -360,111 +393,326 @@ pub fn decodeYuv(gpa: std.mem.Allocator, data: []const u8, max_pixels: u64) Erro
     yuv.u = try gpa.alloc(u8, yuv.uv_stride * (8 * mbh + 1));
     errdefer gpa.free(yuv.u);
     yuv.v = try gpa.alloc(u8, yuv.uv_stride * (8 * mbh + 1));
-    errdefer gpa.free(yuv.v);
     inline for (.{ .{ "y", "y_stride" }, .{ "u", "uv_stride" }, .{ "v", "uv_stride" } }) |pl| {
         const buf = @field(yuv, pl[0]);
         const stride = @field(yuv, pl[1]);
         @memset(buf, 129);
         @memset(buf[0..stride], 127);
     }
-
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const filters = try arena.allocator().alloc(Filter, mbw * mbh);
-    // Contexts: each column's subblock modes and non-zero flags above
-    // (4 Y, 2 U, 2 V, 1 Y2), the left ones for the row.
-    const above_modes = try arena.allocator().alloc([4]u8, mbw);
-    const above_nz = try arena.allocator().alloc([9]u1, mbw);
-    @memset(above_modes, @splat(b_dc));
-    @memset(above_nz, @splat(0));
-
-    for (0..mbh) |my| {
-        var left_modes: [4]u8 = @splat(b_dc);
-        var left_nz: [9]u1 = @splat(0);
-        const tokens = &parts[my & (parts_n - 1)];
-        for (0..mbw) |mx| {
-            // Macroblock header (§19.3).
-            const seg: usize = if (hdr.update_map) bd.tree(&segment_tree, &hdr.seg_probs) else 0;
-            const skip = if (hdr.skip_prob) |p| bd.get(p) else false;
-            const ymode = bd.tree(&kf_ymode_tree, &kf_ymode_probs);
-            var bmodes: [16]u8 = undefined;
-            if (ymode == b_pred) {
-                for (0..16) |i| {
-                    const a = if (i < 4) above_modes[mx][i] else bmodes[i - 4];
-                    const l = if (i & 3 == 0) left_modes[i >> 2] else bmodes[i - 1];
-                    bmodes[i] = bd.tree(&bmode_tree, &tables.kf_bmode_probs[a][l]);
-                }
-            } else @memset(&bmodes, impliedBmode(ymode));
-            const uvmode = bd.tree(&uv_mode_tree, &kf_uv_mode_probs);
-            for (0..4) |i| {
-                above_modes[mx][i] = bmodes[12 + i];
-                left_modes[i] = bmodes[4 * i + 3];
-            }
-
-            // Coefficients (§13), dequantized as read.
-            var coeffs: [25][16]i16 = @splat(@splat(0));
-            var any = false;
-            const an = &above_nz[mx];
-            if (skip) {
-                @memset(an[0..8], 0);
-                @memset(left_nz[0..8], 0);
-                if (ymode != b_pred) {
-                    an[8] = 0;
-                    left_nz[8] = 0;
-                }
-            } else {
-                const qf = quants[seg];
-                var first: u5 = 0;
-                if (ymode != b_pred) {
-                    const nz = readBlock(tokens, &probs[1], @as(u2, an[8]) + left_nz[8], 0, qf[1], &coeffs[24]);
-                    an[8] = nz;
-                    left_nz[8] = nz;
-                    any = any or nz != 0;
-                    first = 1;
-                }
-                const ytype: usize = if (ymode == b_pred) 3 else 0;
-                for (0..16) |i| {
-                    const nz = readBlock(tokens, &probs[ytype], @as(u2, an[i & 3]) + left_nz[i >> 2], first, qf[0], &coeffs[i]);
-                    an[i & 3] = nz;
-                    left_nz[i >> 2] = nz;
-                    any = any or nz != 0;
-                }
-                for (16..24) |i| {
-                    // U then V: 2 × 2 blocks each.
-                    const k = i - 16;
-                    const ai = 4 + (k & 1) + (k / 4) * 2;
-                    const li = 4 + ((k >> 1) & 1) + (k / 4) * 2;
-                    const nz = readBlock(tokens, &probs[2], @as(u2, an[ai]) + left_nz[li], 0, qf[2], &coeffs[i]);
-                    an[ai] = nz;
-                    left_nz[li] = nz;
-                    any = any or nz != 0;
-                }
-            }
-
-            reconstruct(&yuv, mx, my, ymode, &bmodes, uvmode, &coeffs);
-            filters[my * mbw + mx] = filterOf(&hdr, seg, ymode, any);
-        }
-        // The last column's above right, for the next row: its bottom
-        // row's last pixel, four times (§20.14).
-        const row = (16 * my + 16) * yuv.y_stride;
-        @memset(yuv.y[row + 16 * mbw + 1 ..][0..4], yuv.y[row + 16 * mbw]);
-    }
-    // Data ran out on the way (libwebp: "Premature end-of-file").
-    if (bd.eof()) return error.Malformed;
-    for (used) |*p| if (p.eof()) return error.Malformed;
-    if (hdr.level != 0) loopFilter(&yuv, filters, mbw, mbh, hdr.simple);
     return yuv;
 }
 
-/// The loop filter's levels for a macroblock (§9.3, §9.6, §20.6).
-fn filterOf(hdr: *const Header, seg: usize, ymode: u8, any: bool) Filter {
+/// The three planes of a frame as prediction reads and writes them: every decoded pixel, the macroblocks
+/// past the shown size too.
+fn planesOf(p: *Yuv) [3]inter.Plane {
+    const yw = p.y_stride - 5;
+    const cw = p.uv_stride - 1;
+    const yh = p.y.len / p.y_stride - 1;
+    const ch = p.u.len / p.uv_stride - 1;
+    return .{
+        .{ .px = p.y, .origin = p.y_stride + 1, .stride = p.y_stride, .w = @intCast(yw), .h = @intCast(yh) },
+        .{ .px = p.u, .origin = p.uv_stride + 1, .stride = p.uv_stride, .w = @intCast(cw), .h = @intCast(ch) },
+        .{ .px = p.v, .origin = p.uv_stride + 1, .stride = p.uv_stride, .w = @intCast(cw), .h = @intCast(ch) },
+    };
+}
+
+/// What a VP8 video's frames share: the reference frames, the probabilities and header fields frames
+/// keep, the segment map. One frame at a time, from a key frame on.
+pub const Decoder = struct {
+    gpa: std.mem.Allocator,
+    max_pixels: u64,
+    /// WebP's rules, libwebp's: a key frame, shown; every partition the macroblocks read holding what
+    /// they read, the last never empty; the loop filter's level clamped once, after its deltas. Off, a
+    /// video's, libvpx's: data running out reads zeros, a segment's level clamped before the deltas too.
+    webp: bool = false,
+    /// The last key frame's size.
+    width: u32 = 0,
+    height: u32 = 0,
+    mbw: usize = 0,
+    mbh: usize = 0,
+    /// Frame buffers, made as needed: the references and the one being decoded.
+    frames: [4]?Yuv = @splat(null),
+    /// Which buffer each reference frame is: [1] last, [2] golden, [3] altref ([0] unused).
+    refs: [4]u2 = @splat(0),
+    /// A key frame decoded, nothing failed since: inter frames have their references.
+    keyed: bool = false,
+    hdr: Header = .{},
+    probs: Probs = .{},
+    mbs: []inter.Mb = &.{},
+    segmap: []u8 = &.{},
+    filters: []Filter = &.{},
+    above_modes: [][4]u8 = &.{},
+    above_nz: [][9]u1 = &.{},
+
+    pub fn deinit(d: *Decoder) void {
+        d.free();
+    }
+
+    fn free(d: *Decoder) void {
+        for (&d.frames) |*f| if (f.*) |*y| {
+            y.deinit(d.gpa);
+            f.* = null;
+        };
+        d.gpa.free(d.mbs);
+        d.gpa.free(d.segmap);
+        d.gpa.free(d.filters);
+        d.gpa.free(d.above_modes);
+        d.gpa.free(d.above_nz);
+        d.mbs = &.{};
+        d.segmap = &.{};
+        d.filters = &.{};
+        d.above_modes = &.{};
+        d.above_nz = &.{};
+        d.width = 0;
+        d.height = 0;
+        d.mbw = 0;
+        d.mbh = 0;
+        d.keyed = false;
+    }
+
+    /// The next frame must be a key frame (a seek).
+    pub fn reset(d: *Decoder) void {
+        d.keyed = false;
+    }
+
+    /// Everything sized for a key frame of `w` × `h`; the frames themselves made when first decoded into.
+    fn resize(d: *Decoder, w: u32, h: u32) Error!void {
+        if (w == d.width and h == d.height and d.mbs.len != 0) return;
+        d.free();
+        errdefer d.free();
+        const mbw: usize = (w + 15) / 16;
+        const mbh: usize = (h + 15) / 16;
+        d.mbs = try d.gpa.alloc(inter.Mb, mbw * mbh);
+        d.segmap = try d.gpa.alloc(u8, mbw * mbh);
+        @memset(d.segmap, 0);
+        d.filters = try d.gpa.alloc(Filter, mbw * mbh);
+        d.above_modes = try d.gpa.alloc([4]u8, mbw);
+        d.above_nz = try d.gpa.alloc([9]u1, mbw);
+        d.width = w;
+        d.height = h;
+        d.mbw = mbw;
+        d.mbh = mbh;
+    }
+
+    /// A buffer no reference frame is, made if it isn't yet.
+    fn slot(d: *Decoder) Error!u2 {
+        for (0..4) |i| {
+            const s: u2 = @intCast(i);
+            if (d.keyed and (s == d.refs[1] or s == d.refs[2] or s == d.refs[3])) continue;
+            if (d.frames[i] == null) d.frames[i] = try newYuv(d.gpa, d.width, d.height, d.mbw, d.mbh);
+            return s;
+        }
+        unreachable; // three references, four buffers
+    }
+
+    /// Decodes one frame: the frame to show, valid until the next call, or null for one not shown (an
+    /// altref). An inter frame before a key frame, or after one that failed, is `Malformed`.
+    pub fn decodeFrame(d: *Decoder, data: []const u8) Error!?*const Yuv {
+        // Whatever fails leaves the references unknown.
+        errdefer d.keyed = false;
+        if (data.len < 3) return error.Malformed;
+        const tag = @as(u32, data[0]) | @as(u32, data[1]) << 8 | @as(u32, data[2]) << 16;
+        const key = tag & 1 == 0;
+        const version = tag >> 1 & 7;
+        const shown = tag >> 4 & 1 != 0;
+        var w = d.width;
+        var h = d.height;
+        if (key) {
+            const wh = try size(data);
+            w = wh[0];
+            h = wh[1];
+            if (@as(u64, w) * h > d.max_pixels) return error.TooLarge;
+        } else if (d.webp) return error.Malformed;
+        if (version > 3) return error.Malformed;
+        if (d.webp and !shown) return error.Unsupported;
+        if (!key and !d.keyed) return error.Malformed;
+        const head: usize = if (key) 10 else 3;
+        const part0_len = tag >> 5;
+        if (part0_len > data.len - head) return error.Malformed;
+        // A key frame's buffer is any: the references are its.
+        d.keyed = d.keyed and !key;
+        var bd = Bools.init(data[head..][0..part0_len]);
+        const fh = readHeader(&bd, &d.hdr, &d.probs, key);
+        if (d.webp and bd.eof()) return error.Malformed;
+        var parts: [8]Bools = undefined;
+        try partitions(data[head + part0_len ..], fh.parts_n, &parts, d.webp);
+        const mbh_new: usize = (h + 15) / 16;
+        // The partitions rows read (row r reads r mod n); one that no row reads may be empty, as
+        // libwebp takes it (the last never is).
+        const used = parts[0..@min(fh.parts_n, mbh_new)];
+        if (d.webp) for (used) |*p| if (p.eof()) return error.Malformed;
+        if (key) try d.resize(w, h);
+        const ci = try d.slot();
+        const cur = &d.frames[ci].?;
+        try d.macroblocks(&bd, &parts, &fh, cur, key, version);
+        if (d.webp) {
+            // Data ran out on the way (libwebp: "Premature end-of-file").
+            if (bd.eof()) return error.Malformed;
+            for (used) |*p| if (p.eof()) return error.Malformed;
+        }
+        if (d.hdr.level != 0) loopFilter(cur, d.filters, d.mbw, d.mbh, d.hdr.simple);
+        updateRefs(&d.refs, &fh, ci, key);
+        if (fh.saved) |s| d.probs = s;
+        d.keyed = true;
+        return if (shown) cur else null;
+    }
+
+    /// Every macroblock: its header, modes and tokens read, predicted and reconstructed into `cur`.
+    fn macroblocks(d: *Decoder, bd: *Bools, parts: *[8]Bools, fh: *const FrameHeader, cur: *Yuv, key: bool, version: u32) Error!void {
+        const hdr = &d.hdr;
+        const probs = &d.probs.coeff;
+        const quants = quantsOf(hdr, fh.q_index, fh.q_deltas);
+        const mbw = d.mbw;
+        const ctx: inter.Context = .{ .prob_last = fh.prob_last, .prob_gf = fh.prob_gf, .sign_bias = fh.sign_bias, .mv_probs = &d.probs.mv };
+        const subpixel: *const inter.Filters = if (version == 0) &inter.sixtap else &inter.bilinear;
+        // Contexts: each column's subblock modes and non-zero flags above (4 Y, 2 U, 2 V, 1 Y2), the
+        // left ones for the row.
+        @memset(d.above_modes, @splat(b_dc));
+        @memset(d.above_nz, @splat(0));
+        for (0..d.mbh) |my| {
+            var left_modes: [4]u8 = @splat(b_dc);
+            var left_nz: [9]u1 = @splat(0);
+            const tokens = &parts[my & (fh.parts_n - 1)];
+            for (0..mbw) |mx| {
+                const i = my * mbw + mx;
+                const mb = &d.mbs[i];
+                // Macroblock header (§19.3): a segment kept from the frame before unless the map is
+                // updated, a key frame's none then.
+                if (hdr.update_map) d.segmap[i] = bd.tree(&segment_tree, &hdr.seg_probs) else if (key) d.segmap[i] = 0;
+                const seg = d.segmap[i];
+                const skip = if (hdr.skip_prob) |p| bd.get(p) else false;
+                var bmodes: [16]u8 = undefined;
+                var uvmode: u8 = dc_pred;
+                if (key) {
+                    const ymode = bd.tree(&kf_ymode_tree, &kf_ymode_probs);
+                    if (ymode == b_pred) {
+                        for (0..16) |b| {
+                            const a = if (b < 4) d.above_modes[mx][b] else bmodes[b - 4];
+                            const l = if (b & 3 == 0) left_modes[b >> 2] else bmodes[b - 1];
+                            bmodes[b] = bd.tree(&bmode_tree, &tables.kf_bmode_probs[a][l]);
+                        }
+                    } else @memset(&bmodes, impliedBmode(ymode));
+                    uvmode = bd.tree(&uv_mode_tree, &kf_uv_mode_probs);
+                    for (0..4) |b| {
+                        d.above_modes[mx][b] = bmodes[12 + b];
+                        left_modes[b] = bmodes[4 * b + 3];
+                    }
+                    mb.* = .{ .ymode = ymode };
+                } else if (bd.get(fh.prob_intra)) {
+                    const left = if (mx > 0) &d.mbs[i - 1] else &inter.outside;
+                    const above = if (my > 0) &d.mbs[i - mbw] else &inter.outside;
+                    const above_left = if (mx > 0 and my > 0) &d.mbs[i - mbw - 1] else &inter.outside;
+                    inter.readInter(bd, &ctx, mb, left, above, above_left, inter.boundsOf(mx, my, mbw, d.mbh));
+                } else {
+                    // An intra macroblock of an inter frame: no contexts for its modes (§16.1).
+                    const ymode = bd.tree(&inter.ymode_tree, &d.probs.ymode);
+                    if (ymode == b_pred) {
+                        for (&bmodes) |*b| b.* = bd.tree(&bmode_tree, &inter.default_bmode_probs);
+                    } else @memset(&bmodes, impliedBmode(ymode));
+                    uvmode = bd.tree(&uv_mode_tree, &d.probs.uvmode);
+                    mb.* = .{ .ymode = ymode };
+                }
+                const ymode = mb.ymode;
+                // B_PRED and SPLITMV macroblocks have no Y2 block: their luma blocks hold their DCs.
+                const has_y2 = ymode != b_pred and ymode != inter.split;
+
+                // Coefficients (§13), dequantized as read.
+                var coeffs: [25][16]i16 = @splat(@splat(0));
+                var any = false;
+                const an = &d.above_nz[mx];
+                if (skip) {
+                    @memset(an[0..8], 0);
+                    @memset(left_nz[0..8], 0);
+                    if (has_y2) {
+                        an[8] = 0;
+                        left_nz[8] = 0;
+                    }
+                } else {
+                    const qf = quants[seg];
+                    var first: u5 = 0;
+                    if (has_y2) {
+                        const nz = readBlock(tokens, &probs[1], @as(u2, an[8]) + left_nz[8], 0, qf[1], &coeffs[24]);
+                        an[8] = nz;
+                        left_nz[8] = nz;
+                        any = any or nz != 0;
+                        first = 1;
+                    }
+                    const ytype: usize = if (has_y2) 0 else 3;
+                    for (0..16) |b| {
+                        const nz = readBlock(tokens, &probs[ytype], @as(u2, an[b & 3]) + left_nz[b >> 2], first, qf[0], &coeffs[b]);
+                        an[b & 3] = nz;
+                        left_nz[b >> 2] = nz;
+                        any = any or nz != 0;
+                    }
+                    for (16..24) |b| {
+                        // U then V: 2 × 2 blocks each.
+                        const k = b - 16;
+                        const ai = 4 + (k & 1) + (k / 4) * 2;
+                        const li = 4 + ((k >> 1) & 1) + (k / 4) * 2;
+                        const nz = readBlock(tokens, &probs[2], @as(u2, an[ai]) + left_nz[li], 0, qf[2], &coeffs[b]);
+                        an[ai] = nz;
+                        left_nz[li] = nz;
+                        any = any or nz != 0;
+                    }
+                }
+
+                if (mb.ref == 0) {
+                    reconstruct(cur, mx, my, ymode, &bmodes, uvmode, &coeffs);
+                } else {
+                    const ref = &d.frames[d.refs[mb.ref]].?;
+                    reconstructInter(cur, ref, mx, my, mb, &coeffs, subpixel, version == 3);
+                }
+                d.filters[i] = filterOf(hdr, seg, ymode, mb.ref, any, !key, !d.webp);
+            }
+            // The last column's above right, for the next row: its bottom row's last pixel, four times
+            // (§20.14).
+            const row = (16 * my + 16) * cur.y_stride;
+            @memset(cur.y[row + 16 * mbw + 1 ..][0..4], cur.y[row + 16 * mbw]);
+        }
+    }
+};
+
+/// The references after a frame decoded into buffer `ci` (libvpx's swap_frame_buffers, §20.4's order):
+/// altref's copy first, then golden's (from the altref as it now is), then the refreshes.
+fn updateRefs(refs: *[4]u2, fh: *const FrameHeader, ci: u2, key: bool) void {
+    if (key) {
+        refs.* = .{ 0, ci, ci, ci };
+        return;
+    }
+    switch (fh.copy_alt) {
+        1 => refs[3] = refs[1],
+        2 => refs[3] = refs[2],
+        else => {},
+    }
+    switch (fh.copy_golden) {
+        1 => refs[2] = refs[1],
+        2 => refs[2] = refs[3],
+        else => {},
+    }
+    if (fh.refresh_golden) refs[2] = ci;
+    if (fh.refresh_alt) refs[3] = ci;
+    if (fh.refresh_last) refs[1] = ci;
+}
+
+/// The loop filter's levels for a macroblock (§9.3, §9.6, §20.6): `ref` its reference frame (0 intra),
+/// `inter_frame` raising the high edge variance threshold at 20, `libvpx` clamping a segment's level
+/// before the deltas too.
+fn filterOf(hdr: *const Header, seg: usize, ymode: u8, ref: u2, any: bool, inter_frame: bool, libvpx: bool) Filter {
     var level = hdr.level;
     if (hdr.segmentation) level = if (hdr.absolute) hdr.seg_filter[seg] else level + hdr.seg_filter[seg];
-    // Clamped once, after the deltas, as libwebp (RFC 6386's sample
-    // decoder clamps before them too).
+    // libvpx (and RFC 6386's sample) clamp here and after the deltas; libwebp once, after them.
+    if (libvpx) level = std.math.clamp(level, 0, 63);
     if (hdr.deltas) {
-        level += hdr.ref_delta[0];
-        if (ymode == b_pred) level += hdr.mode_delta[0];
+        level += hdr.ref_delta[ref];
+        if (ref == 0) {
+            if (ymode == b_pred) level += hdr.mode_delta[0];
+        } else level += hdr.mode_delta[
+            switch (ymode) {
+                inter.zero => 1,
+                inter.split => 3,
+                else => 2,
+            }
+        ];
     }
     level = std.math.clamp(level, 0, 63);
     var interior = level;
@@ -473,8 +721,8 @@ fn filterOf(hdr: *const Header, seg: usize, ymode: u8, any: bool) Filter {
         interior = @min(interior, 9 - hdr.sharpness);
     }
     interior = @max(interior, 1);
-    const hev: u8 = @as(u8, @intFromBool(level >= 15)) + @intFromBool(level >= 40);
-    return .{ .level = @intCast(level), .interior = @intCast(interior), .hev = hev, .inner = any or ymode == b_pred };
+    const hev: u8 = @as(u8, @intFromBool(level >= 15)) + @intFromBool(level >= 40) + @intFromBool(inter_frame and level >= 20);
+    return .{ .level = @intCast(level), .interior = @intCast(interior), .hev = hev, .inner = any or ymode == b_pred or ymode == inter.split };
 }
 
 const cat3 = [_]u8{ 173, 148, 140 };
@@ -619,20 +867,60 @@ fn reconstruct(p: *Yuv, mx: usize, my: usize, ymode: u8, bmodes: *const [16]u8, 
         }
     } else {
         predictBlock(p.y, y0, ys, 16, ymode, mx > 0, my > 0);
-        var dc: [16]i16 = undefined;
-        walsh(&coeffs[24], &dc);
-        for (0..16) |i| {
-            coeffs[i][0] = dc[i];
-            idctAdd(&coeffs[i], p.y, y0 + 4 * (i >> 2) * ys + 4 * (i & 3), ys);
-        }
+        addLuma(p, y0, coeffs, true);
     }
     const cs = p.uv_stride;
     const c0 = (8 * my + 1) * cs + 8 * mx + 1;
-    inline for (.{ "u", "v" }, .{ 16, 20 }) |pl, base| {
-        const buf = @field(p, pl);
-        predictBlock(buf, c0, cs, 8, uvmode, mx > 0, my > 0);
-        for (0..4) |i| idctAdd(&coeffs[base + i], buf, c0 + 4 * (i >> 1) * cs + 4 * (i & 1), cs);
+    inline for (.{ "u", "v" }) |pl| predictBlock(@field(p, pl), c0, cs, 8, uvmode, mx > 0, my > 0);
+    addChroma(p, c0, coeffs);
+}
+
+/// The luma blocks' inverse DCTs added from `y0`, their DCs from the Y2 block's Walsh-Hadamard transform
+/// when there is one.
+fn addLuma(p: *Yuv, y0: usize, coeffs: *[25][16]i16, y2: bool) void {
+    const ys = p.y_stride;
+    if (y2) {
+        var dc: [16]i16 = undefined;
+        walsh(&coeffs[24], &dc);
+        for (0..16) |i| coeffs[i][0] = dc[i];
     }
+    for (0..16) |i| idctAdd(&coeffs[i], p.y, y0 + 4 * (i >> 2) * ys + 4 * (i & 3), ys);
+}
+
+fn addChroma(p: *Yuv, c0: usize, coeffs: *[25][16]i16) void {
+    const cs = p.uv_stride;
+    inline for (.{ "u", "v" }, .{ 16, 20 }) |pl, base| {
+        for (0..4) |i| idctAdd(&coeffs[base + i], @field(p, pl), c0 + 4 * (i >> 1) * cs + 4 * (i & 1), cs);
+    }
+}
+
+/// An inter macroblock predicted from `ref` by its vectors (one, or a split one's sixteen and their four
+/// chroma ones), then reconstructed (§18, §20.14's predict_inter).
+fn reconstructInter(p: *Yuv, ref: *Yuv, mx: usize, my: usize, mb: *const inter.Mb, coeffs: *[25][16]i16, f: *const inter.Filters, full_pixel: bool) void {
+    const out = planesOf(p);
+    const from = planesOf(ref);
+    const x: i32 = @intCast(16 * mx);
+    const y: i32 = @intCast(16 * my);
+    if (mb.ymode != inter.split) {
+        inter.predict(out[0], from[0], x, y, 16, 16, mb.mv, f);
+        const c = inter.chromaOf(mb.mv, full_pixel);
+        for (1..3) |k| inter.predict(out[k], from[k], x >> 1, y >> 1, 8, 8, c, f);
+    } else {
+        for (0..16) |b| {
+            const bx: i32 = @intCast(4 * (b & 3));
+            const by: i32 = @intCast(4 * (b >> 2));
+            inter.predict(out[0], from[0], x + bx, y + by, 4, 4, mb.mvs[b], f);
+        }
+        for (0..4) |b| {
+            const first = [4]usize{ 0, 2, 8, 10 };
+            const c = inter.chromaSplit(&mb.mvs, first[b], full_pixel);
+            const bx: i32 = @intCast(4 * (b & 1));
+            const by: i32 = @intCast(4 * (b >> 1));
+            for (1..3) |k| inter.predict(out[k], from[k], (x >> 1) + bx, (y >> 1) + by, 4, 4, c, f);
+        }
+    }
+    addLuma(p, (16 * my + 1) * p.y_stride + 16 * mx + 1, coeffs, mb.ymode != inter.split);
+    addChroma(p, (8 * my + 1) * p.uv_stride + 8 * mx + 1, coeffs);
 }
 
 /// A 16×16 or 8×8 block predicted: DC from the edges inside the frame,
@@ -890,14 +1178,29 @@ fn edgePixel(p: *const Yuv, x: usize, y: usize, near: [2]u8, far: [2]u8) u32 {
 /// The planes as straight, opaque 0xFFRRGGBB pixels.
 fn toRgb(p: *const Yuv, out: []u32) void {
     const w = p.width;
+    for (0..p.height) |y| rgbRow(p, y, out[y * w ..][0..w]);
+}
+
+/// Row y of the frame, `p.width` pixels into `out`.
+fn rgbRow(p: *const Yuv, y: usize, out: []u32) void {
     const ch = (p.height + 1) / 2;
-    for (0..p.height) |y| {
-        // Row y sits between chroma rows (y - 1) / 2 and (y + 1) / 2: the
-        // one it's in is near, the other far; the first and (an even
-        // height's) last row have one.
-        const near = y / 2;
-        const far = if (y == 0) 0 else if (y & 1 == 1) @min((y + 1) / 2, ch - 1) else (y - 1) / 2;
-        upsampleRow(p, y, near, far, out[y * w ..][0..w]);
+    // Row y sits between chroma rows (y - 1) / 2 and (y + 1) / 2: the one it's in is near, the other
+    // far; the first and (an even height's) last row have one.
+    const near = y / 2;
+    const far = if (y == 0) 0 else if (y & 1 == 1) @min((y + 1) / 2, ch - 1) else (y - 1) / 2;
+    upsampleRow(p, y, near, far, out);
+}
+
+/// The planes into `out`, `w` × `h` pixels: a frame of another size (a key frame that changed it) kept
+/// to its top left, black around it.
+pub fn toRgbInto(p: *const Yuv, out: []u32, w: u32, h: u32) void {
+    if (p.width == w and p.height == h) return toRgb(p, out);
+    @memset(out, 0xff000000);
+    var row: [16384]u32 = undefined; // VP8's widest frame
+    for (0..@min(h, p.height)) |y| {
+        rgbRow(p, y, row[0..p.width]);
+        const n = @min(w, p.width);
+        @memcpy(out[y * w ..][0..n], row[0..n]);
     }
 }
 
@@ -930,8 +1233,8 @@ test "the frame header: size, key frames only, shown frames only, partitions wit
     yuv.deinit(testing.allocator);
 }
 
-/// RFC 6386 §7.3's boolean encoder, to check the decoder against.
-const TestEncoder = struct {
+/// Test-only: RFC 6386 §7.3's boolean encoder, to check the decoder against (`vp8_inter.zig`'s tests too).
+pub const TestEncoder = struct {
     out: std.ArrayList(u8) = .empty,
     range: u32 = 255,
     bottom: u32 = 0,
@@ -949,7 +1252,7 @@ const TestEncoder = struct {
         }
     }
 
-    fn put(e: *TestEncoder, gpa: std.mem.Allocator, prob: u8, bit: bool) !void {
+    pub fn put(e: *TestEncoder, gpa: std.mem.Allocator, prob: u8, bit: bool) !void {
         const split = 1 + (((e.range - 1) * prob) >> 8);
         if (bit) {
             e.bottom +%= split;
@@ -968,7 +1271,7 @@ const TestEncoder = struct {
         }
     }
 
-    fn flush(e: *TestEncoder, gpa: std.mem.Allocator) !void {
+    pub fn flush(e: *TestEncoder, gpa: std.mem.Allocator) !void {
         var c = e.bit_count;
         var v = e.bottom;
         if (v & (@as(u32, 1) << @intCast(32 - c)) != 0) e.carry();
@@ -1058,9 +1361,9 @@ test "the frame header: every field read at its width, in order" {
     try e.flush(gpa);
 
     var bd = Bools.init(e.out.items);
-    var probs: [4][8][3][11]u8 = undefined;
-    const fh = readHeader(&bd, &probs);
-    const h = fh.hdr;
+    var h: Header = .{};
+    var probs: Probs = .{};
+    const fh = readHeader(&bd, &h, &probs, true);
     try testing.expect(h.segmentation and h.update_map and !h.absolute);
     try testing.expectEqual([4]i32{ -100, 0, 7, 127 }, h.seg_quant);
     try testing.expectEqual([4]i32{ 63, -2, 0, -63 }, h.seg_filter);
@@ -1074,8 +1377,8 @@ test "the frame header: every field read at its width, in order" {
     try testing.expectEqual(8, fh.parts_n);
     try testing.expectEqual(99, fh.q_index);
     try testing.expectEqual([5]i32{ -15, 15, 0, 3, -1 }, fh.q_deltas);
-    try testing.expectEqual(77, probs[3][7][2][0]);
-    try testing.expectEqual(tables.default_coeff_probs[3][7][2][1], probs[3][7][2][1]);
+    try testing.expectEqual(77, probs.coeff[3][7][2][0]);
+    try testing.expectEqual(tables.default_coeff_probs[3][7][2][1], probs.coeff[3][7][2][1]);
     try testing.expectEqual(201, h.skip_prob.?);
     try testing.expectEqual(0x2a5, bd.uint(10));
 }
@@ -1111,49 +1414,49 @@ test "quantizers per segment: deltas, absolute values, the Y2 and UV rules, clam
 
 test "loop filter levels: segments, deltas for 4×4 macroblocks, sharpness, thresholds" {
     var h: Header = .{ .level = 30 };
-    try testing.expectEqual(Filter{ .level = 30, .interior = 30, .hev = 1, .inner = false }, filterOf(&h, 0, dc_pred, false));
-    try testing.expect(filterOf(&h, 0, b_pred, false).inner);
-    try testing.expect(filterOf(&h, 0, dc_pred, true).inner);
+    try testing.expectEqual(Filter{ .level = 30, .interior = 30, .hev = 1, .inner = false }, filterOf(&h, 0, dc_pred, 0, false, false, false));
+    try testing.expect(filterOf(&h, 0, b_pred, 0, false, false, false).inner);
+    try testing.expect(filterOf(&h, 0, dc_pred, 0, true, false, false).inner);
     // High edge variance thresholds at 15 and 40.
     h.level = 14;
-    try testing.expectEqual(0, filterOf(&h, 0, dc_pred, false).hev);
+    try testing.expectEqual(0, filterOf(&h, 0, dc_pred, 0, false, false, false).hev);
     h.level = 15;
-    try testing.expectEqual(1, filterOf(&h, 0, dc_pred, false).hev);
+    try testing.expectEqual(1, filterOf(&h, 0, dc_pred, 0, false, false, false).hev);
     h.level = 39;
-    try testing.expectEqual(1, filterOf(&h, 0, dc_pred, false).hev);
+    try testing.expectEqual(1, filterOf(&h, 0, dc_pred, 0, false, false, false).hev);
     h.level = 40;
-    try testing.expectEqual(2, filterOf(&h, 0, dc_pred, false).hev);
+    try testing.expectEqual(2, filterOf(&h, 0, dc_pred, 0, false, false, false).hev);
     // Sharpness: interior halved up to 4, quartered past it, at most
     // 9 - sharpness, at least 1.
     h.level = 32;
     h.sharpness = 4;
-    try testing.expectEqual(5, filterOf(&h, 0, dc_pred, false).interior);
+    try testing.expectEqual(5, filterOf(&h, 0, dc_pred, 0, false, false, false).interior);
     h.level = 12;
-    try testing.expectEqual(5, filterOf(&h, 0, dc_pred, false).interior);
+    try testing.expectEqual(5, filterOf(&h, 0, dc_pred, 0, false, false, false).interior);
     h.sharpness = 5;
-    try testing.expectEqual(3, filterOf(&h, 0, dc_pred, false).interior);
+    try testing.expectEqual(3, filterOf(&h, 0, dc_pred, 0, false, false, false).interior);
     h.level = 2;
-    try testing.expectEqual(1, filterOf(&h, 0, dc_pred, false).interior);
+    try testing.expectEqual(1, filterOf(&h, 0, dc_pred, 0, false, false, false).interior);
     // Deltas: the intra frame's and, for 4×4 macroblocks, mode 0's;
     // clamped before and after.
     h = .{ .level = 30, .deltas = true, .ref_delta = .{ 5, 50, 50, 50 }, .mode_delta = .{ -20, 50, 50, 50 } };
-    try testing.expectEqual(35, filterOf(&h, 0, dc_pred, false).level);
-    try testing.expectEqual(15, filterOf(&h, 0, b_pred, false).level);
+    try testing.expectEqual(35, filterOf(&h, 0, dc_pred, 0, false, false, false).level);
+    try testing.expectEqual(15, filterOf(&h, 0, b_pred, 0, false, false, false).level);
     h.ref_delta[0] = 40;
-    try testing.expectEqual(63, filterOf(&h, 0, dc_pred, false).level);
+    try testing.expectEqual(63, filterOf(&h, 0, dc_pred, 0, false, false, false).level);
     h = .{ .level = 50, .segmentation = true, .seg_filter = .{ 30, -60, 0, 0 } };
-    try testing.expectEqual(63, filterOf(&h, 0, dc_pred, false).level);
-    try testing.expectEqual(0, filterOf(&h, 1, dc_pred, false).level);
+    try testing.expectEqual(63, filterOf(&h, 0, dc_pred, 0, false, false, false).level);
+    try testing.expectEqual(0, filterOf(&h, 1, dc_pred, 0, false, false, false).level);
     h.absolute = true;
-    try testing.expectEqual(30, filterOf(&h, 0, dc_pred, false).level);
+    try testing.expectEqual(30, filterOf(&h, 0, dc_pred, 0, false, false, false).level);
     // Clamped once, after every delta, as libwebp's
     // PrecomputeFilterStrengths (RFC 6386's sample clamps twice): segment
     // level 70 and a delta of -10 are 60, not 53.
     h = .{ .segmentation = true, .absolute = true, .seg_filter = .{ 70, 0, 0, 0 }, .deltas = true, .ref_delta = .{ -10, 0, 0, 0 } };
-    try testing.expectEqual(60, filterOf(&h, 0, dc_pred, false).level);
+    try testing.expectEqual(60, filterOf(&h, 0, dc_pred, 0, false, false, false).level);
     // 20 - 30 + 10 is 0: no filtering, not 10.
     h = .{ .level = 20, .segmentation = true, .seg_filter = .{ -30, 0, 0, 0 }, .deltas = true, .ref_delta = .{ 10, 0, 0, 0 } };
-    try testing.expectEqual(0, filterOf(&h, 0, dc_pred, false).level);
+    try testing.expectEqual(0, filterOf(&h, 0, dc_pred, 0, false, false, false).level);
 }
 
 test "a frame whose partitions run out is refused before its planes are allocated" {
@@ -1256,13 +1559,350 @@ test "frame versions past 3 are malformed" {
 test "partition sizes: each within what follows the size table" {
     var parts: [8]Bools = undefined;
     // Two partitions: the first 2 bytes long, the second the rest.
-    try partitions("\x02\x00\x00abcd", 2, &parts);
+    try partitions("\x02\x00\x00abcd", 2, &parts, true);
     try testing.expectEqual(2, parts[0].data.len);
     try testing.expectEqual(2, parts[1].data.len);
     // The last empty: refused, as libwebp does.
-    try testing.expectError(error.Malformed, partitions("\x04\x00\x00abcd", 2, &parts));
-    try partitions("\x03\x00\x00abcd", 2, &parts);
-    try testing.expectError(error.Malformed, partitions("\x05\x00\x00abcd", 2, &parts));
-    try testing.expectError(error.Malformed, partitions("\x01\x00\x00a\x05\x00\x00bc", 3, &parts));
-    try testing.expectError(error.Malformed, partitions("\x01\x00", 2, &parts));
+    try testing.expectError(error.Malformed, partitions("\x04\x00\x00abcd", 2, &parts, true));
+    try partitions("\x03\x00\x00abcd", 2, &parts, true);
+    try testing.expectError(error.Malformed, partitions("\x05\x00\x00abcd", 2, &parts, true));
+    try testing.expectError(error.Malformed, partitions("\x01\x00\x00a\x05\x00\x00bc", 3, &parts, true));
+    try testing.expectError(error.Malformed, partitions("\x01\x00", 2, &parts, true));
+}
+
+/// A frame's planes at its shown size, hashed as ffmpeg's framemd5 hashes a yuv420p frame.
+fn frameMd5(p: *const Yuv) [32]u8 {
+    var md5 = std.crypto.hash.Md5.init(.{});
+    for (0..p.height) |y| md5.update(p.y[(y + 1) * p.y_stride + 1 ..][0..p.width]);
+    const cw = (p.width + 1) / 2;
+    const ch = (p.height + 1) / 2;
+    for ([2][]const u8{ p.u, p.v }) |plane| {
+        for (0..ch) |y| md5.update(plane[(y + 1) * p.uv_stride + 1 ..][0..cw]);
+    }
+    var sum: [16]u8 = undefined;
+    md5.final(&sum);
+    return std.fmt.bytesToHex(sum, .lower);
+}
+
+const fixtures = [_][]const u8{ "motion", "altref", "odd", "parts", "resilient", "bilinear", "bilinear2", "fullpel", "mandel" };
+
+/// Decodes a fixture's packets in order, calling `each` with every shown frame.
+fn decodeFixture(gpa: std.mem.Allocator, comptime name: []const u8, ctx: anytype, comptime each: anytype) !void {
+    const mkv = @import("mkv.zig");
+    var demuxed = try mkv.parse(gpa, @embedFile("testdata/vp8/" ++ name ++ ".webm"), .{});
+    defer demuxed.deinit(gpa);
+    var d: Decoder = .{ .gpa = gpa, .max_pixels = 1 << 20 };
+    defer d.deinit();
+    for (demuxed.packets) |pk| {
+        if (pk.track != demuxed.tracks[0].number) continue;
+        if (try d.decodeFrame(pk.data)) |f| try each(ctx, f);
+    }
+}
+
+test "#985: every shown frame of libvpx's VP8 videos as ffmpeg decodes it" {
+    const Check = struct {
+        lines: std.mem.TokenIterator(u8, .scalar),
+        name: []const u8,
+        n: usize = 0,
+        fn each(c: *@This(), f: *const Yuv) !void {
+            const line = c.lines.next() orelse return error.TestUnexpectedResult;
+            var it = std.mem.tokenizeScalar(u8, line, ' ');
+            try testing.expectEqualStrings(c.name, it.next().?);
+            _ = it.next();
+            const want = it.next().?;
+            const got = frameMd5(f);
+            if (!std.mem.eql(u8, want, &got)) {
+                std.debug.print("{s}: frame {d} differs\n", .{ c.name, c.n });
+                return error.TestUnexpectedResult;
+            }
+            c.n += 1;
+        }
+    };
+    var all = std.mem.tokenizeScalar(u8, @embedFile("testdata/vp8/frames.txt"), '\n');
+    inline for (fixtures) |name| {
+        var c: Check = .{ .lines = all, .name = name };
+        try decodeFixture(testing.allocator, name, &c, Check.each);
+        all = c.lines;
+    }
+    try testing.expectEqual(null, all.next());
+}
+
+test "#985: inter frames need a key frame first, and again after one that failed" {
+    const gpa = testing.allocator;
+    const mkv = @import("mkv.zig");
+    var demuxed = try mkv.parse(gpa, @embedFile("testdata/vp8/motion.webm"), .{});
+    defer demuxed.deinit(gpa);
+    const pk = demuxed.packets;
+    var d: Decoder = .{ .gpa = gpa, .max_pixels = 1 << 20 };
+    defer d.deinit();
+    try testing.expectError(error.Malformed, d.decodeFrame(pk[1].data));
+    _ = try d.decodeFrame(pk[0].data);
+    _ = try d.decodeFrame(pk[1].data);
+    // A broken key frame (version 7): the references are gone.
+    var bad: [16]u8 = undefined;
+    @memcpy(&bad, pk[0].data[0..16]);
+    bad[0] |= 7 << 1;
+    try testing.expectError(error.Malformed, d.decodeFrame(&bad));
+    try testing.expectError(error.Malformed, d.decodeFrame(pk[2].data));
+    d.reset();
+    _ = try d.decodeFrame(pk[0].data);
+    _ = try d.decodeFrame(pk[1].data);
+    try testing.expectError(error.Malformed, d.decodeFrame(pk[2].data[0..2]));
+    // Too big: refused before anything is made.
+    var small: Decoder = .{ .gpa = gpa, .max_pixels = 64 * 48 - 1 };
+    defer small.deinit();
+    try testing.expectError(error.TooLarge, small.decodeFrame(pk[0].data));
+}
+
+test "#985: a key frame of another size starts the stream over at it" {
+    const gpa = testing.allocator;
+    const mkv = @import("mkv.zig");
+    var first = try mkv.parse(gpa, @embedFile("testdata/vp8/motion.webm"), .{});
+    defer first.deinit(gpa);
+    var second = try mkv.parse(gpa, @embedFile("testdata/vp8/odd.webm"), .{});
+    defer second.deinit(gpa);
+    var d: Decoder = .{ .gpa = gpa, .max_pixels = 1 << 20 };
+    defer d.deinit();
+    for (first.packets[0..5]) |p| _ = try d.decodeFrame(p.data);
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("testdata/vp8/frames.txt"), '\n');
+    var n: usize = 0;
+    for (second.packets) |p| {
+        const f = (try d.decodeFrame(p.data)).?;
+        try testing.expectEqual(@as(u32, 70), f.width);
+        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "odd ")) {
+            try testing.expectEqualStrings(line[line.len - 32 ..], &frameMd5(f));
+            break;
+        };
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 10), n);
+    // Into a buffer of the old size: its top left, cut; into a bigger one, black around it.
+    const f = &d.frames[d.refs[1]].?;
+    var whole: [70 * 46]u32 = undefined;
+    toRgbInto(f, &whole, 70, 46);
+    var cut: [64 * 48]u32 = undefined;
+    toRgbInto(f, &cut, 64, 48);
+    try testing.expectEqualSlices(u32, whole[45 * 70 ..][0..64], cut[45 * 64 ..][0..64]);
+    try testing.expectEqual(@as(u32, 0xff000000), cut[47 * 64]);
+}
+
+test "#985: every prefix and byte flips of a video's frames decode to something or fail, reading nothing outside" {
+    const gpa = testing.allocator;
+    const mkv = @import("mkv.zig");
+    var demuxed = try mkv.parse(gpa, @embedFile("testdata/vp8/altref.webm"), .{});
+    defer demuxed.deinit(gpa);
+    const pk = demuxed.packets;
+    var buf: [4096]u8 = undefined;
+    var d: Decoder = .{ .gpa = gpa, .max_pixels = 1 << 20 };
+    defer d.deinit();
+    // The key frame, the hidden altref, an inter frame using it (split vectors among its macroblocks).
+    for ([_]usize{ 0, 1, 2 }) |k| {
+        const frame = pk[k].data;
+        // Every length and byte through the headers, then every seventh (time).
+        var trial: usize = 0;
+        while (trial < 2 * frame.len) : (trial += if (trial % frame.len < 48) 1 else 7) {
+            // The frames before it decoded as they are, so it meets the references it expects.
+            d.reset();
+            for (pk[0..k]) |p| _ = try d.decodeFrame(p.data);
+            const cut = if (trial < frame.len) trial else frame.len;
+            @memcpy(buf[0..cut], frame[0..cut]);
+            if (trial >= frame.len) buf[trial - frame.len] ^= 0xa5;
+            _ = d.decodeFrame(buf[0..cut]) catch continue;
+            // What follows decodes on whatever it left.
+            _ = d.decodeFrame(pk[k + 1].data) catch {};
+        }
+    }
+}
+
+test "#985: out of memory anywhere in a video leaves nothing behind" {
+    const Run = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            try decodeFixture(gpa, "parts", {}, struct {
+                fn each(_: void, _: *const Yuv) !void {}
+            }.each);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
+}
+
+test "#985: references: copies before refreshes, altref's first, golden's from the altref it left" {
+    const base: FrameHeader = .{ .parts_n = 1, .q_index = 0, .q_deltas = @splat(0), .refresh_golden = false, .refresh_alt = false, .refresh_last = false };
+    var refs: [4]u2 = .{ 0, 1, 2, 3 };
+    updateRefs(&refs, &base, 0, true);
+    try testing.expectEqual([4]u2{ 0, 0, 0, 0 }, refs);
+    const Case = struct { fh: FrameHeader, want: [4]u2 };
+    var cases = [_]Case{
+        .{ .fh = base, .want = .{ 0, 1, 2, 3 } },
+        .{ .fh = base, .want = .{ 0, 1, 2, 1 } }, // altref from last
+        .{ .fh = base, .want = .{ 0, 1, 2, 2 } }, // altref from golden
+        .{ .fh = base, .want = .{ 0, 1, 1, 3 } }, // golden from last
+        .{ .fh = base, .want = .{ 0, 1, 3, 3 } }, // golden from altref
+        .{ .fh = base, .want = .{ 0, 1, 2, 3 } }, // 3: nothing
+        .{ .fh = base, .want = .{ 0, 1, 1, 1 } }, // altref from last, then golden from that altref
+        .{ .fh = base, .want = .{ 0, 0, 0, 0 } }, // every refresh, after the copies
+    };
+    cases[1].fh.copy_alt = 1;
+    cases[2].fh.copy_alt = 2;
+    cases[3].fh.copy_golden = 1;
+    cases[4].fh.copy_golden = 2;
+    cases[5].fh.copy_golden = 3;
+    cases[5].fh.copy_alt = 3;
+    cases[6].fh.copy_alt = 1;
+    cases[6].fh.copy_golden = 2;
+    cases[7].fh.copy_alt = 1;
+    cases[7].fh.copy_golden = 1;
+    cases[7].fh.refresh_golden = true;
+    cases[7].fh.refresh_alt = true;
+    cases[7].fh.refresh_last = true;
+    for (cases) |c| {
+        refs = .{ 0, 1, 2, 3 };
+        updateRefs(&refs, &c.fh, 0, false);
+        try testing.expectEqual(c.want, refs);
+    }
+}
+
+/// Test-only: a 1×1 frame from its first partition, its one token partition empty.
+fn testFrame(gpa: std.mem.Allocator, key: bool, p0: []const u8) ![]u8 {
+    var frame: std.ArrayList(u8) = .empty;
+    errdefer frame.deinit(gpa);
+    const tag: u32 = @as(u32, @intFromBool(!key)) | 0x10 | @as(u32, @intCast(p0.len)) << 5;
+    try frame.appendSlice(gpa, &.{ @truncate(tag), @truncate(tag >> 8), @truncate(tag >> 16) });
+    if (key) try frame.appendSlice(gpa, &.{ 0x9d, 0x01, 0x2a, 1, 0, 1, 0 });
+    try frame.appendSlice(gpa, p0);
+    return frame.toOwnedSlice(gpa);
+}
+
+/// Test-only: no token probability updated.
+fn putNoCoeffUpdates(e: *TestEncoder, gpa: std.mem.Allocator) !void {
+    for (tables.coeff_update_probs) |t| for (t) |b| for (b) |c| for (c) |p| try e.put(gpa, p, false);
+}
+
+test "#985: an inter frame keeps the segment map it doesn't update, and its intra modes read the probabilities it sent" {
+    const gpa = testing.allocator;
+    // A key frame: segment 1, a skipped DC macroblock.
+    var k: TestEncoder = .{};
+    defer k.out.deinit(gpa);
+    try putUint(&k, gpa, 0, 2); // color space, clamping
+    try k.put(gpa, 128, true); // segmentation
+    try k.put(gpa, 128, true); // its map updated
+    try k.put(gpa, 128, false); // its data not
+    for (0..3) |_| try k.put(gpa, 128, false); // tree probabilities 255
+    try k.put(gpa, 128, false); // normal filter
+    try putUint(&k, gpa, 0, 6);
+    try putUint(&k, gpa, 0, 3);
+    try k.put(gpa, 128, false); // no deltas
+    try putUint(&k, gpa, 0, 2); // 1 partition
+    try putUint(&k, gpa, 10, 7);
+    for (0..5) |_| try putInt(&k, gpa, null, 4);
+    try k.put(gpa, 128, true); // refresh entropy probs
+    try putNoCoeffUpdates(&k, gpa);
+    try k.put(gpa, 128, true); // skip flags
+    try putUint(&k, gpa, 1, 8);
+    try k.put(gpa, 255, false); // segment 1
+    try k.put(gpa, 255, true);
+    try k.put(gpa, 1, true); // skipped
+    for ([_][2]u8{ .{ 145, 1 }, .{ 156, 0 }, .{ 163, 0 }, .{ 142, 0 } }) |b| try k.put(gpa, b[0], b[1] != 0); // DC, DC
+    try k.flush(gpa);
+    const key = try testFrame(gpa, true, k.out.items);
+    defer gpa.free(key);
+
+    // An inter frame: segmentation on, its map not updated; luma mode probabilities sent; one intra
+    // macroblock, V_PRED by them.
+    var i: TestEncoder = .{};
+    defer i.out.deinit(gpa);
+    try i.put(gpa, 128, true); // segmentation
+    try i.put(gpa, 128, false); // map kept
+    try i.put(gpa, 128, false); // data kept
+    try i.put(gpa, 128, false); // normal filter
+    try putUint(&i, gpa, 0, 6);
+    try putUint(&i, gpa, 0, 3);
+    try i.put(gpa, 128, false); // no deltas
+    try putUint(&i, gpa, 0, 2);
+    try putUint(&i, gpa, 10, 7);
+    for (0..5) |_| try putInt(&i, gpa, null, 4);
+    for (0..2) |_| try i.put(gpa, 128, false); // golden, altref not refreshed
+    for (0..2) |_| try putUint(&i, gpa, 0, 2); // nor copied
+    for (0..2) |_| try i.put(gpa, 128, false); // sign biases
+    try i.put(gpa, 128, true); // refresh entropy probs
+    try i.put(gpa, 128, true); // refresh last
+    try putNoCoeffUpdates(&i, gpa);
+    try i.put(gpa, 128, true); // skip flags
+    try putUint(&i, gpa, 1, 8);
+    for (0..3) |_| try putUint(&i, gpa, 128, 8); // intra, last, golden probabilities
+    try i.put(gpa, 128, true); // luma mode probabilities
+    for ([_]u32{ 200, 10, 250, 128 }) |p| try putUint(&i, gpa, p, 8);
+    try i.put(gpa, 128, false); // chroma's kept
+    for (inter.mv_update_probs) |c| for (c) |p| try i.put(gpa, p, false);
+    try i.put(gpa, 1, true); // skipped
+    try i.put(gpa, 128, false); // intra
+    for ([_][2]u8{ .{ 200, 1 }, .{ 10, 0 }, .{ 250, 0 }, .{ 162, 0 } }) |b| try i.put(gpa, b[0], b[1] != 0); // V, DC
+    try i.flush(gpa);
+    const next = try testFrame(gpa, false, i.out.items);
+    defer gpa.free(next);
+
+    var d: Decoder = .{ .gpa = gpa, .max_pixels = 1 << 20 };
+    defer d.deinit();
+    _ = (try d.decodeFrame(key)).?;
+    try testing.expectEqual(@as(u8, 1), d.segmap[0]);
+    const f = (try d.decodeFrame(next)).?;
+    try testing.expectEqual(@as(u8, 1), d.segmap[0]);
+    // V_PRED from the border above, 127 (DC with nothing around it would be 128, H or TM 129).
+    try testing.expectEqual(@as(u8, 127), f.luma(0, 0));
+    // The probabilities sent are kept for the next frame.
+    try testing.expectEqual([4]u8{ 200, 10, 250, 128 }, d.probs.ymode);
+}
+
+test "#985: an inter frame's header: references, sign biases, probabilities, vector probability updates" {
+    const gpa = testing.allocator;
+    var e: TestEncoder = .{};
+    defer e.out.deinit(gpa);
+    try e.put(gpa, 128, false); // no segmentation
+    try e.put(gpa, 128, false);
+    try putUint(&e, gpa, 9, 6);
+    try putUint(&e, gpa, 0, 3);
+    try e.put(gpa, 128, false);
+    try putUint(&e, gpa, 1, 2); // 2 partitions
+    try putUint(&e, gpa, 30, 7);
+    for (0..5) |_| try putInt(&e, gpa, null, 4);
+    try e.put(gpa, 128, false); // golden not refreshed: copied from the altref
+    try e.put(gpa, 128, false); // altref not refreshed: copied from the last
+    try putUint(&e, gpa, 2, 2);
+    try putUint(&e, gpa, 1, 2);
+    try e.put(gpa, 128, true); // golden's sign bias
+    try e.put(gpa, 128, false);
+    try e.put(gpa, 128, false); // probabilities not kept
+    try e.put(gpa, 128, false); // last not refreshed
+    try putNoCoeffUpdates(&e, gpa);
+    try e.put(gpa, 128, false); // no skip flags
+    for ([_]u32{ 40, 50, 60 }) |p| try putUint(&e, gpa, p, 8);
+    try e.put(gpa, 128, false);
+    try e.put(gpa, 128, true); // chroma mode probabilities
+    for ([_]u32{ 7, 8, 9 }) |p| try putUint(&e, gpa, p, 8);
+    // Two vector probabilities updated: 0 is 1, 5 is 10.
+    for (inter.mv_update_probs, 0..) |c, ci| for (c, 0..) |p, pi| {
+        const here = ci == 1 and (pi == 3 or pi == 4);
+        try e.put(gpa, p, here);
+        if (here) try putUint(&e, gpa, if (pi == 3) 0 else 5, 7);
+    };
+    try e.flush(gpa);
+    var bd = Bools.init(e.out.items);
+    var h: Header = .{ .seg_quant = .{ 1, 2, 3, 4 } };
+    var probs: Probs = .{};
+    const before = probs;
+    const fh = readHeader(&bd, &h, &probs, false);
+    // An inter frame keeps the segments' data.
+    try testing.expectEqual([4]i32{ 1, 2, 3, 4 }, h.seg_quant);
+    try testing.expectEqual(2, fh.parts_n);
+    try testing.expect(!fh.refresh_golden and !fh.refresh_alt and !fh.refresh_last);
+    try testing.expectEqual(@as(u2, 2), fh.copy_golden);
+    try testing.expectEqual(@as(u2, 1), fh.copy_alt);
+    try testing.expectEqual([4]bool{ false, false, true, false }, fh.sign_bias);
+    try testing.expectEqual(before.coeff, fh.saved.?.coeff);
+    try testing.expectEqual(null, h.skip_prob);
+    try testing.expectEqual([3]u8{ 40, 50, 60 }, .{ fh.prob_intra, fh.prob_last, fh.prob_gf });
+    try testing.expectEqual(inter.default_ymode_probs, probs.ymode);
+    try testing.expectEqual([3]u8{ 7, 8, 9 }, probs.uvmode);
+    try testing.expectEqual(@as(u8, 1), probs.mv[1][3]);
+    try testing.expectEqual(@as(u8, 10), probs.mv[1][4]);
+    try testing.expectEqual(inter.default_mv_probs[0], probs.mv[0]);
 }
