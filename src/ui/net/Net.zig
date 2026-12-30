@@ -2074,14 +2074,12 @@ fn public6(b: [16]u8) bool {
 
 /// Refuses `uri`'s host (`Request.public_only`) when it is, or a lookup
 /// of it gives, an address `net.allowed` refuses: before connecting, so
-/// such a server never hears from us. The connection's own address is
-/// checked again once made (`peerOf`): a name may answer otherwise the
-/// second time (DNS rebinding).
-fn vetHost(net: *Net, uri: std.Uri) Error!void {
-    // ponytail: on Windows std's sockets are AFD handles, which Winsock's
-    // getpeername can't read (#1065), so a rebound name couldn't be caught
-    // there: refused, fail closed, until std can say a connection's peer.
-    if (builtin.os.tag == .windows) return error.RefusedAddress;
+/// such a server never hears from us. A name may answer otherwise the
+/// second time (DNS rebinding): on Linux the connection's own address is
+/// checked again once made (`peerOf`); on Windows, where std's sockets
+/// are AFD handles Winsock's getpeername can't read, the connection is
+/// made to the address returned here (`pinned`), the first looked up.
+fn vetHost(net: *Net, uri: std.Uri) Error!std.Io.net.IpAddress {
     const io = net.io.?;
     const HostName = std.Io.net.HostName;
     var buf: [HostName.max_len]u8 = undefined;
@@ -2094,18 +2092,65 @@ fn vetHost(net: *Net, uri: std.Uri) Error!void {
         error.Canceled => return error.Cancelled,
         else => return error.Network,
     };
-    var any = false;
+    var first: ?std.Io.net.IpAddress = null;
     while (queue.getOne(io)) |found| switch (found) {
         .address => |a| {
             if (!net.allowed(a)) return error.RefusedAddress;
-            any = true;
+            if (first == null) first = a;
         },
         .canonical_name => {},
     } else |err| switch (err) {
         error.Canceled => return error.Cancelled,
         error.Closed => {},
     }
-    if (!any) return error.Network;
+    return first orelse error.Network;
+}
+
+/// A connection to `addr`, the address `vetHost` checked, for `uri`: TLS
+/// names `uri`'s host (SNI, the certificate), the connection the address
+/// alone. The system's certificates are read first, as `request` would,
+/// since its connection is made here, before it. Windows' `public_only`.
+// ponytail: the first address looked up, not raced (happy eyeballs) as
+// std's own connect does; race the vetted ones if a host's first is down.
+fn pinned(client: *http.Client, io: Io, uri: std.Uri, addr: std.Io.net.IpAddress) Error!*http.Client.Connection {
+    const HostName = std.Io.net.HostName;
+    var name_buf: [HostName.max_len]u8 = undefined;
+    const host = HostName.fromUri(uri, &name_buf) catch return error.BadResponse;
+    // The address as a literal: std's lookup reads one without DNS. Not a
+    // valid host name for IPv6 (its colons), so made as is.
+    var lit_buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&lit_buf);
+    switch (addr) {
+        .ip4 => |a| w.print("{d}.{d}.{d}.{d}", .{ a.bytes[0], a.bytes[1], a.bytes[2], a.bytes[3] }) catch unreachable,
+        .ip6 => |a| for (0..8) |i| w.print("{s}{x}", .{ if (i == 0) "" else ":", std.mem.readInt(u16, a.bytes[i * 2 ..][0..2], .big) }) catch unreachable,
+    }
+    const https = isHttps(uri);
+    if (https and !caLoaded(client, io)) {
+        var bundle: std.crypto.Certificate.Bundle = .empty;
+        defer bundle.deinit(client.allocator);
+        const now = Io.Clock.real.now(io);
+        bundle.rescan(client.allocator, io, now) catch |err| switch (err) {
+            error.Canceled => return error.Cancelled,
+            else => return error.Tls,
+        };
+        client.ca_bundle_lock.lock(io) catch return error.Cancelled;
+        defer client.ca_bundle_lock.unlock(io);
+        client.now = now;
+        std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
+    }
+    const port = uri.port orelse @as(u16, if (https) 443 else 80);
+    return client.connectTcpOptions(.{
+        .host = .{ .bytes = w.buffered() },
+        .port = port,
+        .protocol = if (https) .tls else .plain,
+        .proxied_host = host,
+        .proxied_port = port,
+    }) catch |err| switch (err) {
+        error.Canceled => error.Cancelled,
+        error.OutOfMemory => error.OutOfMemory,
+        error.TlsInitializationFailed => error.Tls,
+        else => error.Network,
+    };
 }
 
 /// The address `conn`'s socket is connected to, as the system says;
@@ -2172,10 +2217,18 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         // at once would each read them and swap them in under the
         // other's handshake (std's Client frees the old set): the first
         // goes alone.
-        if (job.public_only) try vetHost(net, uri);
+        const vetted: ?std.Io.net.IpAddress = if (job.public_only) try vetHost(net, uri) else null;
         const lone = isHttps(uri) and !caLoaded(client, net.io.?);
         if (lone) net.ca_mutex.lock(net.io.?) catch return error.Network;
+        const conn: ?*http.Client.Connection = if (builtin.os.tag == .windows and vetted != null)
+            pinned(client, net.io.?, uri, vetted.?) catch |err| {
+                if (lone) net.ca_mutex.unlock(net.io.?);
+                return err;
+            }
+        else
+            null;
         var req = client.request(method, uri, .{
+            .connection = conn,
             .redirect_behavior = .unhandled,
             // ponytail: a connection per request, closed after it: no
             // stale pooled connection to fail on, no framing left over
@@ -2185,6 +2238,10 @@ fn exchange(job: *Job, added: []const Header) Error!void {
             .headers = own,
             .extra_headers = extra.items,
         }) catch |err| {
+            if (conn) |c| {
+                c.closing = true;
+                client.connection_pool.release(c, net.io.?);
+            }
             if (lone) net.ca_mutex.unlock(net.io.?);
             return connectError(err);
         };
@@ -3359,7 +3416,7 @@ fn testRebound(a: std.Io.net.IpAddress) bool {
 }
 
 test "#1015: a name that looked public and connected elsewhere (rebinding) is refused once connected, before a byte of the request" {
-    // Windows refuses public_only before any lookup or connection (vetHost).
+    // Windows connects to the vetted address (`pinned`): no peer to read again.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var t: TestCase = try .init();
     defer t.deinit();
@@ -3382,8 +3439,6 @@ fn testAllowed(a: std.Io.net.IpAddress) bool {
 }
 
 test "#1015: public_only checks every redirect: an allowed origin leading to loopback is refused" {
-    // Windows refuses public_only before any lookup or connection (vetHost).
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var t: TestCase = try .init();
     defer t.deinit();
     var other: TestServer = try .start(testing.io);
@@ -3400,6 +3455,22 @@ test "#1015: public_only checks every redirect: an allowed origin leading to loo
     // Refused, and not tried again.
     try testing.expectError(error.RefusedAddress, (try t.one()).result);
     try testing.expectEqual(0, t.net.waiting.items.len);
+}
+
+test "#1065: public_only lets an allowed server answer, on Windows too: connected to the address vetted" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    test_public_port = t.server.port();
+    defer test_public_port = 0;
+    t.net.allowed = testAllowed;
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/ok"), .public_only = true }, 0);
+    const got = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+    try testing.expect(std.mem.startsWith(u8, got, "GET /ok "));
+    // The Host header names the URL's host, not the literal connected to.
+    try testing.expect(std.mem.indexOf(u8, got, "host: 127.0.0.1:") != null);
+    const r = try (try t.one()).result;
+    try testing.expectEqualStrings("hi", r.body);
 }
 
 test "a redirect loop stops at the limit" {
@@ -3571,6 +3642,21 @@ test "live: a GET over TLS with the system's certificates, and one the store ref
         if (g.id == expired) try testing.expectError(error.Tls, g.result);
     }
     try testing.expect(got[0].id != got[1].id);
+}
+
+test "live: #1065: public_only over TLS, the certificates read first and the host named to the server (ZUI_NET_LIVE=1)" {
+    if (!(testing.environ.contains(testing.allocator, "ZUI_NET_LIVE") catch false)) return error.SkipZigTest;
+    var net: Net = .init(testing.allocator);
+    defer net.deinit();
+    net.io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    _ = try net.fetch(.{ .url = "https://example.com/", .public_only = true }, 0);
+    const got = try waitAnswersFor(&net, arena.allocator(), 1, 60_000);
+    if (got[0].result) |r| {
+        std.debug.print("\nnet live public_only: {d} {s}, {d} bytes\n", .{ r.status, r.url, r.body.len });
+    } else |err| std.debug.print("\nnet live public_only: {t}\n", .{err});
+    try testing.expectEqual(200, (try got[0].result).status);
 }
 
 test "review: chunk sizes a server makes up are refused, never a panic" {

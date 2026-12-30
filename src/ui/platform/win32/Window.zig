@@ -55,6 +55,9 @@ const clipboard = @import("clipboard.zig");
 const decor = @import("decor.zig");
 const popup = @import("popup.zig");
 const ole = @import("ole.zig");
+const uia_provider = @import("uia_provider.zig");
+const uia = @import("uia.zig");
+const semantics = @import("../../core/semantics.zig");
 const Bitmap = @import("../../render/Bitmap.zig");
 const WindowFrame = @import("../frame.zig");
 const DrawRect = @import("../../render/DrawList.zig").Rect;
@@ -184,6 +187,8 @@ ime_on: bool = true,
 system_changes: u32 = 0,
 /// #1057: the window's drop target (null: OLE refused it).
 drop_target: ?*ole.Target = null,
+/// #331: its UI Automation provider, made when a client first asks (`WM_GETOBJECT`).
+automation: ?*uia_provider.Provider = null,
 /// What the app said it takes from the drag over the window (`acceptDrag`).
 accepted: ?ole.Kind = null,
 /// Review of #1057: the app answered (`acceptDrag`) since the drag came in, and what it offered.
@@ -339,6 +344,28 @@ fn darkTitleBar(w: *Window, dark: bool) void {
     _ = w32.DwmSetWindowAttribute(w.hwnd, w32.DWMWA_USE_IMMERSIVE_DARK_MODE, &on, @sizeOf(w32.BOOL));
 }
 
+const wm_getobject = 0x003D;
+
+/// #331: the frame just shown's semantic tree, what UI Automation's elements answer from (nothing until a
+/// client asked for the window's provider).
+pub fn setSemantics(w: *Window, nodes: []const semantics.Node, title: []const u8) void {
+    if (w.automation) |p| {
+        // Review of #331: a background window's focused widget isn't the keyboard's focus.
+        p.active = w.activated;
+        p.update(nodes, title);
+    }
+}
+
+/// #331: a client asked for the window's provider and it has no tree yet: a frame wanted.
+pub fn accessWantsFrame(w: *const Window) bool {
+    return if (w.automation) |p| !p.fed else false;
+}
+
+/// #331: what screen readers asked through UI Automation since the last call (clicks, focus, values).
+pub fn takeAccessRequests(w: *Window) []const uia.Request {
+    return if (w.automation) |p| p.takeRequests() else &.{};
+}
+
 /// Destroys the window and frees its pixels; another window
 /// (`openWindow`) is freed too. The first's leaves the others open,
 /// each closed by its own `close`.
@@ -347,6 +374,8 @@ pub fn close(w: *Window) void {
     w.closePopups();
     if (w.drop_target) |t| ole.revoke(t);
     w.drop_target = null;
+    if (w.automation) |p| p.close();
+    w.automation = null;
     while (w.drops_len > 0) w.takeDrop();
     if (w.drag_out) |o| o.data.release();
     w.drag_out = null;
@@ -386,6 +415,8 @@ pub fn openWindow(w: *Window, title: []const u8, width: i32, height: i32) Error!
 /// nothing; its `wait` still runs the loop, `close` still ends it.
 pub fn retire(w: *Window) void {
     w.retired = true;
+    if (w.automation) |p| p.close(); // hidden: no screen reader's
+    w.automation = null;
     w.closePopups();
     _ = w32.ShowWindow(w.hwnd, w32.SW_HIDE);
     w.events = .{};
@@ -1093,9 +1124,15 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
 
 /// Any of the app's windows has events waiting.
 fn anyEvents(w: *const Window) bool {
-    if (w.events.len > 0) return true;
-    for (w.others.items) |o| if (o.events.len > 0) return true;
+    if (w.events.len > 0 or w.accessAsked()) return true;
+    for (w.others.items) |o| if (o.events.len > 0 or o.accessAsked()) return true;
     return false;
+}
+
+/// Review of #331: a client's request taken after the turn took the others (one calling back in while events were
+/// raised): the next turn comes without waiting for other input.
+fn accessAsked(w: *const Window) bool {
+    return if (w.automation) |p| p.requests.items.len > 0 else false;
 }
 
 /// Handles every message waiting, without blocking.
@@ -1130,6 +1167,14 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
         w32.WM_DESTROY => {
             w.gone = true;
             return 0;
+        },
+        wm_getobject => {
+            // #331: UI Automation's provider; other object ids (MSAA's) are Windows' own.
+            const object: i32 = @truncate(lparam);
+            if (object != uia_provider.root_object_id or w.retired) return null;
+            if (w.automation == null) w.automation = uia_provider.Provider.create(w.gpa, w.hwnd);
+            const p = w.automation orelse return null;
+            return p.answer(wparam, lparam);
         },
         w32.WM_SIZE => {
             if (wparam == w32.SIZE_MAXIMIZED) w.state.maximized = true;
@@ -2187,4 +2232,178 @@ test "#1057 review: dropped before any frame answered, every kind offered is rea
     w.takeDrop();
     _ = w.dropNote(.{ .drop = .{ .data = &data.iface, .x = 5, .y = 5, .own = false } });
     try testing.expectEqual(@as(usize, 1), w.drops_len);
+}
+
+test "#331, #1080: a UI Automation client on another thread reads the window's tree, invokes a button and reads a field's text" {
+    try skipOffWindows();
+    // GitHub's Windows runners have no interactive desktop: UI Automation's calls from another thread time out
+    // there (UIA_E_TIMEOUT), while they work on a desktop session. Run on a desktop (the CONTRIBUTING.md VM).
+    if (testing.environ.contains(testing.allocator, "GITHUB_ACTIONS") catch false) return error.SkipZigTest;
+    var w = try open(testing.allocator, "zui test", 200, 150);
+    defer w.close();
+    while (w.nextEvent()) |_| {}
+    const nodes = [_]semantics.Node{
+        .{ .id = @fromBackingInt(@intCast(21)), .role = .button, .label = "Press me", .value = "", .state = .{ .takes_focus = true }, .bounds = .{ .x = 10, .y = 10, .w = 80, .h = 30 }, .parent = null, .depth = 0 },
+        // #1080: a field whose text the client reads through the Text pattern.
+        .{ .id = @fromBackingInt(@intCast(22)), .role = .text_input, .label = "Note", .value = "hello world", .state = .{ .takes_focus = true }, .bounds = .{ .x = 10, .y = 50, .w = 120, .h = 24 }, .parent = null, .depth = 0 },
+    };
+    const Client = struct {
+        hwnd: w32.HWND,
+        done: std.atomic.Value(bool) = .init(false),
+        name: [32]u16 = @splat(0),
+        name_len: usize = 0,
+        control_type: i32 = 0,
+        invoked: bool = false,
+        text: [32]u16 = @splat(0),
+        text_len: usize = 0,
+        invoke_hr: i32 = 0,
+        fail: []const u8 = "",
+
+        const Hr = i32;
+        extern "ole32" fn CoInitializeEx(reserved: ?*anyopaque, coinit: u32) callconv(.winapi) Hr;
+        extern "ole32" fn CoUninitialize() callconv(.winapi) void;
+        extern "ole32" fn CoCreateInstance(clsid: *const [16]u8, outer: ?*anyopaque, ctx: u32, iid: *const [16]u8, out: *?*anyopaque) callconv(.winapi) Hr;
+        extern "oleaut32" fn SysFreeString(s: ?[*:0]u16) callconv(.winapi) void;
+
+        fn guid(a: u32, b: u16, c: u16, d: [8]u8) [16]u8 {
+            var g: [16]u8 = undefined;
+            std.mem.writeInt(u32, g[0..4], a, .little);
+            std.mem.writeInt(u16, g[4..6], b, .little);
+            std.mem.writeInt(u16, g[6..8], c, .little);
+            g[8..16].* = d;
+            return g;
+        }
+        /// Method `i` of a COM object's vtable, as `F`.
+        fn m(comptime F: type, obj: *anyopaque, i: usize) F {
+            const vt: *const [*]const *const anyopaque = @ptrCast(@alignCast(obj));
+            return @ptrCast(vt.*[i]);
+        }
+        fn release(obj: *anyopaque) void {
+            _ = m(*const fn (*anyopaque) callconv(.winapi) u32, obj, 2)(obj);
+        }
+        fn run(c: *@This()) void {
+            defer c.done.store(true, .release);
+            _ = CoInitializeEx(null, 0); // multithreaded
+            defer CoUninitialize();
+            const clsid = guid(0xff48dba4, 0x60ef, 0x4201, .{ 0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e });
+            const iid = guid(0x30cbe57d, 0xd9d0, 0x452a, .{ 0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee });
+            var auto: ?*anyopaque = null;
+            if (CoCreateInstance(&clsid, null, 1, &iid, &auto) < 0) {
+                c.fail = "CoCreateInstance";
+                return;
+            }
+            defer release(auto.?);
+            var walker: ?*anyopaque = null;
+            if (m(*const fn (*anyopaque, *?*anyopaque) callconv(.winapi) Hr, auto.?, 16)(auto.?, &walker) < 0) {
+                c.fail = "RawViewWalker";
+                return;
+            }
+            defer release(walker.?);
+            // The tree comes with the window's next frame: asked again until it's there.
+            const start = w32.GetTickCount64();
+            while (w32.GetTickCount64() - start < 10_000) {
+                var window_el: ?*anyopaque = null;
+                if (m(*const fn (*anyopaque, w32.HWND, *?*anyopaque) callconv(.winapi) Hr, auto.?, 6)(auto.?, c.hwnd, &window_el) < 0 or window_el == null) {
+                    c.fail = "ElementFromHandle";
+                    return;
+                }
+                defer release(window_el.?);
+                // The window's own parts (its title bar) come too: the button found among the children.
+                var child: ?*anyopaque = null;
+                _ = m(*const fn (*anyopaque, *anyopaque, *?*anyopaque) callconv(.winapi) Hr, walker.?, 4)(walker.?, window_el.?, &child);
+                const el = while (child) |ch| {
+                    var ty: i32 = 0;
+                    _ = m(*const fn (*anyopaque, *i32) callconv(.winapi) Hr, ch, 21)(ch, &ty);
+                    if (ty == 50000) break ch;
+                    var next: ?*anyopaque = null;
+                    _ = m(*const fn (*anyopaque, *anyopaque, *?*anyopaque) callconv(.winapi) Hr, walker.?, 6)(walker.?, ch, &next);
+                    release(ch);
+                    child = next;
+                } else {
+                    std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(50), .awake) catch {};
+                    continue;
+                };
+                defer release(el);
+                var name: ?[*:0]u16 = null;
+                _ = m(*const fn (*anyopaque, *?[*:0]u16) callconv(.winapi) Hr, el, 23)(el, &name);
+                if (name) |s| {
+                    const span = std.mem.span(s);
+                    c.name_len = @min(span.len, c.name.len);
+                    @memcpy(c.name[0..c.name_len], span[0..c.name_len]);
+                    SysFreeString(s);
+                }
+                c.control_type = 50000;
+                var pattern: ?*anyopaque = null;
+                _ = m(*const fn (*anyopaque, i32, *?*anyopaque) callconv(.winapi) Hr, el, 16)(el, 10000, &pattern);
+                if (pattern) |p| {
+                    defer release(p);
+                    c.invoke_hr = m(*const fn (*anyopaque) callconv(.winapi) Hr, p, 3)(p);
+                    c.invoked = c.invoke_hr >= 0;
+                } else {
+                    c.fail = "no Invoke pattern";
+                }
+                // #1080: the field (an Edit) among the children: its Text pattern's whole range read.
+                var sib: ?*anyopaque = null;
+                _ = m(*const fn (*anyopaque, *anyopaque, *?*anyopaque) callconv(.winapi) Hr, walker.?, 6)(walker.?, el, &sib);
+                const field = sib orelse {
+                    c.fail = "no field after the button";
+                    return;
+                };
+                defer release(field);
+                var tp: ?*anyopaque = null;
+                _ = m(*const fn (*anyopaque, i32, *?*anyopaque) callconv(.winapi) Hr, field, 16)(field, 10014, &tp);
+                const text_pattern = tp orelse {
+                    c.fail = "no Text pattern";
+                    return;
+                };
+                defer release(text_pattern);
+                var doc: ?*anyopaque = null;
+                if (m(*const fn (*anyopaque, *?*anyopaque) callconv(.winapi) Hr, text_pattern, 7)(text_pattern, &doc) < 0 or doc == null) {
+                    c.fail = "DocumentRange";
+                    return;
+                }
+                defer release(doc.?);
+                var got: ?[*:0]u16 = null;
+                if (m(*const fn (*anyopaque, i32, *?[*:0]u16) callconv(.winapi) Hr, doc.?, 12)(doc.?, -1, &got) < 0) {
+                    c.fail = "GetText";
+                    return;
+                }
+                if (got) |g| {
+                    const span = std.mem.span(g);
+                    c.text_len = @min(span.len, c.text.len);
+                    @memcpy(c.text[0..c.text_len], span[0..c.text_len]);
+                    SysFreeString(g);
+                }
+                return;
+            }
+            c.fail = "no child within 10 s";
+        }
+    };
+    var client: Client = .{ .hwnd = w.hwnd };
+    const t = try std.Thread.spawn(.{}, Client.run, .{&client});
+    var clicks: usize = 0;
+    const start = w32.GetTickCount64();
+    while (!client.done.load(.acquire) and w32.GetTickCount64() - start < 15_000) {
+        _ = try w.wait(20);
+        // As `Ui.run` does: a provider asked for wants a frame, whose tree it then answers from.
+        if (w.accessWantsFrame()) w.setSemantics(&nodes, "zui test");
+        for (w.takeAccessRequests()) |r| if (r == .click) {
+            clicks += 1;
+            try testing.expectEqual(@as(f32, 50), r.click.x);
+        };
+    }
+    t.join();
+    if (client.fail.len > 0) std.debug.print("UI Automation client: {s}\n", .{client.fail});
+    try testing.expectEqualStrings("", client.fail);
+    try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Press me"), client.name[0..client.name_len]);
+    try testing.expectEqual(@as(i32, 50000), client.control_type);
+    if (!client.invoked) std.debug.print("UI Automation client: Invoke 0x{x}\n", .{@as(u32, @bitCast(client.invoke_hr))});
+    try testing.expect(client.invoked);
+    try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("hello world"), client.text[0..client.text_len]);
+    // The invoke's click is taken by the next turn.
+    _ = try w.wait(20);
+    for (w.takeAccessRequests()) |r| if (r == .click) {
+        clicks += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), clicks);
 }

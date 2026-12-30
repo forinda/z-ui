@@ -549,6 +549,9 @@ test {
     _ = @import("platform/win32/services.zig");
     _ = @import("platform/win32/tray.zig");
     _ = @import("platform/win32/print.zig");
+    _ = @import("platform/win32/uia.zig");
+    _ = @import("platform/win32/uia_text.zig");
+    if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/uia_provider.zig");
     if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/Desktop.zig");
     if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/ole.zig");
     _ = @import("platform/x11/auth.zig");
