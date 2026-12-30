@@ -2360,6 +2360,7 @@ pub fn Ui(comptime App: type) type {
                             .ready => |m| switch (m.value) {
                                 .image => |img| _ = try w.imageView(f, @src(), r, .{ .still = .{ .pixels = img.pixels, .width = img.width, .height = img.height } }, optsOf(w.ImageViewOptions, p, a.path)),
                                 .animation => |*an| _ = try w.imageView(f, @src(), r, .{ .animated = an }, optsOf(w.ImageViewOptions, p, a.path)),
+                                .video => |*v| _ = try w.imageView(f, @src(), r, .{ .still = .{ .pixels = v.poster.pixels, .width = v.poster.width, .height = v.poster.height } }, optsOf(w.ImageViewOptions, p, a.path)),
                                 else => try drawPicture(f, r, .{ .ready = m }, .{ .label = p.label }, a.path),
                             },
                             else => |st| try drawPicture(f, r, st, .{ .label = p.label }, a.path),
@@ -2925,6 +2926,8 @@ fn drawPicture(f: *Frame, r: Rect, st: Asset, p: anytype, path: u64) !void {
             switch (m.value) {
                 .image => |img| try w.image(f, r, .{ .pixels = img.pixels, .width = img.width, .height = img.height }, opts),
                 .animation => |*an| try w.animation(f, @src(), r, an, opts),
+                // #982: a video's poster, its first frame.
+                .video => |*v| try w.image(f, r, .{ .pixels = v.poster.pixels, .width = v.poster.width, .height = v.poster.height }, opts),
                 // A sound isn't a picture: nothing drawn, named if labelled (#815).
                 .sound => if (label_.len > 0) try f.describe(.{ .role = .image, .label = label_, .bounds = r }),
                 .vector, .document => {

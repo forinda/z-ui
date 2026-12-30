@@ -664,6 +664,8 @@ fn costOf(m: *const Media, j: *const Job) usize {
             .path => j.read_len,
         },
         .sound => |p| p.samples.len * @sizeOf(f32),
+        // #982: its bytes (the packets borrow them) and its poster.
+        .video => |v| v.bytes.len + v.poster.pixels.len * 4,
     };
 }
 
