@@ -717,13 +717,13 @@ pub const Provider = struct {
         const first = !p.fed;
         p.fed = true;
         if (UiaClientsAreListening() == 0) {
-            p.focus_key = if (p.snap.focused()) |i| p.snap.keys[i] else 0;
+            p.focus_key = p.focusKey();
             return;
         }
         // The first tree comes after a client asked (an empty root meanwhile): it reads the children again.
         if (first) {
             _ = UiaRaiseStructureChangedEvent(&p.root.simple, structure_children_invalidated, null, 0);
-            p.focus_key = if (p.snap.focused()) |i| p.snap.keys[i] else 0;
+            p.focus_key = p.focusKey();
             return;
         }
         p.raise();
@@ -759,7 +759,7 @@ pub const Provider = struct {
             if (c.range) if (a.range) |ra| if (b.range) |rb| changed(e, prop_range_value, realOf(ra.value), realOf(rb.value));
             if (c.enabled) changed(e, prop_enabled, boolOf(!a.state.disabled), boolOf(!b.state.disabled));
         }
-        const key = if (p.snap.focused()) |i| p.snap.keys[i] else 0;
+        const key = p.focusKey();
         if (key != p.focus_key) {
             p.focus_key = key;
             if (key != 0) if (p.elementFor(key)) |e| {
@@ -767,6 +767,13 @@ pub const Provider = struct {
                 _ = e.release();
             } else |_| {};
         }
+    }
+
+    /// The keyboard's focus: the focused node's key while the window is active, else none (review of #331), so a
+    /// window coming back to the front with the same widget focused tells it again.
+    fn focusKey(p: *const Provider) u64 {
+        if (!p.active) return 0;
+        return if (p.snap.focused()) |i| p.snap.keys[i] else 0;
     }
 
     fn changed(e: *Element, id: i32, old: VARIANT, new: VARIANT) void {
@@ -850,7 +857,12 @@ test "#331: elements answer from the tree, navigate it, and their patterns' requ
     try std.testing.expectEqual(@as(i16, 0), v.v.b);
     try std.testing.expectEqual(S_OK, p.root.root.vt.GetFocus(&p.root.root, &out));
     try std.testing.expectEqual(@as(?*anyopaque, null), out);
+    // Its frames meanwhile tell no focus; back in front, the same widget's focus is told again.
+    p.update(&nodes, "Test");
+    try std.testing.expectEqual(@as(u64, 0), p.focus_key);
     p.active = true;
+    p.update(&nodes, "Test");
+    try std.testing.expectEqual(ofSimple(ok).key, p.focus_key);
     try std.testing.expectEqual(S_OK, ok.vt.GetPropertyValue(ok, prop_has_focus, &v));
     try std.testing.expectEqual(@as(i16, -1), v.v.b);
     defer _ = slider.vt.Release(slider);
