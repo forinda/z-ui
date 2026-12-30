@@ -297,6 +297,7 @@ const win = struct {
     const IO_REPARSE_TAG_AF_UNIX = 0x80000023;
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
     const ERROR_ALREADY_EXISTS = 183;
+    const ERROR_INVALID_PARAMETER = 87;
     const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     const STILL_ACTIVE = 259;
     const WIN32_FIND_DATAW = extern struct {
@@ -339,9 +340,10 @@ const win = struct {
         return a != INVALID_FILE_ATTRIBUTES and a & FILE_ATTRIBUTE_DIRECTORY != 0 and a & FILE_ATTRIBUTE_REPARSE_POINT == 0;
     }
 
-    /// Whether process `pid` is running.
+    /// Whether process `pid` may be running: only no such process (`ERROR_INVALID_PARAMETER`) says it isn't; a
+    /// process we may not query (review of #1078) is kept.
     fn alive(pid: i32) bool {
-        const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, @bitCast(pid)) orelse return false;
+        const h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, @bitCast(pid)) orelse return GetLastError() != ERROR_INVALID_PARAMETER;
         defer _ = CloseHandle(h);
         var code: u32 = 0;
         return GetExitCodeProcess(h, &code) == 0 or code == STILL_ACTIVE;

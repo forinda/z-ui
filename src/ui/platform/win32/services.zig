@@ -23,25 +23,31 @@ const windows = builtin.os.tag == .windows;
 
 /// The largest secret Credential Manager keeps (`CRED_MAX_CREDENTIAL_BLOB_SIZE`, 5 × 512 bytes): past it `TooLarge`.
 pub const max_secret = 5 * 512;
-/// The longest target name, in UTF-16 units with its NUL: "zui:" and the two parts are within it.
-const max_target = 4 + 255 + 1 + secrets.max_account + 1;
+/// The longest target name, in UTF-16 units with its NUL: "zui:" and the two parts in hex are within it.
+const max_target = 4 + 2 * 255 + 1 + 2 * secrets.max_account + 1;
 
-/// The credential's name: `zui:<app id>:<account>`, NUL-ended UTF-16 into `buf`; null when it isn't UTF-8.
+/// The credential's name: `zui:<app id>:<account>`, each in hex (Credential Manager matches names case aside:
+/// review of #1078, so `Alice` and `alice` are two), NUL-ended UTF-16 into `buf`; null past its room. What people
+/// read is the credential's user name (the account) and comment (the label).
 pub fn targetName(buf: *[max_target]u16, key: secrets.Key) ?[:0]u16 {
     var utf8: [max_target]u8 = undefined;
-    const text = std.fmt.bufPrint(&utf8, "zui:{s}:{s}", .{ key.app_id, key.account }) catch return null;
+    const text = std.fmt.bufPrint(&utf8, "zui:{x}:{x}", .{ key.app_id, key.account }) catch return null;
     const n = std.unicode.utf8ToUtf16Le(buf[0 .. buf.len - 1], text) catch return null;
     buf[n] = 0;
     return buf[0..n :0];
 }
 
-test "#1062: a credential's name is zui:<app id>:<account> in UTF-16; text that isn't UTF-8 none" {
+test "#1062: a credential's name is zui:<app id>:<account> in hex, so accounts apart only by case stay apart" {
     var buf: [max_target]u16 = undefined;
-    const name = targetName(&buf, .{ .app_id = "org.example.Notes", .account = "ada@example.org" }).?;
     var back: [max_target]u8 = undefined;
-    const n = try std.unicode.utf16LeToUtf8(&back, name);
-    try std.testing.expectEqualStrings("zui:org.example.Notes:ada@example.org", back[0..n]);
-    try std.testing.expectEqual(null, targetName(&buf, .{ .app_id = "org.example.Notes", .account = "\xff" }));
+    const name = targetName(&buf, .{ .app_id = "org.A", .account = "Al" }).?;
+    try std.testing.expectEqualStrings("zui:6f72672e41:416c", back[0..try std.unicode.utf16LeToUtf8(&back, name)]);
+    var other: [max_target]u16 = undefined;
+    var back2: [max_target]u8 = undefined;
+    const lower = targetName(&other, .{ .app_id = "org.A", .account = "al" }).?;
+    try std.testing.expectEqualStrings("zui:6f72672e41:616c", back2[0..try std.unicode.utf16LeToUtf8(&back2, lower)]);
+    const long: [secrets.max_account]u8 = @splat('\xff');
+    try std.testing.expect(targetName(&buf, .{ .app_id = "org.A", .account = &long }) != null);
 }
 
 /// The keyring's answers between frames, as the Secret Service's (`takeAnswers`, `wipeHanded`): each op done at
@@ -378,6 +384,11 @@ pub const Hotkeys = struct {
                 return error.OutOfMemory;
             };
             h.names.appendAssumeCapacity(name);
+            // Review of #1078: an id a press can't carry is left unbound, as the portal's.
+            if (s.id.len > max_id) {
+                h.bound.appendAssumeCapacity(false);
+                continue;
+            }
             const key = s.key orelse {
                 h.bound.appendAssumeCapacity(false);
                 continue;

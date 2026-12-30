@@ -5267,7 +5267,12 @@ fn retireMain(ui: *Ui, window: anytype) bool {
     if (!@hasDecl(W, "retire")) return false;
     var open = ui.windows.queued.items.len > 0; // to open next turn
     for (ui.windows.open.items) |x| open = open or !x.close_now;
-    if (!open) return false;
+    if (!open) {
+        // Review of #1078: the last window's hold let go as `run` returns, not at the desktop's end.
+        ui.keep_awake = .{};
+        ui.syncAwake() catch {};
+        return false;
+    }
     window.retire();
     ui.windows.main_gone = true;
     // Its reads go too: nothing it read is kept for it (#835's sweep).

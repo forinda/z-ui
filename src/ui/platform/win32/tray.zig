@@ -15,8 +15,8 @@
 //! https://learn.microsoft.com/en-us/windows/win32/shell/taskbar (TaskbarCreated)
 //!
 //! ponytail: no scrolls (the notification area sends none) or middle clicks; balloons, not toasts with buttons
-//! (WinRT's ToastNotificationManager needs an AppUserModelID and a shortcut: a follow-up); one balloon at a time,
-//! a new one replacing it.
+//! (WinRT's ToastNotificationManager needs an AppUserModelID and a shortcut: a follow-up); balloons the shell queues reported
+//! in the order it shows them, a withdrawn queued one still shown.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -106,20 +106,23 @@ fn hasKids(entries: []const tray_.Entry, i: usize) bool {
 
 const NIN_SELECT = 0x400;
 const NIN_KEYSELECT = 0x401;
+const NIN_BALLOONSHOW = 0x402;
 const NIN_BALLOONHIDE = 0x403;
 const NIN_BALLOONTIMEOUT = 0x404;
 const NIN_BALLOONUSERCLICK = 0x405;
 const WM_CONTEXTMENU = 0x007B;
 
 /// What the icon's callback said (version 4: the event in `lparam`'s low word, the place in `wparam`).
-pub const Callback = union(enum) { activate: tray_.Point, menu: tray_.Point, balloon_clicked, balloon_gone, other };
+pub const Callback = union(enum) { activate: tray_.Point, menu: tray_.Point, balloon_shown, balloon_clicked, balloon_gone, other };
 
+/// The icon's callback message read: `wparam` and `lparam` as Windows sent them (version 4).
 pub fn callbackOf(wparam: usize, lparam: isize) Callback {
     const event: u16 = @truncate(@as(usize, @bitCast(lparam)));
     const at: tray_.Point = .{ .x = @as(i16, @bitCast(@as(u16, @truncate(wparam)))), .y = @as(i16, @bitCast(@as(u16, @truncate(wparam >> 16)))) };
     return switch (event) {
         NIN_SELECT, NIN_KEYSELECT => .{ .activate = at },
         WM_CONTEXTMENU => .{ .menu = at },
+        NIN_BALLOONSHOW => .balloon_shown,
         NIN_BALLOONUSERCLICK => .balloon_clicked,
         NIN_BALLOONTIMEOUT, NIN_BALLOONHIDE => .balloon_gone,
         else => .other,
@@ -168,6 +171,7 @@ test "#1061: the icon's callback: a click, the menu, a balloon clicked or gone" 
     try std.testing.expectEqual(Callback{ .activate = .{ .x = 30, .y = 40 } }, callbackOf(at, NIN_SELECT));
     try std.testing.expectEqual(Callback{ .menu = .{ .x = 30, .y = 40 } }, callbackOf(at, WM_CONTEXTMENU | (1 << 16)));
     try std.testing.expectEqual(Callback.balloon_clicked, callbackOf(0, NIN_BALLOONUSERCLICK));
+    try std.testing.expectEqual(Callback.balloon_shown, callbackOf(0, NIN_BALLOONSHOW));
     try std.testing.expectEqual(Callback.balloon_gone, callbackOf(0, NIN_BALLOONTIMEOUT));
     try std.testing.expectEqual(Callback.other, callbackOf(0, 0x200));
 }
@@ -245,7 +249,8 @@ const TPM_RETURNCMD = 0x100;
 const TPM_RIGHTBUTTON = 0x2;
 const TPM_NONOTIFY = 0x80;
 const GWLP_USERDATA = -21;
-const HWND_MESSAGE: isize = -3;
+const WS_POPUP: u32 = 0x80000000;
+const WS_EX_TOOLWINDOW: u32 = 0x80;
 const IDI_APPLICATION: usize = 32512;
 const SM_CXSMICON = 49;
 
@@ -289,11 +294,22 @@ const State = struct {
     added: bool = false,
     data: NOTIFYICONDATAW = .{},
     icon: ?HICON = null,
+    /// What `icon` was made of (its pixels' hash): made again only when they change (review of #1078).
+    icon_key: u64 = 0,
     /// An item was asked for (else the icon is there only for a balloon).
     wanted: bool = false,
-    /// The balloon showing: its notification's id and default action.
-    balloon: ?notification.Action = null,
+    /// Review of #1078: the balloons the shell took and hasn't shown yet, oldest first (Windows queues one sent
+    /// while another shows), and the one on screen (its `NIN_BALLOONSHOW` came): each its id and default action,
+    /// "-" for none. A click is the one on screen's.
+    queued: [max_queued]notification.Action = undefined,
+    queued_len: u8 = 0,
+    shown: ?notification.Action = null,
+
+    fn busy(s: *const State) bool {
+        return s.shown != null or s.queued_len > 0;
+    }
 };
+const max_queued = 4;
 
 /// The tray icon and balloons, as `Ui.Desktop.tray`: `events` heard since the last frame.
 pub const Tray = struct {
@@ -301,6 +317,7 @@ pub const Tray = struct {
     state: ?*State = null,
     events: std.ArrayList(tray_.Event) = .empty,
 
+    /// Takes the icon away and frees all it holds.
     pub fn deinit(t: *Tray) void {
         if (t.state) |s| {
             remove(s);
@@ -314,6 +331,7 @@ pub const Tray = struct {
         t.events.deinit(t.gpa);
     }
 
+    /// Forgets the events the last frame heard.
     pub fn clearEvents(t: *Tray) void {
         t.events.clearRetainingCapacity();
     }
@@ -331,7 +349,9 @@ pub const Tray = struct {
         s.* = .{ .gpa = t.gpa, .arena = .init(t.gpa) };
         const class = std.unicode.utf8ToUtf16LeStringLiteral("zui.tray");
         _ = api.RegisterClassExW(&.{ .lpfnWndProc = proc, .hInstance = api.GetModuleHandleW(null), .lpszClassName = class });
-        s.hwnd = api.CreateWindowExW(0, class, class, 0, 0, 0, 0, 0, HWND_MESSAGE, null, api.GetModuleHandleW(null), null) orelse {
+        // A top-level window never shown, not a message-only one: those hear no broadcasts, and TaskbarCreated is
+        // one (review of #1078).
+        s.hwnd = api.CreateWindowExW(WS_EX_TOOLWINDOW, class, class, WS_POPUP, 0, 0, 0, 0, 0, null, api.GetModuleHandleW(null), null) orelse {
             log.info("tray: no window for its icon", .{});
             t.gpa.destroy(s);
             return null;
@@ -347,11 +367,13 @@ pub const Tray = struct {
         const it = item orelse {
             if (t.state) |s| {
                 s.wanted = false;
-                if (s.balloon == null) remove(s);
+                if (!s.busy()) remove(s);
             }
             return;
         };
         const s = t.ensure() orelse return;
+        // Review of #1078: out of memory below leaves no menu, never one on memory reused.
+        s.entries = &.{};
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
         const entries = try a.alloc(tray_.Entry, @min(it.menu.len, tray_.max_entries));
@@ -365,17 +387,28 @@ pub const Tray = struct {
         var d = s.data;
         wideInto(&d.szTip, if (it.tooltip.len > 0) it.tooltip else it.title);
         const side: u16 = @intCast(std.math.clamp(api.GetSystemMetrics(SM_CXSMICON), 16, 256));
-        if (pick(it.icons, side)) |p| if (iconOf(p)) |icon| {
-            if (s.icon) |old| _ = api.DestroyIcon(old);
-            s.icon = icon;
-        };
+        if (pick(it.icons, side)) |p| {
+            var h: std.hash.Wyhash = .init(p.width);
+            h.update(p.argb);
+            const key = h.final() | 1; // never 0: none
+            if (key != s.icon_key) if (iconOf(p)) |icon| {
+                if (s.icon) |old| _ = api.DestroyIcon(old);
+                s.icon = icon;
+                s.icon_key = key;
+            };
+        } else if (s.icon) |old| {
+            // None now (review of #1078): the app's icon again.
+            _ = api.DestroyIcon(old);
+            s.icon = null;
+            s.icon_key = 0;
+        }
         d.hIcon = s.icon orelse api.LoadIconW(null, IDI_APPLICATION);
         if (std.meta.eql(d.szTip, s.data.szTip) and d.hIcon == s.data.hIcon and s.added) return;
         s.data = d;
         show(s);
     }
 
-    /// A balloon on the icon (the app's icon brought for it when no tray is asked for), replacing one showing.
+    /// A balloon on the icon (the app's icon brought for it when no tray is asked for), after any on screen.
     pub fn notify(t: *Tray, n: notification.Notification) notification.Error!void {
         const s = t.ensure() orelse return error.NoPortal;
         if (s.data.hIcon == null) s.data.hIcon = api.LoadIconW(null, IDI_APPLICATION);
@@ -385,17 +418,28 @@ pub const Tray = struct {
         wideInto(&d.szInfo, if (n.body.len > 0) n.body else " "); // an empty one shows nothing
         d.dwInfoFlags = NIIF_NONE;
         // "-": none to report when clicked (an action's name is never one).
-        s.balloon = notification.Action.init(n.id, if (n.default_action.len > 0) n.default_action else "-");
-        if (!s.added) add(s, &d) else _ = api.Shell_NotifyIconW(NIM_MODIFY, &d);
+        const b = notification.Action.init(n.id, if (n.default_action.len > 0) n.default_action else "-") orelse return error.InvalidNotification;
+        // Review of #1078: kept only once the shell took it.
+        if (!s.added) add(s, &d) else if (api.Shell_NotifyIconW(NIM_MODIFY, &d) == 0) return error.NoPortal;
         if (!s.added) return error.NoPortal;
+        if (s.queued_len == max_queued) {
+            std.mem.copyForwards(notification.Action, s.queued[0 .. max_queued - 1], s.queued[1..max_queued]);
+            s.queued_len -= 1;
+        }
+        s.queued[s.queued_len] = b;
+        s.queued_len += 1;
     }
 
-    /// Takes the balloon of `id` away, if it's the one showing.
-    pub fn withdraw(t: *Tray, id: []const u8) void {
+    /// Takes the balloon of `which` away if it shows; one still queued reports nothing when it shows
+    /// (`ponytail:` the shell can't take back a queued balloon).
+    pub fn withdraw(t: *Tray, which: []const u8) void {
         const s = t.state orelse return;
-        const b = s.balloon orelse return;
-        if (!std.mem.eql(u8, b.id(), id)) return;
-        balloonGone(s);
+        for (s.queued[0..s.queued_len]) |*q| if (std.mem.eql(u8, q.id(), which)) {
+            q.* = notification.Action.init(which, "-").?;
+        };
+        const b = s.shown orelse return;
+        if (!std.mem.eql(u8, b.id(), which)) return;
+        dismiss(s);
     }
 
     /// What the window heard, for the next frame: tray events, then clicked balloons' actions into `actions`.
@@ -437,9 +481,16 @@ fn remove(s: *State) void {
     s.added = false;
 }
 
+/// The balloon on screen went (clicked, timed out, closed): the icon too when it came only for balloons.
 fn balloonGone(s: *State) void {
-    s.balloon = null;
-    if (!s.wanted) return remove(s);
+    s.shown = null;
+    if (!s.wanted and !s.busy()) remove(s);
+}
+
+/// Takes the balloon on screen away.
+fn dismiss(s: *State) void {
+    s.shown = null;
+    if (!s.wanted and !s.busy()) return remove(s);
     var d = s.data;
     d.uFlags |= NIF_INFO;
     d.szInfo[0] = 0; // an empty text takes the balloon away
@@ -464,15 +515,23 @@ fn proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) callconv(.winapi) is
     if (msg == s.taskbar_created and s.taskbar_created != 0) {
         // Explorer restarted: the icon is gone with it.
         s.added = false;
-        if (s.wanted or s.balloon != null) show(s);
+        // The shell's balloons went with it.
+        s.shown = null;
+        s.queued_len = 0;
+        if (s.wanted) show(s);
         return 0;
     }
     if (msg != callback_message) return api.DefWindowProcW(hwnd, msg, wparam, lparam);
     switch (callbackOf(wparam, lparam)) {
         .activate => |p| if (s.events.items.len < tray_.max_events) s.events.append(s.gpa, .{ .activate = p }) catch {},
         .menu => |p| showMenu(s, p),
+        .balloon_shown => if (s.queued_len > 0) {
+            s.shown = s.queued[0];
+            std.mem.copyForwards(notification.Action, s.queued[0 .. s.queued_len - 1], s.queued[1..s.queued_len]);
+            s.queued_len -= 1;
+        },
         .balloon_clicked => {
-            if (s.balloon) |b| if (!std.mem.eql(u8, b.name(), "-")) s.clicked.append(s.gpa, b) catch {};
+            if (s.shown) |b| if (!std.mem.eql(u8, b.name(), "-")) s.clicked.append(s.gpa, b) catch {};
             balloonGone(s);
         },
         .balloon_gone => balloonGone(s),

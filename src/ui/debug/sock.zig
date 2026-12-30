@@ -473,7 +473,8 @@ pub const Client = struct {
 
     /// What came, into `buf`, waiting until `deadline` (null: for as long as it takes); 0 once the app hung up.
     pub fn read(c: Client, buf: []u8, deadline: ?i64) Error!usize {
-        while (true) switch (recv(c.fd, buf)) {
+        // Review of #1078: past it, even with bytes waiting (an app sending lines but never the reply).
+        while (true) switch (if (deadline != null and nowMs() >= deadline.?) return error.TimedOut else recv(c.fd, buf)) {
             .bytes => |n| return n,
             .eof => return 0,
             .again => try c.waitFor(false, deadline),
