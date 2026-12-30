@@ -309,6 +309,8 @@ pub const media = struct {
     pub const Video = video.Video;
     /// #984: Matroska and WebM files' tracks and packets.
     pub const mkv = @import("media/mkv.zig");
+    /// #983: MP4 and QuickTime: tracks and packets.
+    pub const mp4 = @import("media/mp4.zig");
     /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
     pub const vp8 = @import("media/vp8.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
@@ -638,6 +640,8 @@ test {
     _ = @import("media/vp8l.zig");
     _ = @import("media/vp8.zig");
     _ = @import("media/vp8_inter.zig");
+    _ = @import("media/isobmff.zig");
+    _ = @import("media/mp4.zig");
     _ = @import("media/xml.zig");
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");
