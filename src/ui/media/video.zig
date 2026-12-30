@@ -370,6 +370,8 @@ pub const Player = struct {
     /// Frames decoded but never shown, late (counted; `Stats`).
     dropped: u64 = 0,
     failures: u32 = 0,
+    /// `max_failures` reached: nothing more decoded; `failed` once the frames queued have shown.
+    failing: bool = false,
 
     pub const State = enum {
         ready,
@@ -414,6 +416,7 @@ pub const Player = struct {
 
     pub fn play(p: *Player, wall_ns: i64) void {
         if (p.state == .ended) {
+            p.state = .ready; // review of #982: so it ends again
             p.seekTo(0);
             p.clock.seek(0, wall_ns);
         }
@@ -443,16 +446,32 @@ pub const Player = struct {
         p.ahead = 0;
         p.decoder.reset();
         p.failures = 0;
+        p.failing = false;
+        if (p.state == .failed) p.state = .ready;
         const v = p.video;
         const first = v.packet(0).pts_ns;
         const key = v.keyframeBefore(first + t_ns);
         var i = key;
+        var got = false;
         while (i < v.packetCount()) : (i += 1) {
             const pk = v.packet(i);
             if (pk.pts_ns - first > t_ns and i > key) break;
-            p.decoder.decode(pk, p.shown.pixels) catch continue;
-            p.shown_pts = pk.pts_ns - first;
+            // Review of #982: a seek's failures count as playing's do.
+            p.decoder.decode(pk, p.shown.pixels) catch {
+                p.failures += 1;
+                if (p.failures >= p.opts.max_failures) {
+                    i += 1;
+                    p.state = .failed;
+                    break;
+                }
+                continue;
+            };
+            p.failures = 0;
+            got = true;
         }
+        // Nothing at the time asked decoded: black there, never a picture of another time.
+        if (!got) @memset(p.shown.pixels, 0xFF000000);
+        p.shown_pts = t_ns;
         p.next = i;
     }
 
@@ -477,28 +496,30 @@ pub const Player = struct {
                 p.ahead -= 1;
                 took = true;
             }
-            if (p.ahead > 0 or p.next >= v.packetCount() or p.state == .failed) break;
+            if (p.ahead > 0 or p.next >= v.packetCount() or p.state == .failed or p.failing) break;
         }
         p.fill(first);
+        if (p.failing and p.ahead == 0) p.state = .failed;
         if (p.ahead == 0 and p.next >= v.packetCount() and p.state == .ready and now >= v.duration_ns) {
             p.state = .ended;
             p.clock.pause(wall_ns);
             p.clock.seek(v.duration_ns, wall_ns);
         }
-        const due: ?i64 = if (p.ahead > 0) p.pts[p.head] else if (p.state == .ready and p.next >= v.packetCount()) v.duration_ns else null;
+        const due: ?i64 = if (p.state == .failed) null else if (p.ahead > 0) p.pts[p.head] else if (p.state == .ready and p.next >= v.packetCount()) v.duration_ns else null;
         return .{ .image = &p.shown, .next_wall_ns = if (due) |d| p.clock.wallAt(d) else null };
     }
 
     /// Packets decoded into free slots until the queue is full or the packets end.
     fn fill(p: *Player, first: i64) void {
         const v = p.video;
-        while (p.ahead < p.slots.len and p.next < v.packetCount() and p.state != .failed) {
+        while (p.ahead < p.slots.len and p.next < v.packetCount() and p.state != .failed and !p.failing) {
             const pk = v.packet(p.next);
             p.next += 1;
             const slot = (p.head + p.ahead) % p.slots.len;
             p.decoder.decode(pk, p.slots[slot]) catch {
                 p.failures += 1;
-                if (p.failures >= p.opts.max_failures) p.state = .failed;
+                // Review of #982: the frames queued still show; `update` fails it once they have.
+                if (p.failures >= p.opts.max_failures) p.failing = true;
                 continue;
             };
             p.failures = 0;
@@ -692,4 +713,77 @@ test "#984: a WebM's tracks named; its VP8 video Unsupported until a decoder com
     try testing.expectEqual(Codec.webvtt, Codec.ofMatroska("D_WEBVTT/SUBTITLES"));
     try testing.expectEqual(Codec.other, Codec.ofMatroska("V_MS/VFW/FOURCC"));
     try testing.expectError(error.Unsupported, Video.open(testing.allocator, @embedFile("testdata/mkv/vp8_opus.webm"), .{}));
+}
+
+test "review of #982: played again it ends again; a seek's failures count; failing waits for the frames queued" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 4, 4);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{});
+    defer p.deinit();
+    p.play(0);
+    _ = p.update(1000 * ms);
+    try testing.expectEqual(Player.State.ended, p.state);
+    p.play(2000 * ms);
+    try testing.expectEqual(Player.State.ready, p.state);
+    p.pause(2050 * ms);
+    p.play(3000 * ms); // a pause in the replay doesn't start it over
+    try testing.expectEqual(@as(u8, 1), red(p.update(3000 * ms).image));
+    _ = p.update(9000 * ms);
+    try testing.expectEqual(Player.State.ended, p.state);
+    try testing.expectEqual(v.duration_ns, p.clock.at(99_000 * ms));
+
+    // Keyframes at 0 and 80 ms, the one at 40 ms broken: a seek back onto it shows black, not 80 ms's picture.
+    const broken = try test_video.encode(gpa, 2, 2, &.{
+        .{ .pts_ms = 0, .keyframe = true, .data = &.{ 10, 0, 0 } },
+        .{ .pts_ms = 40, .keyframe = true, .data = &.{ 1, 2 } },
+        .{ .pts_ms = 80, .keyframe = true, .data = &.{ 30, 0, 0 } },
+    });
+    defer gpa.free(broken);
+    var bv = try Video.open(gpa, broken, .{});
+    defer bv.deinit();
+    var bp = try Player.init(gpa, &bv, .{});
+    defer bp.deinit();
+    bp.seek(80 * ms, 0);
+    try testing.expectEqual(@as(u8, 30), red(bp.update(0).image));
+    bp.seek(40 * ms, 0);
+    try testing.expectEqual(@as(u32, 0xFF000000), bp.shown.pixels[0]);
+    try testing.expectEqual(@as(i64, 40 * ms), bp.shown_pts);
+
+    // Deltas only, all at 0 ms: the seek at init counts them and fails.
+    const deltas = try test_video.encode(gpa, 2, 2, &.{
+        .{ .pts_ms = 0, .keyframe = false, .data = &.{ 1, 1, 1 } },
+        .{ .pts_ms = 0, .keyframe = false, .data = &.{ 1, 1, 1 } },
+        .{ .pts_ms = 0, .keyframe = false, .data = &.{ 1, 1, 1 } },
+    });
+    defer gpa.free(deltas);
+    var dv = try Video.open(gpa, deltas, .{});
+    defer dv.deinit();
+    var dp = try Player.init(gpa, &dv, .{ .max_failures = 2 });
+    defer dp.deinit();
+    _ = dp.update(0);
+    try testing.expectEqual(Player.State.failed, dp.state);
+
+    // Pictures at 0 and 40 ms, then two broken: the 40 ms frame still shows, then it fails with no deadline.
+    const tail = try test_video.encode(gpa, 2, 2, &.{
+        .{ .pts_ms = 0, .keyframe = true, .data = &.{ 1, 0, 0 } },
+        .{ .pts_ms = 40, .keyframe = true, .data = &.{ 2, 0, 0 } },
+        .{ .pts_ms = 80, .keyframe = false, .data = &.{1} },
+        .{ .pts_ms = 120, .keyframe = false, .data = &.{1} },
+    });
+    defer gpa.free(tail);
+    var tv = try Video.open(gpa, tail, .{});
+    defer tv.deinit();
+    var tp = try Player.init(gpa, &tv, .{ .max_failures = 2 });
+    defer tp.deinit();
+    tp.play(0);
+    const first = tp.update(0);
+    try testing.expectEqual(Player.State.ready, tp.state);
+    try testing.expectEqual(@as(?i64, 40 * ms), first.next_wall_ns);
+    const second = tp.update(50 * ms);
+    try testing.expectEqual(@as(u8, 2), red(second.image));
+    try testing.expectEqual(Player.State.failed, tp.state);
+    try testing.expectEqual(@as(?i64, null), second.next_wall_ns);
 }
