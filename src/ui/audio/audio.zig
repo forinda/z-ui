@@ -106,6 +106,8 @@ const Slot = struct {
     source: Source,
     /// Where it reads, in its own frames.
     pos: f64 = 0,
+    /// Seconds mixed since it started, was moved or went on after a pause (#1094): what of the latency is its own.
+    mixed: f64 = 0,
     loop: bool,
     volume: f32,
     paused: bool,
@@ -178,6 +180,7 @@ pub const Mixer = struct {
     pub fn pause(m: *Mixer, v: Voice, paused: bool) void {
         if (m.get(v)) |s| {
             if (paused and !s.paused) m.cut = true;
+            if (!paused and s.paused) s.mixed = 0;
             s.paused = paused;
         }
     }
@@ -208,6 +211,7 @@ pub const Mixer = struct {
         const len: f64 = @floatFromInt(p.frames());
         const at = if (std.math.isNan(seconds)) 0 else seconds * @as(f64, @floatFromInt(p.rate));
         s.pos = std.math.clamp(at, 0, len);
+        s.mixed = 0;
         if (!s.paused) m.cut = true;
     }
 
@@ -216,6 +220,15 @@ pub const Mixer = struct {
             .sound => |i| if (m.sounds[i]) |*p| p else null,
             .stream => null,
         };
+    }
+
+    /// Where a sound's voice is heard, `latency_s` behind the mix but never before where it last started, was moved
+    /// or went on (what was queued before that was cut); null as `position`.
+    pub fn heard(m: *Mixer, v: Voice, latency_s: f64) ?f64 {
+        const at = m.position(v) orelse return null;
+        const s = m.get(v).?;
+        const lag = if (std.math.isFinite(latency_s)) std.math.clamp(latency_s, 0, s.mixed) else 0;
+        return @max(0, at - lag);
     }
 
     /// Whether a voice was paused or stopped since the last call.
@@ -246,7 +259,7 @@ pub const Mixer = struct {
                 .sound => |i| if (m.sounds[i]) |*p| mixPcm(s, p, out, gain) else true,
                 .stream => |cb| m.mixStream(cb, out, gain),
             };
-            if (ended) entry.* = null;
+            if (ended) entry.* = null else s.mixed += @as(f64, @floatFromInt(out.len / channels)) / rate;
         }
         for (out) |*x| x.* = std.math.clamp(x.*, -1, 1);
     }
@@ -469,13 +482,12 @@ pub const Audio = struct {
     }
 
     /// Where a sound's voice is heard, in seconds of its sound (#1094): the mixer's place less what the server holds
-    /// queued ahead (`latencyNs`), not before 0; null for a stream, or once it ended or was stopped. A player's clock.
+    /// queued ahead (`latencyNs`, `Mixer.heard`), not before 0; null for a stream, or once it ended or was stopped. A player's clock.
     /// ponytail: the latency asked for, not the server's measured one (no GET_PLAYBACK_LATENCY): within it.
     pub fn position(a: *Audio, v: Voice) ?f64 {
         a.hold();
         defer a.release();
-        const at = a.mixer.position(v) orelse return null;
-        return @max(0, at - @as(f64, @floatFromInt(a.latencyNs())) / std.time.ns_per_s);
+        return a.mixer.heard(v, @as(f64, @floatFromInt(a.latencyNs())) / std.time.ns_per_s);
     }
 
     /// Moves a sound's voice to `seconds` into its sound (`Mixer.seek`): the server's queue flushed.
@@ -681,6 +693,23 @@ test "#1094: a voice's position in its sound's seconds; seek moves it, held to t
     try testing.expectEqual(@as(?f64, null), m.position(st));
     m.seek(st, 1); // nothing
     try testing.expect(m.playing(st));
+}
+
+test "#1094: what's heard lags the mix by the latency, but never before where it last started or was moved to" {
+    var m: Mixer = .{};
+    var samples: [rate]f32 = @splat(0);
+    const v = try m.play(try m.adopt(testPcm(rate, 1, &samples)), .{});
+    m.seek(v, 0.5);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), m.heard(v, 0.1).?, 1e-9);
+    var out: [rate / 20 * channels]f32 = undefined; // 50 ms mixed: none of it heard yet
+    m.mix(&out);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), m.heard(v, 0.1).?, 1e-9);
+    m.mix(&out);
+    m.mix(&out); // 150 ms mixed: 50 heard
+    try testing.expectApproxEqAbs(@as(f64, 0.55), m.heard(v, 0.1).?, 1e-9);
+    m.pause(v, true);
+    m.pause(v, false); // a resume starts the lag again
+    try testing.expectApproxEqAbs(@as(f64, 0.65), m.heard(v, 0.1).?, 1e-9);
 }
 
 test "#1094: a sound's samples that aren't finite mix as silence" {
