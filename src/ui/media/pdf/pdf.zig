@@ -35,6 +35,7 @@ const testing = std.testing;
 const Transform = path.Transform;
 const xps = @import("../xps/xps.zig");
 const djvu = @import("../djvu/djvu.zig");
+const ps = @import("../ps/ps.zig");
 
 /// Why a document or page couldn't be read.
 pub const Error = File.Error || error{NoSuchPage};
@@ -114,6 +115,10 @@ pub const Document = struct {
     djvu: ?*djvu.Document = null,
     /// Each DjVu page's box and turn, read once by `openDjvu`.
     djvu_shown: []const Shown = &.{},
+    /// #978: a PostScript program run for its one page (`openPs`), and
+    /// that page's box from its bounding box comment.
+    ps_program: ?[]const u8 = null,
+    ps_shown: Shown = .{ .box = .{ 0, 0, 612, 792 }, .rotate = 0 },
 
     /// The document's caches (fonts, forms, images) are shared by every
     /// page read: once a task reads it, reads take this lock in turn.
@@ -196,6 +201,22 @@ pub const Document = struct {
         return .{ .gpa = gpa, .arena = arena, .file = undefined, .cache = undefined, .pages = &.{}, .opts = opts, .sync = sync, .djvu = doc, .djvu_shown = shown };
     }
 
+    /// #978: a PostScript program or EPS (its DOS header's program) in
+    /// `bytes` (borrowed, as `open`'s): one page, run each time it's asked
+    /// for, its box the bounding box its comments give.
+    pub fn openPs(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
+        const program = (ps.parts(bytes) catch return error.Malformed).program;
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        arena.* = .init(gpa);
+        errdefer {
+            arena.deinit();
+            gpa.destroy(arena);
+        }
+        const sync = try arena.allocator().create(Sync);
+        sync.* = .{};
+        return .{ .gpa = gpa, .arena = arena, .file = undefined, .cache = undefined, .pages = &.{}, .opts = opts, .sync = sync, .ps_program = program, .ps_shown = .{ .box = ps.box(program), .rotate = 0 } };
+    }
+
     fn djvuError(e: djvu.Error) Error {
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
@@ -237,6 +258,7 @@ pub const Document = struct {
     pub fn pageCount(d: *const Document) usize {
         if (d.xps) |p| return p.pageCount();
         if (d.djvu != null) return d.djvu_shown.len;
+        if (d.ps_program != null) return 1;
         return d.pages.len;
     }
 
@@ -247,6 +269,7 @@ pub const Document = struct {
             return .{ .box = .{ 0, 0, sz[0], sz[1] }, .rotate = 0 };
         }
         if (d.djvu != null) return d.djvu_shown[i];
+        if (d.ps_program != null) return d.ps_shown;
         return shownOf(d.pages[i]);
     }
 
@@ -382,6 +405,18 @@ pub const Document = struct {
             return p;
         }
         if (d.djvu) |doc| return djvuPage(d, doc, gpa, i, how);
+        if (d.ps_program) |program| {
+            var p: Page = .{ .arena = .init(gpa), .shown = d.ps_shown };
+            errdefer p.arena.deinit();
+            var out: content.Output = .{};
+            var limits = d.opts.limits;
+            limits.text_only = how.text_only;
+            try ps.render(d.gpa, p.arena.allocator(), &out, program, .{ .out = limits });
+            try orientAll(p.arena.allocator(), out.items.items, p.shown.screen(), d.opts.limits.max_decoded);
+            p.items = out.items.items;
+            p.spans = out.spans.items;
+            return p;
+        }
         const pg = d.pages[i];
         var p: Page = .{ .arena = .init(gpa), .shown = shownOf(pg) };
         errdefer p.arena.deinit();
@@ -1684,4 +1719,48 @@ test "#980: a DjVu page through the page source: its box at its dpi, one image, 
     defer t.deinit();
     try std.testing.expectEqual(@as(usize, 0), t.items.len);
     try std.testing.expectEqual(@as(usize, 8), t.spans.len);
+}
+
+test "#978: an EPS run onto its bounding box, drawn as Ghostscript draws it (within edges' anti-aliasing)" {
+    const Bitmap = @import("../../render/Bitmap.zig");
+    const Rasterizer = @import("../../render/Rasterizer.zig");
+    const GlyphCache = @import("../../font/GlyphCache.zig");
+    const software = @import("../../render/software.zig");
+    const png = @import("../png.zig");
+    var d = try Document.openPs(testing.allocator, @embedFile("../testdata/ps/shapes.eps"), .{});
+    defer d.deinit();
+    try testing.expectEqual(@as(usize, 1), d.pageCount());
+    const sz = d.pageSize(0);
+    try testing.expectEqual(Size{ .w = 200, .h = 150 }, sz);
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try p.draw(.{ .x = 0, .y = 0, .w = 200, .h = 150 }, ListSink{ .list = &list });
+    const px = try testing.allocator.alloc(u32, 200 * 150);
+    defer testing.allocator.free(px);
+    @memset(px, 0xff000000);
+    var b: Bitmap = .{ .pixels = px, .width = 200, .height = 150, .stride = 200 };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 16);
+    defer cache.deinit();
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    const ref = try png.decode(testing.allocator, @embedFile("../testdata/ps/shapes.ref.png"), .{});
+    defer ref.deinit(testing.allocator);
+    var sum: u64 = 0;
+    var far: usize = 0;
+    for (px, ref.pixels) |a, e| {
+        var most: u32 = 0;
+        inline for (.{ 16, 8, 0 }) |sh| {
+            const dd: u32 = @abs(@as(i32, @intCast((a >> sh) & 255)) - @as(i32, @intCast((e >> sh) & 255)));
+            sum += dd;
+            most = @max(most, dd);
+        }
+        far += @intFromBool(most > 64);
+    }
+    // The pictures smoothed where Ghostscript repeats pixels (no /Interpolate): zui's renderer
+    // always interpolates a magnified image; the paths alone match to their edges.
+    try testing.expect(sum / (px.len * 3) <= 6);
+    try testing.expect(far * 30 <= px.len);
 }
