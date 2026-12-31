@@ -484,6 +484,9 @@ pub const Interp = struct {
     dicts: std.ArrayList(Dict) = .empty,
     files: std.ArrayList(File) = .empty,
     faces: std.ArrayList(Face) = .empty,
+    /// Review of #1112: an embedded Type 1 face by its CharStrings dictionary, which a re-encoded copy of its font
+    /// (every entry but FID) still shares.
+    charstring_faces: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     gstates: std.ArrayList(GState) = .empty,
     gs: GState = .{},
     saves: std.ArrayList(GState) = .empty,
@@ -834,6 +837,11 @@ pub const Interp = struct {
         if (it.ops > it.limits.max_ops) return error.Quit;
     }
 
+    /// `n` elements gone over (operands, entries, segments): an operation each four.
+    fn workItems(it: *Interp, n: usize) Err!void {
+        return it.work(n *| 16);
+    }
+
     fn tick(it: *Interp) Err!void {
         it.ops += 1;
         if (it.ops > it.limits.max_ops) return error.Quit;
@@ -1021,6 +1029,8 @@ pub const Interp = struct {
         it.nested += 1;
         defer it.nested -= 1;
         const base = it.es.items.len;
+        // Review of #1112: a procedure failing leaves none of its frames to run on after the operator's fallback.
+        errdefer it.es.shrinkRetainingCapacity(@min(base, it.es.items.len));
         try it.call(proc);
         try it.exec(base);
     }
@@ -1178,6 +1188,7 @@ pub const Interp = struct {
                 if (n < 0) return error.Rangecheck;
                 if (n > it.os.items.len) return error.StackUnderflow;
                 if (n == 0) return;
+                try it.workItems(@intCast(n));
                 const k: usize = @intCast(@mod(j, n));
                 const top = it.os.items[it.os.items.len - @as(usize, @intCast(n)) ..];
                 std.mem.rotate(Obj, top, top.len - k);
@@ -1387,6 +1398,10 @@ pub const Interp = struct {
             },
             .stop => return error.Stop,
             .stopped => {
+                // Review of #1112: `stopped` of an operator runs it here, on the native stack, as `exec` does.
+                if (it.nested >= it.limits.max_nesting) return error.LimitCheck;
+                it.nested += 1;
+                defer it.nested -= 1;
                 const o = try it.pop();
                 try it.pushFrame(.stopped);
                 try it.execObj(o, 0);
@@ -1505,6 +1520,7 @@ pub const Interp = struct {
             .aload => {
                 const o = try it.pop();
                 if (o.v != .array) return error.Typecheck;
+                try it.workItems(o.v.array.len);
                 for (it.arrayOf(o.v.array)) |e| try it.push(e);
                 try it.push(o);
             },
@@ -1513,6 +1529,7 @@ pub const Interp = struct {
                 if (o.v != .array) return error.Typecheck;
                 const arr = it.arrayOf(o.v.array);
                 try it.need(arr.len);
+                try it.workItems(arr.len);
                 @memcpy(arr, it.os.items[it.os.items.len - arr.len ..]);
                 it.os.shrinkRetainingCapacity(it.os.items.len - arr.len);
                 try it.push(o);
@@ -1605,7 +1622,7 @@ pub const Interp = struct {
                 const s = it.bytesOf(o.v.string);
                 const k = it.bytesOf(seek);
                 // A search may compare much of the pattern at each place.
-                try it.work(s.len *| @max(1, k.len));
+                try it.work(if (p == .anchorsearch) k.len else s.len *| @max(1, k.len));
                 const at: ?usize = if (p == .anchorsearch) (if (std.mem.startsWith(u8, s, k)) 0 else null) else std.mem.indexOf(u8, s, k);
                 if (at) |i| {
                     const r = o.v.string;
@@ -1708,7 +1725,11 @@ pub const Interp = struct {
             .file, .run, .deletefile, .renamefile => return error.InvalidAccess,
             .gsave => try it.gsave(false),
             .grestore => try it.grestore(),
-            .grestoreall => while (it.saves.items.len > 0 and !it.saves.items[it.saves.items.len - 1].by_save) try it.grestoreOne(),
+            .grestoreall => {
+                while (it.saves.items.len > 0 and !it.saves.items[it.saves.items.len - 1].by_save) try it.grestoreOne();
+                // Review of #1112: the state at the save boundary put back too, the save kept.
+                try it.grestore();
+            },
             .initgraphics => {
                 it.gs.ctm = .identity;
                 it.gs.color = black;
@@ -1942,6 +1963,7 @@ pub const Interp = struct {
             },
             .pathbbox => {
                 const inv = it.gs.ctm.inverse() orelse return error.UndefinedResult;
+                try it.workItems(it.gs.path.items.len);
                 var lo: Point = .{ .x = std.math.inf(f32), .y = std.math.inf(f32) };
                 var hi: Point = .{ .x = -std.math.inf(f32), .y = -std.math.inf(f32) };
                 for (it.gs.path.items) |s| for (segPoints(s)) |q| if (q) |pt| {
@@ -1982,9 +2004,11 @@ pub const Interp = struct {
                     it.gs.path = saved;
                 }
                 const cur = it.gs.cur;
+                const start = it.gs.start;
                 try it.rects();
                 try it.fillPath(.non_zero);
                 it.gs.cur = cur;
+                it.gs.start = start;
             },
             .rectstroke => {
                 // An optional matrix after the rectangles.
@@ -1998,11 +2022,13 @@ pub const Interp = struct {
                 }
                 const ctm = it.gs.ctm;
                 const cur = it.gs.cur;
+                const start = it.gs.start;
                 try it.rects();
                 if (m) |t| it.gs.ctm = t.then(ctm);
                 try it.strokePath();
                 it.gs.ctm = ctm;
                 it.gs.cur = cur;
+                it.gs.start = start;
             },
             .erasepage => {},
             .showpage, .copypage => return error.Quit,
@@ -2276,8 +2302,13 @@ pub const Interp = struct {
         var i = it.os.items.len;
         while (i > 0) {
             i -= 1;
-            if (it.os.items[i].v == .mark) return it.os.items.len - 1 - i;
+            if (it.os.items[i].v == .mark) {
+                // What `]`, `>>`, cleartomark and counttomark go over.
+                try it.workItems(it.os.items.len - i);
+                return it.os.items.len - 1 - i;
+            }
         }
+        try it.workItems(it.os.items.len);
         return error.StackUnderflow;
     }
 
@@ -2290,6 +2321,7 @@ pub const Interp = struct {
                 if (n > it.os.items.len) return error.StackUnderflow;
                 const k: usize = @intCast(n);
                 if (it.os.items.len + k > it.limits.max_operands) return error.StackOverflow;
+                try it.workItems(k);
                 const start = it.os.items.len - k;
                 try it.os.ensureUnusedCapacity(it.vm, k);
                 for (0..k) |i| it.os.appendAssumeCapacity(it.os.items[start + i]);
@@ -2317,6 +2349,7 @@ pub const Interp = struct {
                     .dict => |d| {
                         if (src.v != .dict) return error.Typecheck;
                         const from = &it.dicts.items[src.v.dict].map;
+                        try it.workItems(from.count());
                         for (from.keys(), from.values()) |k, v| {
                             if (!it.dicts.items[d].map.contains(k)) try it.charge(48);
                             try it.dicts.items[d].map.put(it.vm, k, v);
@@ -2669,6 +2702,8 @@ pub const Interp = struct {
                 .rgb => 3,
                 .cmyk => 4,
             });
+            it.drawn +|= n;
+            if (it.drawn > it.limits.out.max_decoded) return error.LimitCheck;
             const table = try it.a.alloc(u8, n);
             switch (arr[3].v) {
                 .string => |r| {
@@ -3033,6 +3068,7 @@ pub const Interp = struct {
     fn reversePath(it: *Interp) Err!void {
         // ponytail: subpaths reversed as polylines through their ends.
         const items = it.gs.path.items;
+        try it.workItems(items.len);
         var out: std.ArrayList(Segment) = .empty;
         defer out.deinit(it.vm);
         var i = items.len;
@@ -3094,6 +3130,7 @@ pub const Interp = struct {
             it.gs.cur = null;
         }
         if (it.gs.path.items.len == 0 or it.limits.out.text_only) return;
+        try it.pageSegments(it.gs.path.items.len);
         try it.room(1);
         try it.out.items.append(it.a, .{ .shape = .{
             .segments = try it.a.dupe(Segment, it.gs.path.items),
@@ -3111,6 +3148,7 @@ pub const Interp = struct {
         const ctm = it.gs.ctm;
         // The path back in user space, stroked there through the CTM.
         const inv = ctm.inverse() orelse return;
+        try it.pageSegments(it.gs.path.items.len);
         const segs = try it.a.dupe(Segment, it.gs.path.items);
         for (segs) |*s| s.* = mapSeg(s.*, inv);
         try it.room(1);
@@ -3122,12 +3160,20 @@ pub const Interp = struct {
         } });
     }
 
+    /// Review of #1112: every segment a page keeps (fills, strokes, clips, glyphs) counted, past four times
+    /// `max_segments` the page ending, so a loop putting a long path again and again holds no more.
+    fn pageSegments(it: *Interp, n: usize) Err!void {
+        it.segments +|= n;
+        if (it.segments > it.limits.out.max_segments * 4) return error.Quit;
+    }
+
     fn clipPath(it: *Interp, rule: path.FillRule) Err!void {
         if (it.limits.out.text_only) return;
         if (it.gs.path.items.len == 0) return;
         // Past the renderer's nesting: drawn unclipped (as the PDF reader does).
         if (it.groups >= it.limits.out.max_groups) return;
         try it.room(2);
+        try it.pageSegments(it.gs.path.items.len);
         const segs = try it.a.dupe(Segment, it.gs.path.items);
         try it.out.items.append(it.a, .{ .group = .{
             .box = boxOf(segs),
@@ -3419,6 +3465,17 @@ pub const Interp = struct {
                     const fid: u32 = @intCast(it.faces.items.len);
                     try it.faces.append(it.vm, .{ .font = .{ .face = .{ .type1 = t }, .scale = t.scale }, .unit = t.scale });
                     try it.defIn(d.dict, try it.nameObj("FID"), .lit(.{ .fontid = fid }));
+                    // Its CharStrings as the program would have made them (names to glyph numbers: the program's
+                    // own aren't run), unless it has some: what a re-encoded copy shares, and what `known` asks.
+                    const cs = it.getName(d.dict, "CharStrings") orelse blk: {
+                        try it.workItems(t.names.len);
+                        const nd = try it.newDict();
+                        for (t.names, 0..) |gn, g| try it.defIn(nd, try it.nameObj(gn), .lit(.{ .int = @intCast(g) }));
+                        const o: Obj = .lit(.{ .dict = nd });
+                        try it.defIn(d.dict, try it.nameObj("CharStrings"), o);
+                        break :blk o;
+                    };
+                    if (cs.v == .dict) try it.charstring_faces.put(it.vm, cs.v.dict, fid);
                 }
                 if (it.getName(d.dict, "FontName")) |n| try it.defIn(it.fontdir, n, .lit(.{ .dict = d.dict }));
             }
@@ -3512,6 +3569,9 @@ pub const Interp = struct {
                 try it.defIn(d, try it.nameObj("FID"), .lit(.{ .fontid = std.math.maxInt(u32) }));
             } else if (ft == 42 and try it.type42(d)) {
                 // Its TrueType program read.
+            } else if (if (it.getName(d, "CharStrings")) |cs| (if (cs.v == .dict) it.charstring_faces.get(cs.v.dict) else null) else null) |fid| {
+                // A copy of an embedded font (re-encoded): its face.
+                try it.defIn(d, try it.nameObj("FID"), .lit(.{ .fontid = fid }));
             } else {
                 // A Type 1 dictionary with no program read: zui's font.
                 const name = if (it.getName(d, "FontName")) |n| (if (n.v == .name) it.names.items[n.v.name] else "") else "";
@@ -3605,8 +3665,7 @@ pub const Interp = struct {
                     if (how.charpath) {
                         for (segs.items) |sg| try it.addSeg(mapSeg(sg, glyph));
                     } else if (segs.items.len > 0 and !it.limits.out.text_only) {
-                        it.segments += segs.items.len;
-                        if (it.segments > it.limits.out.max_segments * 4) return error.Quit;
+                        try it.pageSegments(segs.items.len);
                         try it.room(1);
                         try it.out.items.append(it.a, .{ .shape = .{ .segments = segs.items, .paint = .{ .solid = it.gs.color }, .transform = glyph } });
                     }
@@ -3711,6 +3770,9 @@ pub const Interp = struct {
         it.gs.ctm = fm.then(lin).then(.translation(cp.x, cp.y));
         it.gs.path.clearRetainingCapacity();
         it.gs.cur = null;
+        // Review of #1112: a glyph's width its own, a glyph shown inside it keeping its own.
+        const outer_width = it.char_width;
+        defer it.char_width = outer_width;
         it.char_width = null;
         const items = it.out.items.items.len;
         try it.push(.lit(.{ .dict = fd }));
@@ -3800,7 +3862,7 @@ fn premul(c: Color) u32 {
 /// Sample `bits` wide at bit `at` of the row starting at byte `row`.
 fn sample(plane: []const u8, row: usize, at: usize, bits: usize) u32 {
     const b = row + at / 8;
-    if (bits >= 8) {
+    if (bits == 8 or bits == 16) {
         if (b + bits / 8 > plane.len) return 0;
         return if (bits == 8) plane[b] else if (bits == 16) @as(u32, plane[b]) << 8 | plane[b + 1] else 0;
     }
@@ -4158,7 +4220,8 @@ test "ps interp: every prefix and flipped bytes of a real program never panic; o
 
 test "ps interp: an embedded Type 1 font read at its eexec (binary or hex), defined under its FontName, its glyphs drawn" {
     const op = type1.op;
-    for ([_]bool{ false, true }) |hex| {
+    // Review of #1112: also a re-encoded copy (every entry but FID, as fonts are re-encoded) drawing with its face.
+    for ([_]bool{ false, true }) |hex| for ([_]bool{ false, true }) |copy| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -4183,7 +4246,8 @@ test "ps interp: an embedded Type 1 font read at its eexec (binary or hex), defi
             try prog.appendNTimes(a, '0', 64);
             try prog.append(a, '\n');
         }
-        try prog.appendSlice(a, "cleartomark\n/ZuiTest findfont 10 scalefont setfont 20 30 moveto (AB) show currentpoint\n");
+        try prog.appendSlice(a, "cleartomark\n");
+        if (copy) try prog.appendSlice(a, "/ZuiTest findfont dup length dict begin { 1 index /FID ne { def } { pop pop } ifelse } forall currentdict end /ZuiCopy exch definefont pop /ZuiCopy findfont 10 scalefont setfont 20 30 moveto (AB) show currentpoint\n") else try prog.appendSlice(a, "/ZuiTest findfont 10 scalefont setfont 20 30 moveto (AB) show currentpoint\n");
         var out: content.Output = .{};
         var it = try Interp.init(a, a, &out, prog.items, .{});
         try it.runProgram();
@@ -4197,7 +4261,7 @@ test "ps interp: an embedded Type 1 font read at its eexec (binary or hex), defi
         // The pen after both: 20 + 7 + 6.
         try testing.expectApproxEqAbs(@as(f64, 33), Interp.numOf(it.os.items[0]).?, 1e-4);
         try testing.expectEqualStrings("AB", out.spans.items[0].text);
-    }
+    };
 }
 
 test "ps interp: a Type 42 font: its sfnts read as TrueType, glyphs by its CharStrings' numbers, the em its glyph space" {
@@ -4317,4 +4381,39 @@ test "review of #1112: bulk operators counted by what they go over; exec nested 
     try prog.appendSlice(arena.allocator(), "%!PS\n0 dict currentfile eexec\n");
     try prog.appendNTimes(arena.allocator(), '0', 1 << 20);
     try testing.expectEqual(@as(?usize, null), fontEnd(prog.items, 0));
+}
+
+test "review of #1112: stopped nested in stopped bounded; anchorsearch a prefix's cost; grestoreall back at its save; rectangles keep the path's start" {
+    // Each level a native frame: past max_nesting a LimitCheck (an inner stopped catching it), the run going on.
+    try expectStack("{ 60000 { /stopped load } repeat stopped } stopped clear 7", &.{7});
+    // A 32 KB anchorsearch well within the budget.
+    try expectStack("32768 string dup anchorsearch { pop pop 1 } { pop 0 } ifelse", &.{1});
+    try expectStack("save 5 setlinewidth grestoreall currentlinewidth exch pop", &.{1});
+    try expectStack("0 0 moveto 10 0 lineto 50 50 5 5 rectfill closepath currentpoint", &.{ 0, 0 });
+    try expectStack("0 0 moveto 10 0 lineto 50 50 5 5 rectstroke closepath currentpoint", &.{ 0, 0 });
+}
+
+test "review of #1112: a failing tint procedure's rest not run; a nested Type 3 glyph's width its own; 12-bit samples read" {
+    // The tint stops at the undefined name: its setrgbcolor never runs, the space stays Separation.
+    try expectStack("[/Separation /Spot /DeviceGray { pop undefinedTint 1 0 0 setrgbcolor }] setcolorspace 0.5 setcolor currentcolorspace 0 get /Separation eq { 1 } { 0 } ifelse", &.{1});
+    // An outer glyph of width 100 showing an inner one of width 20 advances by its own.
+    try expectStack(
+        \\/In << /FontType 3 /FontMatrix [1 0 0 1 0 0] /FontBBox [0 0 1 1] /Encoding 256 array dup 66 /b put
+        \\  /BuildChar { pop pop 20 0 setcharwidth } >> definefont pop
+        \\/Out << /FontType 3 /FontMatrix [1 0 0 1 0 0] /FontBBox [0 0 1 1] /Encoding 256 array dup 65 /a put
+        \\  /BuildChar { pop pop 100 0 setcharwidth /In findfont setfont 0 0 moveto (B) show } >> definefont pop
+        \\/Out findfont setfont 0 0 moveto (A) show currentpoint pop
+    , &.{100});
+    const r = try testRun("1 1 12 [1 0 0 1 0 0] <fff0> image");
+    defer done(r);
+    try testing.expectEqual(@as(u32, 0xffffffff), r.out.items.items[0].image.pixels[0]);
+}
+
+test "review of #1112: a path put again and again holds no more than the page's segments" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var out: content.Output = .{};
+    var it = try Interp.init(arena.allocator(), arena.allocator(), &out, "0 0 moveto 10000 { 1 1 lineto } repeat { clip initclip } loop", .{});
+    try it.runProgram();
+    try testing.expect(it.segments <= it.limits.out.max_segments * 4 + 10001);
 }

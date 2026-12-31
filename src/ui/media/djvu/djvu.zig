@@ -194,10 +194,11 @@ fn directory(gpa: std.mem.Allocator, d: *Document, top: iff.Chunk, dirm: []const
         }
     }
     if (pages.items.len == 0) return error.Malformed;
-    // Review of #1112: pages' FORMs never overlap (one listed twice, or one nested in another), so finding every
-    // page's INFO reads the file once at most.
-    const ranges = try a.alloc([2]usize, pages.items.len);
-    for (pages.items, ranges) |c, *r| r.* = .{ c.offset, @intFromPtr(c.data.ptr) - @intFromPtr(bytes.ptr) + c.data.len };
+    // Review of #1112: pages' and shared components' FORMs never overlap (one listed twice, or one nested in
+    // another), so finding every page's INFO and every component's Djbz reads the file once at most.
+    const ranges = try a.alloc([2]usize, pages.items.len + shared.items.len);
+    for (pages.items, ranges[0..pages.items.len]) |c, *r| r.* = .{ c.offset, @intFromPtr(c.data.ptr) - @intFromPtr(bytes.ptr) + c.data.len };
+    for (shared.items, ranges[pages.items.len..]) |c, *r| r.* = .{ c.form.offset, @intFromPtr(c.form.data.ptr) - @intFromPtr(bytes.ptr) + c.form.data.len };
     std.mem.sortUnstable([2]usize, ranges, {}, struct {
         fn lt(_: void, x: [2]usize, y: [2]usize) bool {
             return x[0] < y[0];
@@ -307,8 +308,11 @@ fn renderPage(gpa: std.mem.Allocator, d: *const Document, page: iff.Chunk) Error
         const px = try l.render(gpa);
         defer gpa.free(px);
         const f = try factor(w, h, l.width, l.height);
+        // Review of #1112: rows bottom up, as DjVu stores them: the layer's cells line up with the page's
+        // bottom edge, a partial cell at the top.
+        const dy = l.height * f - h;
         for (0..h) |y| for (0..w) |x| if (mask.px[y * w + x] != 0) {
-            out[y * w + x] = px[@min(y / f, l.height - 1) * l.width + @min(x / f, l.width - 1)];
+            out[y * w + x] = px[@min((y + dy) / f, l.height - 1) * l.width + @min(x / f, l.width - 1)];
         };
     } else {
         for (out, mask.px) |*o, m| if (m != 0) {
@@ -332,9 +336,11 @@ fn spread(out: []u32, w: u32, h: u32, px: []const u32, lw: u32, lh: u32) Error!v
         @memcpy(out, px[0..out.len]);
         return;
     }
+    // The layer's cells lined up with the page's bottom edge (rows bottom up), as the foreground's.
+    const dy = lh * f - h;
     for (0..h) |y| {
         // The page pixel's centre in the layer's pixels, less a half: fixed point, 8 bits.
-        const fy: i64 = @max(0, @as(i64, @intCast((2 * y + 1) * 256 / (2 * f))) - 128);
+        const fy: i64 = @max(0, @as(i64, @intCast((2 * (y + dy) + 1) * 256 / (2 * f))) - 128);
         const y0: usize = @min(@as(usize, @intCast(fy >> 8)), lh - 1);
         const y1 = @min(y0 + 1, lh - 1);
         const ty: u32 = @intCast(fy & 255);
@@ -577,8 +583,8 @@ fn nearRef(file: []const u8, ref_bytes: []const u8) !void {
     defer img.deinit(gpa);
     const r = try T.ref(gpa, ref_bytes);
     defer r.deinit(gpa);
-    // Each layer is exact (iw44's tests); how a subsampled one is spread over the page is the renderer's
-    // own: ddjvu's is smoother at hard edges.
+    // Each layer is exact (iw44's tests); a subsampled one spread over the page lined up with its bottom edge
+    // (review of #1112), within ddjvu's rounding.
     var sum: u64 = 0;
     var far: usize = 0;
     for (img.pixels, r.px) |a, b| {
@@ -590,8 +596,8 @@ fn nearRef(file: []const u8, ref_bytes: []const u8) !void {
         }
         far += @intFromBool(most > 64);
     }
-    try std.testing.expect(sum / (img.pixels.len * 3) <= 10);
-    try std.testing.expect(far * 20 <= img.pixels.len);
+    try std.testing.expect(sum / (img.pixels.len * 3) <= 1);
+    try std.testing.expectEqual(@as(usize, 0), far);
 }
 
 test "djvu: a bundled document's pages, their INFO, and a text layer's words with their boxes" {
