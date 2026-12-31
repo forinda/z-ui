@@ -7,8 +7,17 @@ The arrays are copied as they are: the Huffman codebooks in minimp3's packed for
 the requantization, stereo, alias, IMDCT and synthesis constants. minimp3 is in the public domain (CC0); zui keeps
 the credit in the file it writes.
 """
+import math
 import re
 import sys
+
+
+def dim(text):
+    """An array size: integer literals, products and sums only (the header is not evaluated)."""
+    text = text.strip()
+    if not re.fullmatch(r"\d+(\s*[*+]\s*\d+)*", text):
+        sys.exit("unexpected array size: " + text)
+    return sum(math.prod(int(x) for x in term.split("*")) for term in text.split("+"))
 
 src = open(sys.argv[1]).read()
 
@@ -59,7 +68,7 @@ for cname, zname, ty, doc in want:
             t = t + ".0"
         vals.append(t)
     if len(dims) == 2 and dims[0].strip() and dims[1].strip():
-        rows, cols = (int(eval(dims[0])), int(eval(dims[1])))
+        rows, cols = dim(dims[0]), dim(dims[1])
         assert len(vals) <= rows * cols, cname
         # Rows written whole, each padded with zeros to its width.
         rowvals = []
@@ -77,7 +86,7 @@ for cname, zname, ty, doc in want:
         out.append("};")
     else:
         if dims[0].strip():
-            n = int(eval(dims[0]))
+            n = dim(dims[0])
             assert len(vals) <= n, cname
             vals += ["0"] * (n - len(vals))
         out.append("/// " + doc)
