@@ -1318,6 +1318,8 @@ pub const Decoder = struct {
         const c_count = d.stream_channels;
         const eff_end = @min(d.end, nb_ebands);
         const rd = rd_in orelse return d.decodeLost(n, lm, out);
+        // No bands to read: the Opus decoder never asks it (hybrid is super-wide or full band); concealed.
+        if (d.end <= d.start) return d.decodeLost(n, lm, out);
         const len: i32 = @intCast(rd.buf.len);
         if (c_count == 1) for (0..nb_ebands) |i| {
             d.old_band_e[i] = @max(d.old_band_e[i], d.old_band_e[nb_ebands + i]);
@@ -1430,16 +1432,19 @@ pub const Decoder = struct {
     /// `celt_decode_lost`'s noise: each band's last energy a little lower, filled with noise.
     fn decodeLost(d: *Decoder, n: usize, lm: usize, out: []f32) void {
         const c_count = d.channels;
-        const eff_end = @min(d.end, nb_ebands);
+        // A transition conceals in the old mode with the new packet's bandwidth: a hybrid start (17) past a
+        // narrowband end (13). The reference's loops then run none; held so.
+        const end = @max(d.end, d.start);
+        const eff_end = @min(end, nb_ebands);
         var band_e: [2 * nb_ebands]f32 = undefined;
         if (d.loss_count >= 5) {
-            log2Amp(&band_e, &d.background_log_e, d.start, d.end, c_count);
+            log2Amp(&band_e, &d.background_log_e, d.start, end, c_count);
         } else {
             const decay: f32 = if (d.loss_count == 0) 1.5 else 0.5;
-            for (0..c_count) |c| for (d.start..d.end) |i| {
+            for (0..c_count) |c| for (d.start..end) |i| {
                 d.old_band_e[c * nb_ebands + i] -= decay;
             };
-            log2Amp(&band_e, &d.old_band_e, d.start, d.end, c_count);
+            log2Amp(&band_e, &d.old_band_e, d.start, end, c_count);
         }
         var x: [2 * max_frame]f32 = @splat(0);
         var seed = d.rng;

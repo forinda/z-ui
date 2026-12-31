@@ -30,9 +30,18 @@ for x in silk_nb silk_mb silk_wb silk_wb60 silk_st; do dec $x 48000; done
 # Packet loss: every 7th packet concealed (SILK's PLC, its comfort noise and the glue after it).
 lost silk_wb 16000 7; lost silk_wb60 16000 3; lost silk_st 16000 5
 # CELT: libopus's float decode at 48 kHz (raw f32 little-endian); zui's is within rounding of it.
-cenc celt_fb20 1 64k 20000 20 1;   fdec celt_fb20
-cenc celt_st10 1 96k 20000 10 2;   fdec celt_st10
-cenc celt_fb5 1 48k 20000 5 1;     fdec celt_fb5
-cenc celt_st2_5 1 128k 20000 2.5 2; fdec celt_st2_5
-cenc celt_wb20 1 32k 8000 20 1;    fdec celt_wb20
-cenc celt_swb20 1 24k 12000 20 2;  fdec celt_swb20
+cenc celt_fb20 0.5 64k 20000 20 1;   fdec celt_fb20
+cenc celt_st10 0.5 96k 20000 10 2;   fdec celt_st10
+cenc celt_fb5 0.5 48k 20000 5 1;     fdec celt_fb5
+cenc celt_st2_5 0.5 128k 20000 2.5 2; fdec celt_st2_5
+cenc celt_wb20 0.5 32k 8000 20 1;    fdec celt_wb20
+cenc celt_swb20 0.5 24k 12000 20 2;  fdec celt_swb20
+# Hybrid (SILK and CELT together), and a stream whose encoder switches from hybrid to CELT (redundancy).
+src2() { echo "sine=frequency=${1}:sample_rate=48000:duration=${2}"; }
+ffmpeg -v error -y -f lavfi -i "$(src2 440 0.5)" -f lavfi -i "anoisesrc=d=0.5:c=pink:r=48000:a=0.05" -filter_complex "[0][1]amix=inputs=2,aformat=channel_layouts=mono" -c:a libopus -b:a 28k -cutoff 20000 -frame_duration 20 -application voip hyb_fb.opus
+ffmpeg -v error -y -f lavfi -i "$(src2 440 0.5)" -f lavfi -i "anoisesrc=d=0.5:c=pink:r=48000:a=0.05" -filter_complex "[0][1]amix=inputs=2,aformat=channel_layouts=stereo" -c:a libopus -b:a 40k -cutoff 12000 -frame_duration 10 -application voip hyb_st.opus
+ffmpeg -v error -y -f lavfi -i "anoisesrc=d=0.4:c=pink:r=48000:a=0.3" -f lavfi -i "$(src2 300 0.4)" -filter_complex "[0]volume=0.8[a];[1]volume=0.5[b];[a][b]concat=n=2:v=0:a=1,aformat=channel_layouts=mono,asplit[x][y];[y]areverse[r];[x][r]concat=n=2:v=0:a=1" -c:a libopus -b:a 24k -frame_duration 20 -application audio switch.opus
+# Switches the encoder doesn't smooth: packets of the files above spliced (splice.py).
+python3 -I splice.py splice_mono.opus 1 4 80 silk_nb.opus hyb_fb.opus celt_fb20.opus silk_mb.opus celt_fb5.opus silk_wb10.opus celt_wb20.opus silk_wb.opus
+python3 -I splice.py splice_stereo.opus 2 3 48 silk_st.opus celt_st10.opus hyb_st.opus celt_st2_5.opus silk_wb.opus celt_fb20.opus celt_swb20.opus
+for x in hyb_fb hyb_st switch splice_mono splice_stereo; do fdec $x; done
