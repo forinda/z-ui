@@ -827,6 +827,13 @@ pub const Interp = struct {
 
     // ---- Execution ----
 
+    /// Review of #1112: an operator going over `n` bytes or elements (a comparison, a search, a copy) counted
+    /// as an operation each 64 of them, so a loop of them on big strings ends at `max_ops` too.
+    fn work(it: *Interp, n: usize) Err!void {
+        it.ops +|= n >> 6;
+        if (it.ops > it.limits.max_ops) return error.Quit;
+    }
+
     fn tick(it: *Interp) Err!void {
         it.ops += 1;
         if (it.ops > it.limits.max_ops) return error.Quit;
@@ -1270,6 +1277,7 @@ pub const Interp = struct {
             .eq, .ne => {
                 const b = try it.pop();
                 const a = try it.pop();
+                try it.work(it.lenOf(a) +| it.lenOf(b));
                 const e = it.equal(a, b);
                 try it.pushBool(if (p == .eq) e else !e);
             },
@@ -1278,7 +1286,10 @@ pub const Interp = struct {
                 const a = try it.pop();
                 const order: std.math.Order = blk: {
                     if (numOf(a)) |x| if (numOf(b)) |y| break :blk std.math.order(x, y);
-                    if (a.v == .string and b.v == .string) break :blk std.mem.order(u8, it.bytesOf(a.v.string), it.bytesOf(b.v.string));
+                    if (a.v == .string and b.v == .string) {
+                        try it.work(@as(usize, a.v.string.len) +| b.v.string.len);
+                        break :blk std.mem.order(u8, it.bytesOf(a.v.string), it.bytesOf(b.v.string));
+                    }
                     return error.Typecheck;
                 };
                 try it.pushBool(switch (p) {
@@ -1320,7 +1331,14 @@ pub const Interp = struct {
                 const r: u32 = if (s >= 32 or s <= -32) 0 else if (s >= 0) u << @intCast(s) else u >> @intCast(-s);
                 try it.pushInt(@as(i32, @bitCast(r)));
             },
-            .exec => try it.execObj(try it.pop(), 0),
+            .exec => {
+                // Review of #1112: `exec` of the `exec` operator runs here, on the native stack: nested at most
+                // `max_nesting` deep, as `callNow` is.
+                if (it.nested >= it.limits.max_nesting) return error.LimitCheck;
+                it.nested += 1;
+                defer it.nested -= 1;
+                try it.execObj(try it.pop(), 0);
+            },
             .@"if" => {
                 const proc = try it.popProc();
                 if (try it.popBool()) try it.call(proc);
@@ -1471,12 +1489,14 @@ pub const Interp = struct {
                         if (src.v != .string) return error.Typecheck;
                         const s = it.bytesOf(src.v.string);
                         if (i > r.len or s.len > r.len - @as(usize, @intCast(i))) return error.Rangecheck;
+                        try it.work(s.len);
                         std.mem.copyForwards(u8, it.bytesOf(r)[@intCast(i)..], s);
                     },
                     .array => |r| {
                         if (src.v != .array) return error.Typecheck;
                         const s = it.arrayOf(src.v.array);
                         if (i > r.len or s.len > r.len - @as(usize, @intCast(i))) return error.Rangecheck;
+                        try it.work(s.len *| @sizeOf(Obj));
                         std.mem.copyForwards(Obj, it.arrayOf(r)[@intCast(i)..], s);
                     },
                     else => return error.Typecheck,
@@ -1584,6 +1604,8 @@ pub const Interp = struct {
                 if (o.v != .string) return error.Typecheck;
                 const s = it.bytesOf(o.v.string);
                 const k = it.bytesOf(seek);
+                // A search may compare much of the pattern at each place.
+                try it.work(s.len *| @max(1, k.len));
                 const at: ?usize = if (p == .anchorsearch) (if (std.mem.startsWith(u8, s, k)) 0 else null) else std.mem.indexOf(u8, s, k);
                 if (at) |i| {
                     const r = o.v.string;
@@ -2014,9 +2036,10 @@ pub const Interp = struct {
                 // Its clips aren't this level's: what this level opened stays open.
                 const opened = it.gs.opened;
                 const g = it.gstates.items[o.v.gstate];
-                it.gs = g;
                 try it.charge(g.path.items.len * @sizeOf(Segment));
-                it.gs.path = try g.path.clone(it.vm);
+                const kept = try g.path.clone(it.vm);
+                it.gs = g;
+                it.gs.path = kept;
                 it.gs.opened = opened;
             },
             .status => {
@@ -2279,6 +2302,7 @@ pub const Interp = struct {
                         if (src.v != .array) return error.Typecheck;
                         const s = it.arrayOf(src.v.array);
                         if (s.len > r.len) return error.Rangecheck;
+                        try it.work(s.len *| @sizeOf(Obj));
                         std.mem.copyForwards(Obj, it.arrayOf(r), s);
                         try it.push(.{ .v = .{ .array = .{ .id = r.id, .off = r.off, .len = @intCast(s.len) } }, .x = dst.x });
                     },
@@ -2286,6 +2310,7 @@ pub const Interp = struct {
                         if (src.v != .string) return error.Typecheck;
                         const s = it.bytesOf(src.v.string);
                         if (s.len > r.len) return error.Rangecheck;
+                        try it.work(s.len);
                         std.mem.copyForwards(u8, it.bytesOf(r), s);
                         try it.push(.lit(.{ .string = .{ .id = r.id, .off = r.off, .len = @intCast(s.len) } }));
                     },
@@ -2332,6 +2357,15 @@ pub const Interp = struct {
             .sub => x - y,
             else => x * y,
         });
+    }
+
+    /// A string's or name's bytes, else 0: what comparing it goes over.
+    fn lenOf(it: *const Interp, o: Obj) usize {
+        return switch (o.v) {
+            .string => |r| r.len,
+            .name => |n| it.names.items[n].len,
+            else => 0,
+        };
     }
 
     fn equal(it: *Interp, a: Obj, b: Obj) bool {
@@ -2515,11 +2549,13 @@ pub const Interp = struct {
         if (it.saves.items[it.saves.items.len - 1].by_save) {
             // grestore stops at a save: the state stays, a copy of it.
             const s = it.saves.items[it.saves.items.len - 1];
+            // Every step that can fail before the state changes: a budget refused leaves it as it was.
+            try it.charge(s.path.items.len * @sizeOf(Segment));
+            const kept = try s.path.clone(it.vm);
             try it.closeOpened(it.gs.opened);
             it.gs.path.deinit(it.vm);
             it.gs = s;
-            try it.charge(s.path.items.len * @sizeOf(Segment));
-            it.gs.path = try s.path.clone(it.vm);
+            it.gs.path = kept;
             it.gs.opened = 0;
             it.gs.by_save = false;
             return;
@@ -3561,7 +3597,8 @@ pub const Interp = struct {
                 const wx = f.font.advance(g) / f.unit;
                 adv = fm.apply(.{ .x = wx, .y = 0 });
                 adv = .{ .x = adv.x - fm.e, .y = adv.y - fm.f };
-                if (!measure) {
+                // Review of #1112: text alone (a search) makes no outline; charpath's path still needs one.
+                if (!measure and (how.charpath or !it.limits.out.text_only)) {
                     var segs: std.ArrayList(Segment) = .empty;
                     try f.font.outline(it.a, g, &segs);
                     const glyph = (Transform{ .a = 1 / f.unit, .d = 1 / f.unit }).then(fm).then(lin).then(.translation(cp.x, cp.y));
@@ -3871,11 +3908,12 @@ fn fontStart(prog: []const u8, at: usize) usize {
 fn fontEnd(prog: []const u8, at: usize) ?usize {
     var i = at;
     while (std.mem.indexOfPos(u8, prog, i, "0000000000000000000000000000000000000000000000000000000000000000")) |z| {
-        if (std.mem.indexOfPos(u8, prog, z, "cleartomark")) |c| {
-            // Only zeros and white space between them.
-            for (prog[z..c]) |b| if (b != '0' and !scan.isSpace(b)) break else return c + "cleartomark".len;
-        }
-        i = z + 1;
+        // Review of #1112: the zeros and white space walked once, to what follows them: one pass however many
+        // runs there are.
+        var j = z;
+        while (j < prog.len and (prog[j] == '0' or scan.isSpace(prog[j]))) j += 1;
+        if (std.mem.startsWith(u8, prog[j..], "cleartomark")) return j + "cleartomark".len;
+        i = @max(j, z + 1);
     }
     return null;
 }
@@ -4242,4 +4280,41 @@ test "security review of #978: image data and pixels counted against the budgets
     try it2.runProgram();
     try testing.expect(it2.used > limits.max_vm);
     for (out2.items.items) |i| try testing.expect(i != .image);
+}
+
+test "security review of #978: a budget refused restoring a state leaves the clips' groups balanced" {
+    inline for (.{
+        "0 0 10 10 rectclip 0 0 moveto 1000 { 1 1 lineto } repeat save { gsave 0 0 5 5 rectclip grestore } loop",
+        "0 0 moveto 1000 { 1 1 lineto } repeat /g gstate def 0 0 10 10 rectclip { g setgstate 0 0 5 5 rectclip } loop",
+    }) |program| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var out: content.Output = .{};
+        var it = try Interp.init(arena.allocator(), arena.allocator(), &out, program, .{ .max_vm = 1 << 20 });
+        try it.runProgram();
+        var open: i32 = 0;
+        for (out.items.items) |i| switch (i) {
+            .group => open += 1,
+            .end_group => open -= 1,
+            else => {},
+        };
+        try testing.expectEqual(@as(i32, 0), open);
+    }
+}
+
+test "review of #1112: bulk operators counted by what they go over; exec nested in exec bounded; eexec's zeros scanned once" {
+    // A loop comparing two 1 MB strings ends at max_ops long before 2^16 turns.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var out: content.Output = .{};
+    var it = try Interp.init(arena.allocator(), arena.allocator(), &out, "/s 1000000 string def /t 1000000 string def { s t eq pop s (x) search pop pop } loop", .{ .max_ops = 1 << 20 });
+    try it.runProgram();
+    try testing.expect(it.ops > 1 << 20);
+    // exec of exec of exec...: a LimitCheck, not the native stack.
+    try expectStack("{ 60000 { /exec load } repeat exec } stopped { clear 1 } { clear 0 } ifelse", &.{1});
+    // A long run of zeros with no cleartomark: no Type 1 program found, and quickly.
+    var prog: std.ArrayList(u8) = .empty;
+    try prog.appendSlice(arena.allocator(), "%!PS\n0 dict currentfile eexec\n");
+    try prog.appendNTimes(arena.allocator(), '0', 1 << 20);
+    try testing.expectEqual(@as(?usize, null), fontEnd(prog.items, 0));
 }

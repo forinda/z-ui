@@ -136,11 +136,6 @@ pub const Document = struct {
         }
         return &.{};
     }
-
-    fn component(d: *const Document, id: []const u8) ?iff.Chunk {
-        for (d.shared) |s| if (std.mem.eql(u8, s.id, id)) return s.form;
-        return null;
-    }
 };
 
 fn infoOf(b: []const u8) Error!Info {
@@ -177,6 +172,8 @@ fn directory(gpa: std.mem.Allocator, d: *Document, top: iff.Chunk, dirm: []const
     var at: usize = @as(usize, n) * 4;
     var pages: std.ArrayList(iff.Chunk) = .empty;
     var shared: std.ArrayList(Document.Component) = .empty;
+    // Review of #1112: a page's FORM listed once; aliases would have its INFO found again for each.
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     const top_start = @intFromPtr(top.data.ptr) - @intFromPtr(bytes.ptr);
     const top_end = top_start + top.data.len;
     for (0..n) |k| {
@@ -191,6 +188,7 @@ fn directory(gpa: std.mem.Allocator, d: *Document, top: iff.Chunk, dirm: []const
             1 => {
                 if (!std.mem.eql(u8, &c.kind, "DJVU")) return error.Malformed;
                 if (pages.items.len >= max_pages) return error.TooLarge;
+                if ((try seen.getOrPut(a, off)).found_existing) return error.Malformed;
                 try pages.append(a, c);
             },
             // The id is in `raw`, freed on return: kept a copy.
@@ -221,6 +219,9 @@ fn renderPage(gpa: std.mem.Allocator, d: *const Document, page: iff.Chunk) Error
     defer if (fg) |*l| l.deinit();
     var bg: ?iw44.Layer = null;
     defer if (bg) |*l| l.deinit();
+    const Included = struct { form: iff.Chunk, scanned: bool = false, djbz: ?[]const u8 = null };
+    var by_id: std.StringHashMapUnmanaged(Included) = .empty;
+    defer by_id.deinit(gpa);
     while (try it.next()) |c| {
         const id = &c.id;
         if (std.mem.eql(u8, id, "INFO")) {
@@ -230,11 +231,20 @@ fn renderPage(gpa: std.mem.Allocator, d: *const Document, page: iff.Chunk) Error
         } else if (std.mem.eql(u8, id, "Djbz")) {
             djbz = c.data;
         } else if (std.mem.eql(u8, id, "INCL")) {
-            const form = d.component(c.data) orelse return error.Malformed;
-            var sub = iff.Iterator.of(bytes, form);
-            while (try sub.next()) |s| if (std.mem.eql(u8, &s.id, "Djbz")) {
-                djbz = s.data;
+            // Review of #1112: each component looked up and scanned once a page, however many INCLs name it.
+            if (by_id.count() == 0) for (d.shared) |sh| {
+                const e = try by_id.getOrPut(gpa, sh.id);
+                if (!e.found_existing) e.value_ptr.* = .{ .form = sh.form };
             };
+            const e = by_id.getPtr(c.data) orelse return error.Malformed;
+            if (!e.scanned) {
+                e.scanned = true;
+                var sub = iff.Iterator.of(bytes, e.form);
+                while (try sub.next()) |sc| if (std.mem.eql(u8, &sc.id, "Djbz")) {
+                    e.djbz = sc.data;
+                };
+            }
+            if (e.djbz) |b| djbz = b;
         } else if (std.mem.eql(u8, id, "FGbz")) {
             fgbz = c.data;
         } else if (std.mem.eql(u8, id, "BG44")) {
@@ -734,4 +744,17 @@ test "djvu: overlapping word zones read the text a bounded number of times; a wo
     try zone(&b, gpa, 6, -2, 2, 0); // the whole of it, from the end of the one before
     const ws = try textWords(arena.allocator(), b.items);
     try std.testing.expectEqual(@as(usize, 1), ws.len);
+}
+
+test "review of #1112: a directory listing one page FORM twice is malformed" {
+    const gpa = std.testing.allocator;
+    const file = @embedFile("../testdata/djvu/bundle.djvu");
+    var good = try Document.open(gpa, file, .{});
+    defer good.deinit();
+    try std.testing.expect(good.pageCount() >= 2);
+    const bad = try gpa.dupe(u8, file);
+    defer gpa.free(bad);
+    const dirm = std.mem.indexOf(u8, bad, "DIRM").? + 8;
+    @memcpy(bad[dirm + 7 ..][0..4], bad[dirm + 3 ..][0..4]);
+    try std.testing.expectError(error.Malformed, Document.open(gpa, bad, .{}));
 }
