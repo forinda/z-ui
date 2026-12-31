@@ -59,7 +59,8 @@ pub const SliceFilter = struct {
 };
 
 pub const Ctb = struct {
-    slice: u16 = 0,
+    /// Its slice segment's index (a picture of 8192 × 4320 in 16 × 16 CTBs holds 138,240).
+    slice: u32 = 0,
     decoded: bool = false,
     sao: Sao = .{},
 };

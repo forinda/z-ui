@@ -22,6 +22,8 @@ const Error = ctu.Error;
 const Picture = pic_.Picture;
 const Blk = pic_.Blk;
 const Mv = pic_.Mv;
+/// A prediction's 14-bit samples, with the interpolation's headroom.
+const Pred = i32;
 
 /// One candidate's motion: per list a vector and reference index (−1 none).
 const Motion = struct {
@@ -43,7 +45,7 @@ pub const State = struct {
     no_backward: bool = false,
     col: ?*const Picture = null,
     // Per list the prediction's 14-bit samples, luma then chroma (64 × 64 and two 32 × 32).
-    pred: [2][64 * 64 + 2 * 32 * 32]i16 = undefined,
+    pred: [2][64 * 64 + 2 * 32 * 32]Pred = undefined,
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         _ = s;
@@ -490,7 +492,7 @@ const chroma_taps = [8][4]i32{
 
 /// One plane's fractional sample interpolation (8.5.3.3.3) into 14-bit `out` (`w` across): `taps` 8 for luma,
 /// 4 for chroma; `x`, `y` the integer position, `fx`, `fy` the fraction's index.
-fn interpolate(comptime taps: usize, ref: []const u16, pw: usize, ph: usize, x: i64, y: i64, fx: usize, fy: usize, w: usize, h: usize, bd: u4, out: []i16) void {
+fn interpolate(comptime taps: usize, ref: []const u16, pw: usize, ph: usize, x: i64, y: i64, fx: usize, fy: usize, w: usize, h: usize, bd: u4, out: []Pred) void {
     const coef: []const [taps]i32 = if (taps == 8) &luma_taps else &chroma_taps;
     const half: i64 = taps / 2 - 1;
     const shift1: u5 = @min(4, bd - 8);
@@ -597,4 +599,20 @@ test "a vector scaled by order-count distances" {
     try std.testing.expectEqual(Mv{ 8, -8 }, scale(.{ 4, -4 }, 1, 2));
     try std.testing.expectEqual(Mv{ 4, -4 }, scale(.{ 8, -8 }, 2, 1));
     try std.testing.expectEqual(Mv{ 3, 0 }, scale(.{ 3, 0 }, 4, 4));
+}
+
+test "security review of #977: the 8-tap filter's worst case at half and half is kept whole" {
+    // Every positive tap on 255, every negative one on 0, across and down: the largest sum there is.
+    const pos = struct {
+        fn f(k: usize) bool {
+            return k == 1 or k == 3 or k == 4 or k == 6;
+        }
+    }.f;
+    var ref: [64]u16 = undefined;
+    for (0..8) |y| for (0..8) |x| {
+        ref[y * 8 + x] = if (pos(x) == pos(y)) 255 else 0;
+    };
+    var out: [1]Pred = undefined;
+    interpolate(8, &ref, 8, 8, 3, 3, 2, 2, 1, 1, 8, &out);
+    try std.testing.expect(out[0] > std.math.maxInt(i16));
 }

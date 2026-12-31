@@ -384,9 +384,7 @@ pub fn parseSps(rbsp: []const u8, max_pixels: u64) Error!Sps {
     s.sao = try r.flag();
     s.pcm = try r.flag();
     if (s.pcm) {
-        s.pcm_bits[0] = @intCast(try r.u(4) + 1);
-        s.pcm_bits[1] = @intCast(try r.u(4) + 1);
-        if (s.pcm_bits[0] > s.bit_depth or s.pcm_bits[1] > s.bit_depth) return error.Malformed;
+        s.pcm_bits = try pcmBits(&r, s.bit_depth);
         s.log2_min_pcm = @intCast(try r.ueMax(2) + 3);
         const d = try r.ueMax(2);
         if (s.log2_min_pcm + d > @min(5, s.log2_ctb) or s.log2_min_pcm < s.log2_min_cb) return error.Malformed;
@@ -412,6 +410,21 @@ pub fn parseSps(rbsp: []const u8, max_pixels: u64) Error!Sps {
     // ponytail: the extension flags after the VUI unread: Main's are 0 (A.3.2), and reading them needs the
     // whole VUI and its HRD.
     return s;
+}
+
+/// pcm_sample_bit_depth_luma_minus1 and its chroma's (7.4.3.2.1): 1 to 16 each, never past the samples'.
+fn pcmBits(r: *Reader, bit_depth: u4) Error![2]u4 {
+    const l = try r.u(4) + 1;
+    const c = try r.u(4) + 1;
+    if (l > bit_depth or c > bit_depth) return error.Malformed;
+    return .{ @intCast(l), @intCast(c) };
+}
+
+test "security review of #977: PCM's bit depths of 16, past the samples', refused before they're narrowed" {
+    var r: Reader = .{ .b = &.{0xff} };
+    try std.testing.expectError(error.Malformed, pcmBits(&r, 10));
+    r = .{ .b = &.{0x77} };
+    try std.testing.expectEqual([2]u4{ 8, 8 }, try pcmBits(&r, 8));
 }
 
 /// The VUI (Annex E.2.1) as far as the colour description: its range and matrix.

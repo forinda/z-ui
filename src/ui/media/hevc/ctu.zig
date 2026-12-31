@@ -88,7 +88,7 @@ pub const Slice = struct {
     f: *Frame,
     h: *const slice.Header,
     eng: cabac.Engine,
-    slice_idx: u16,
+    slice_idx: u32,
     slice_addr: u32,
     ctb_ts: u32 = 0,
     ctb_rs: u32 = 0,

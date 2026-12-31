@@ -377,20 +377,7 @@ pub const Decoder = struct {
         // The picture.
         const p = try d.freePicture(sps);
         const nctb = @as(usize, sps.widthCtbs()) * sps.heightCtbs();
-        if (d.ctbs.len != nctb) {
-            d.gpa.free(d.ctbs);
-            d.ctbs = &.{};
-            d.gpa.free(d.rs_to_ts);
-            d.rs_to_ts = &.{};
-            d.gpa.free(d.ts_to_rs);
-            d.ts_to_rs = &.{};
-            d.gpa.free(d.tile_id);
-            d.tile_id = &.{};
-            d.ctbs = try d.gpa.alloc(pic.Ctb, nctb);
-            d.rs_to_ts = try d.gpa.alloc(u32, nctb);
-            d.ts_to_rs = try d.gpa.alloc(u32, nctb);
-            d.tile_id = try d.gpa.alloc(u16, nctb);
-        }
+        try d.fitTables(nctb);
         @memset(d.ctbs, .{});
         ctu.Frame.tileScan(sps, pps, d.rs_to_ts, d.ts_to_rs, d.tile_id);
         d.slices.clearRetainingCapacity();
@@ -417,6 +404,26 @@ pub const Decoder = struct {
         d.last = null;
         d.ds_ok = false;
         d.wpp_ok = false;
+    }
+
+    /// The per-CTB tables at `nctb` CTBs: all made before any is kept, so a failure leaves none half made.
+    fn fitTables(d: *Decoder, nctb: usize) Error!void {
+        if (d.ctbs.len == nctb and d.rs_to_ts.len == nctb) return;
+        const ctbs = try d.gpa.alloc(pic.Ctb, nctb);
+        errdefer d.gpa.free(ctbs);
+        const rs_to_ts = try d.gpa.alloc(u32, nctb);
+        errdefer d.gpa.free(rs_to_ts);
+        const ts_to_rs = try d.gpa.alloc(u32, nctb);
+        errdefer d.gpa.free(ts_to_rs);
+        const tile_id = try d.gpa.alloc(u16, nctb);
+        d.gpa.free(d.ctbs);
+        d.gpa.free(d.rs_to_ts);
+        d.gpa.free(d.ts_to_rs);
+        d.gpa.free(d.tile_id);
+        d.ctbs = ctbs;
+        d.rs_to_ts = rs_to_ts;
+        d.ts_to_rs = ts_to_rs;
+        d.tile_id = tile_id;
     }
 
     /// The reference picture set (8.3.2): what the picture keeps, its lists' pictures.
@@ -489,7 +496,7 @@ pub const Decoder = struct {
             var waiting: usize = 0;
             var stored: usize = 0;
             var late = false;
-            const lim: u32 = @as(u32, sps.max_num_reorder) + sps.max_latency_increase -% 1;
+            const lim: u64 = (@as(u64, sps.max_num_reorder) + sps.max_latency_increase) -| 1;
             for (d.pictures, 0..) |pp, k| if (pp) |x| {
                 if (x.waiting) {
                     waiting += 1;
@@ -663,7 +670,7 @@ pub const Decoder = struct {
         while (true) {
             var waiting: usize = 0;
             var late = false;
-            const lim: u32 = @as(u32, sps.max_num_reorder) + sps.max_latency_increase -% 1;
+            const lim: u64 = (@as(u64, sps.max_num_reorder) + sps.max_latency_increase) -| 1;
             for (d.pictures, 0..) |pp, k| if (pp) |x| if (x.waiting) {
                 waiting += 1;
                 if (sps.max_latency_increase != 0 and d.latency[k] >= lim) late = true;
@@ -934,4 +941,22 @@ test "#977: an hvcC's sets and lengths; a broken one refused" {
     try std.testing.expectError(error.Malformed, d.configure(&one));
     // A length past the packet.
     try std.testing.expectError(error.Malformed, d.decode(&.{ 0, 0, 0, 9, 0x26 }, 0));
+}
+
+test "security review of #977: tables made halfway when memory runs out are never taken for whole" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var d = Decoder.init(failing.allocator(), 1 << 22);
+    defer d.deinit();
+    try std.testing.expectError(error.OutOfMemory, d.fitTables(12));
+    failing.fail_index = std.math.maxInt(usize);
+    try d.fitTables(12);
+    for ([_]usize{ d.ctbs.len, d.rs_to_ts.len, d.ts_to_rs.len, d.tile_id.len }) |n| try std.testing.expectEqual(@as(usize, 12), n);
+}
+
+test "security review of #977: a latency limit near the type's end never overflows" {
+    var d = try testDecoder(std.testing.allocator, 2, 0, 16);
+    defer d.deinit();
+    for (d.pictures[0..2]) |p| p.?.waiting = true;
+    const sps: params.Sps = .{ .width = 16, .height = 16, .max_num_reorder = 255, .max_latency_increase = std.math.maxInt(u32), .max_dec_pic_buffering = 16 };
+    try d.bumpBefore(&sps);
 }
