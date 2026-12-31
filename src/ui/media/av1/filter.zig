@@ -80,8 +80,14 @@ fn filterLevel(f: *const Frame, m: *const decode.Mi, plane: usize, pass: usize) 
         lvl = std.math.clamp(lvl + h.seg.feature_data[m.seg][feature], 0, t.MAX_LOOP_FILTER);
     if (h.lf.delta_enabled) {
         const n_shift: u5 = @intCast(lvl >> 5);
-        // Intra frames only: every block's reference is INTRA_FRAME.
-        lvl = std.math.clamp(lvl + (h.lf.ref_deltas[t.INTRA_FRAME] << n_shift), 0, t.MAX_LOOP_FILTER);
+        const ref = m.ref_frame[0];
+        if (ref <= t.INTRA_FRAME) {
+            lvl = lvl + (h.lf.ref_deltas[t.INTRA_FRAME] << n_shift);
+        } else {
+            const mode_type: usize = @intFromBool(m.y_mode >= t.NEARESTMV and m.y_mode != t.GLOBALMV and m.y_mode != t.GLOBAL_GLOBALMV);
+            lvl = lvl + (h.lf.ref_deltas[@intCast(ref)] << n_shift) + (h.lf.mode_deltas[mode_type] << n_shift);
+        }
+        lvl = std.math.clamp(lvl, 0, t.MAX_LOOP_FILTER);
     }
     return lvl;
 }
@@ -128,9 +134,10 @@ fn loopFilter(f: *Frame) void {
                     const tx: usize = f.lf_tx[plane][(r >> s[1]) * stride4 + (c >> s[0])];
                     const prev_tx: usize = f.lf_tx[plane][(prev_r >> s[1]) * stride4 + (prev_c >> s[0])];
                     const tx_edge = if (pass == 0) xp % t.Tx_Width[tx] == 0 else yp % t.Tx_Height[tx] == 0;
-                    // Every block is intra: a transform edge is always
-                    // filtered (block edges are transform edges too).
                     if (!tx_edge) continue;
+                    const psz = decode.planeSize(m.size, s[0], s[1]);
+                    const block_edge = psz >= t.Num_4x4_Blocks_Wide.len or if (pass == 0) xp % (@as(usize, t.Num_4x4_Blocks_Wide[psz]) * 4) == 0 else yp % (@as(usize, t.Num_4x4_Blocks_High[psz]) * 4) == 0;
+                    if (!block_edge and m.skip and m.ref_frame[0] > t.INTRA_FRAME) continue;
                     const base: usize = if (pass == 0) @min(t.Tx_Width[prev_tx], t.Tx_Width[tx]) else @min(t.Tx_Height[prev_tx], t.Tx_Height[tx]);
                     const size: usize = if (plane == 0) @min(16, base) else @min(8, base);
                     var st = strength(f, m, plane, pass);

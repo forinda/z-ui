@@ -972,5 +972,9 @@ test "#983: MP4 and QuickTime known by their brands, HEIF's left to HEIF; H.264 
     try testing.expectEqual(Kind.mp4, sniff(@embedFile("testdata/mp4/frag.mp4")).?);
     try testing.expectEqual(Kind.quicktime, sniff(@embedFile("testdata/mp4/rot.mov")).?);
     try testing.expectEqual(Kind.avif, sniff(@embedFile("testdata/heif/basic.avif")).?);
-    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/mp4/av1.mp4"), .{}));
+    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/mp4/h264_aac.mp4"), .{}));
+    // #987: AV1 plays.
+    var m = try load(testing.allocator, @embedFile("testdata/mp4/av1.mp4"), .{});
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(Media.Size{ .w = 64, .h = 48 }, m.size());
 }

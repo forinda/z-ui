@@ -306,7 +306,7 @@ pub const Frame = struct {
     lr: Restoration,
     tx_mode: u2,
     reduced_tx_set: bool,
-    /// The film grain is read, not applied (`ponytail:` in av1.zig).
+    /// The film grain, applied to a shown copy by grain.zig.
     apply_grain: bool,
     /// Where the tile group starts in an OBU_FRAME's payload (bytes).
     header_bytes: usize,

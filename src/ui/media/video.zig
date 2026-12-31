@@ -25,6 +25,7 @@ const mp4 = @import("mp4.zig");
 const subtitles_ = @import("subtitles.zig");
 const vp8 = @import("vp8.zig");
 const vp9 = @import("vp9/vp9.zig");
+const av1 = @import("av1/av1.zig");
 const load = @import("load.zig");
 const wav = @import("wav.zig");
 
@@ -80,7 +81,7 @@ pub const Codec = enum {
 
     /// Whether zui decodes it yet.
     pub fn decodable(c: Codec) bool {
-        return c == .test_intra or c == .vp8 or c == .vp9;
+        return c == .test_intra or c == .vp8 or c == .vp9 or c == .av1;
     }
 };
 
@@ -93,6 +94,9 @@ pub const Track = struct {
     height: u32 = 0,
     /// Degrees counter-clockwise its picture is turned to be shown (an MP4's track matrix): 0, 90, 180, 270.
     rotation: u16 = 0,
+    /// #987: its decoder's configuration as the container gives it (Matroska's CodecPrivate, an MP4 sample entry's
+    /// av1C/avcC...), borrowed from the video's bytes.
+    config: []const u8 = "",
 };
 
 /// A packet: one frame's coded bytes, borrowed from the video's.
@@ -131,14 +135,23 @@ const Decoder = union(enum) {
     vp8: vp8.Decoder,
     /// #986: VP9 (`vp9/`), WebM's V_VP9, MP4's vp09.
     vp9: vp9.Decoder,
+    /// #987: AV1 (`av1/stream.zig`), WebM's V_AV1, MP4's av01.
+    av1: av1.stream.Decoder,
 
     /// The decoder of `codec`; only for one that's `decodable`. Frames past `max_pixels` don't decode: the
     /// track's size (#985 security review: a key frame bigger than the track would only be cut).
-    fn of(gpa: std.mem.Allocator, codec: Codec, max_pixels: u64) Decoder {
+    fn of(gpa: std.mem.Allocator, codec: Codec, max_pixels: u64, config: []const u8) Decoder {
         return switch (codec) {
             .test_intra => .{ .test_intra = .{} },
             .vp8 => .{ .vp8 = .{ .gpa = gpa, .max_pixels = max_pixels } },
             .vp9 => .{ .vp9 = .init(gpa, max_pixels) },
+            .av1 => {
+                var d: av1.stream.Decoder = .init(gpa, max_pixels);
+                // av1C: four bytes, then the configuration OBUs (its sequence header). One that doesn't read
+                // leaves the stream's own to come.
+                if (config.len > 4) d.configure(config[4..]) catch {};
+                return .{ .av1 = d };
+            },
             else => unreachable,
         };
     }
@@ -148,6 +161,7 @@ const Decoder = union(enum) {
             .test_intra => {},
             .vp8 => |*v| v.deinit(),
             .vp9 => |*v| v.deinit(),
+            .av1 => |*v| v.deinit(),
         }
     }
 
@@ -156,6 +170,7 @@ const Decoder = union(enum) {
             .test_intra => |*t| t.reset(),
             .vp8 => |*v| v.reset(),
             .vp9 => |*v| v.reset(),
+            .av1 => |*v| v.reset(),
         }
     }
 
@@ -181,6 +196,11 @@ const Decoder = union(enum) {
                     shown = true;
                 }
                 if (!shown) return false;
+            },
+            .av1 => |*v| {
+                // A temporal unit shows one frame at most (a hidden one shows none).
+                const pic = (v.decode(p.data) catch return error.Malformed) orelse return false;
+                av1.toPixelsInto(pic, .of(pic), out, w, h);
             },
         }
         return true;
@@ -236,7 +256,7 @@ pub const Video = struct {
         const packets = try packetsOf(gpa, &container, video_track);
         errdefer gpa.free(packets);
         if (packets.len == 0) return error.Malformed;
-        const poster = try posterOf(gpa, packets, vt.codec, vt.width, vt.height);
+        const poster = try posterOf(gpa, packets, vt.codec, vt.width, vt.height, vt.config);
         return .{
             .gpa = gpa,
             .bytes = kept,
@@ -350,6 +370,7 @@ fn tracksOf(gpa: std.mem.Allocator, c: *const Container) Error!struct { []Track,
                     .codec = Codec.ofMatroska(mt.codec_id),
                     .width = mt.width,
                     .height = mt.height,
+                    .config = mt.private,
                 };
                 if (mt.kind == .video and !mt.encoded and video_track == null) video_track = i;
             }
@@ -370,6 +391,7 @@ fn tracksOf(gpa: std.mem.Allocator, c: *const Container) Error!struct { []Track,
                     .width = mt.width,
                     .height = mt.height,
                     .rotation = mt.rotation,
+                    .config = mt.config,
                 };
                 if (mt.kind == .video and video_track == null) video_track = i;
             }
@@ -417,10 +439,10 @@ fn packetsOf(gpa: std.mem.Allocator, c: *const Container, track: usize) error{Ou
 }
 
 /// The first frame that decodes (a black one when none does).
-fn posterOf(gpa: std.mem.Allocator, packets: []const Packet, codec: Codec, w: u32, h: u32) error{OutOfMemory}!Image {
+fn posterOf(gpa: std.mem.Allocator, packets: []const Packet, codec: Codec, w: u32, h: u32, config: []const u8) error{OutOfMemory}!Image {
     const px = try gpa.alloc(u32, @as(usize, w) * h);
     @memset(px, 0xFF000000);
-    var d: Decoder = .of(gpa, codec, @as(u64, w) * h);
+    var d: Decoder = .of(gpa, codec, @as(u64, w) * h, config);
     defer d.deinit();
     // ponytail: the first `max_poster_tries` packets only; a video whose first picture comes later shows black.
     for (packets[0..@min(packets.len, max_poster_tries)]) |p| {
@@ -591,7 +613,7 @@ pub const Player = struct {
         var p: Player = .{
             .gpa = gpa,
             .video = video,
-            .decoder = .of(gpa, video.tracks[video.video_track].codec, @as(u64, video.width) * video.height),
+            .decoder = .of(gpa, video.tracks[video.video_track].codec, @as(u64, video.width) * video.height, video.tracks[video.video_track].config),
             .opts = opts,
             .slots = slots,
             .pts = pts,
@@ -1392,6 +1414,45 @@ test "#986: a VP9 video plays: superframes' hidden alt-refs never shown, each fr
     try testing.expectEqualSlices(u32, want.items[13], p.update(1_000_000_000).image.pixels);
 }
 
+test "#987: an AV1 video in MP4 plays: av1C's sequence header, ffmpeg's frames, each at its time, a seek the same" {
+    const gpa = testing.allocator;
+    // ffmpeg -f framemd5 of testdata/mp4/av1.mp4 (libdav1d).
+    const sums = [_][]const u8{ "508334cbf5299f437e3f423f3c905e1a", "128e0fb6b93a21abc530eabbda9dc8e4", "bca1b632b43cb8f26f99d16ae7191493", "aed2d3f28135a9abdb59aef73d1b669b", "3ad1e7e559368015fae62a9d5c710540", "3ad1e7e559368015fae62a9d5c710540", "5e88b62bc14bfb07a835721de8c4faa8", "b9f95f59268e562444a7dfc7331e7007", "604b361e9e4a479c54e2b9a81bacac1f", "05606a06fa5bfc82c9a01146e39ec9b2" };
+    var v = try Video.open(gpa, @embedFile("testdata/mp4/av1.mp4"), .{});
+    defer v.deinit();
+    try testing.expectEqual(Codec.av1, v.tracks[v.video_track].codec);
+    var want: std.ArrayList([]u32) = .empty;
+    defer {
+        for (want.items) |f| gpa.free(f);
+        want.deinit(gpa);
+    }
+    var times: std.ArrayList(i64) = .empty;
+    defer times.deinit(gpa);
+    {
+        var d: av1.stream.Decoder = .init(gpa, 1 << 20);
+        defer d.deinit();
+        try d.configure(v.tracks[v.video_track].config[4..]);
+        for (v.packets) |pk| {
+            const pic = (try d.decode(pk.data)) orelse continue;
+            try testing.expectEqualStrings(sums[want.items.len], &av1.stream.md5Of(pic));
+            const px = try gpa.alloc(u32, @as(usize, v.width) * v.height);
+            errdefer gpa.free(px);
+            av1.toPixelsInto(pic, .of(pic), px, v.width, v.height);
+            try want.append(gpa, px);
+            try times.append(gpa, pk.pts_ns - v.packets[0].pts_ns);
+        }
+    }
+    try testing.expectEqual(sums.len, want.items.len);
+    try testing.expectEqualSlices(u32, want.items[0], v.poster.pixels);
+    var p = try Player.init(gpa, &v, .{ .max_frames = 3 });
+    defer p.deinit();
+    p.play(0);
+    for (want.items, times.items) |f, t| try testing.expectEqualSlices(u32, f, p.update(t).image.pixels);
+    try testing.expectEqual(@as(u64, 0), p.dropped);
+    p.seek(times.items[6], 1_000_000_000);
+    try testing.expectEqualSlices(u32, want.items[6], p.update(1_000_000_000).image.pixels);
+}
+
 test "review of #1092: a superframe's shown frame is the one shown, even when a hidden frame after it reuses its buffer" {
     const gpa = testing.allocator;
     var dm = try mkv.parse(gpa, @embedFile("testdata/vp9/motion.webm"), .{});
@@ -1431,7 +1492,7 @@ test "review of #1092: a superframe's shown frame is the one shown, even when a 
         vp9.toRgbInto((try d.decode(inter)).?, &want, w, h);
     }
     var got: [w * h]u32 = undefined;
-    var d: Decoder = .of(gpa, .vp9, 1 << 20);
+    var d: Decoder = .of(gpa, .vp9, 1 << 20, "");
     defer d.deinit();
     _ = try d.decode(.{ .pts_ns = 0, .keyframe = true, .data = key }, &got, w, h);
     try testing.expect(try d.decode(.{ .pts_ns = 1, .keyframe = false, .data = sf.items }, &got, w, h));
