@@ -627,6 +627,7 @@ test {
     _ = @import("widgets/drop_zone.zig");
     _ = @import("widgets/captions.zig");
     _ = @import("widgets/video_player.zig");
+    _ = @import("widgets/audio_player.zig");
     _ = @import("core/Task.zig");
     _ = @import("media/thumbnail.zig");
     _ = @import("icons/icons.zig");

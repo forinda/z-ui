@@ -28,6 +28,9 @@ pub const Options = struct {
     step: ?f32 = null,
     /// Shown, but takes no pointer, keys or focus.
     disabled: bool = false,
+    /// #1094: the value in words for screen readers (aria-valuetext: "1:05" for a seek bar), worked out from the value
+    /// after this frame's moves, in the frame's arena; null the number.
+    value_text: ?*const fn (arena: std.mem.Allocator, value: f32) error{OutOfMemory}![]const u8 = null,
 };
 
 /// A track across `rect` with a thumb at `value` between `min` and `max`
@@ -92,7 +95,7 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         .id = if (opts.disabled) .none else id,
         .role = .slider,
         .label = text,
-        .value = try std.fmt.allocPrint(f.arena, "{d}", .{v}),
+        .value = if (opts.value_text) |words| try words(f.arena, v) else try std.fmt.allocPrint(f.arena, "{d}", .{v}),
         .bounds = rect,
         .disabled = opts.disabled,
         .range = .{ .min = lo, .max = hi, .value = v, .step = step orelse 0 },
@@ -244,6 +247,22 @@ test "a slider says its role, label and value; the fill reaches the thumb" {
         fill = fill orelse c.rect.bounds;
     };
     try testing.expectApproxEqAbs(at.x + 7 + (at.w - 14) * 0.25, fill.?.x + fill.?.w, 0.5);
+}
+
+test "#1094: a slider's value in words, as moved this frame" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Words = struct {
+        fn of(arena: std.mem.Allocator, x: f32) error{OutOfMemory}![]const u8 {
+            return std.fmt.allocPrint(arena, "{d} dB", .{x});
+        }
+    };
+    var v: f32 = 2;
+    var f = try t.frame(200, 100, 1);
+    _ = try volume(&f, &v, .{ .value_text = Words.of });
+    try testing.expectEqualStrings("2 dB", f.semantics.nodes.items[0].value);
+    try testing.expectEqual(@as(f32, 2), f.semantics.nodes.items[0].range.?.value);
 }
 
 test "a disabled slider doesn't move" {

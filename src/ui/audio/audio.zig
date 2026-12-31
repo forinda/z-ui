@@ -193,6 +193,31 @@ pub const Mixer = struct {
         }
     }
 
+    /// Where a sound's voice reads, in seconds of its sound; null for a stream, or once ended or stopped.
+    pub fn position(m: *Mixer, v: Voice) ?f64 {
+        const s = m.get(v) orelse return null;
+        const p = m.soundOf(s) orelse return null;
+        return s.pos / @as(f64, @floatFromInt(p.rate));
+    }
+
+    /// Moves a sound's voice to `seconds` into its sound, held to its length (NaN the start); what was mixed ahead is
+    /// cut, as a pause's. A stream's, or a stale voice, nothing.
+    pub fn seek(m: *Mixer, v: Voice, seconds: f64) void {
+        const s = m.get(v) orelse return;
+        const p = m.soundOf(s) orelse return;
+        const len: f64 = @floatFromInt(p.frames());
+        const at = if (std.math.isNan(seconds)) 0 else seconds * @as(f64, @floatFromInt(p.rate));
+        s.pos = std.math.clamp(at, 0, len);
+        if (!s.paused) m.cut = true;
+    }
+
+    fn soundOf(m: *Mixer, s: *const Slot) ?*const Pcm {
+        return switch (s.source) {
+            .sound => |i| if (m.sounds[i]) |*p| p else null,
+            .stream => null,
+        };
+    }
+
     /// Whether a voice was paused or stopped since the last call.
     pub fn takeCut(m: *Mixer) bool {
         defer m.cut = false;
@@ -244,8 +269,9 @@ pub const Mixer = struct {
             const next: ?usize = if (at + 1 < n) at + 1 else if (s.loop) 0 else null;
             for (0..channels) |c| {
                 const ch = if (p.channels == 1) 0 else @min(c, p.channels - 1);
-                const a = p.samples[at * p.channels + ch];
-                const b = if (next) |k| p.samples[k * p.channels + ch] else 0;
+                // #1094: an app's own samples may hold NaN or infinities: silence, never a poisoned sum.
+                const a = finiteOr0(p.samples[at * p.channels + ch]);
+                const b = if (next) |k| finiteOr0(p.samples[k * p.channels + ch]) else 0;
                 out[i + c] += (a + (b - a) * frac) * gain;
             }
             s.pos += step;
@@ -442,6 +468,28 @@ pub const Audio = struct {
         return a.mixer.playing(v);
     }
 
+    /// Where a sound's voice is heard, in seconds of its sound (#1094): the mixer's place less what the server holds
+    /// queued ahead (`latencyNs`), not before 0; null for a stream, or once it ended or was stopped. A player's clock.
+    /// ponytail: the latency asked for, not the server's measured one (no GET_PLAYBACK_LATENCY): within it.
+    pub fn position(a: *Audio, v: Voice) ?f64 {
+        a.hold();
+        defer a.release();
+        const at = a.mixer.position(v) orelse return null;
+        return @max(0, at - @as(f64, @floatFromInt(a.latencyNs())) / std.time.ns_per_s);
+    }
+
+    /// Moves a sound's voice to `seconds` into its sound (`Mixer.seek`): the server's queue flushed.
+    pub fn seek(a: *Audio, v: Voice, seconds: f64) void {
+        a.hold();
+        defer a.release();
+        a.mixer.seek(v, seconds);
+    }
+
+    /// How far ahead of what's heard the mix runs: the server's queue; the manual backend's 0.
+    pub fn latencyNs(a: *const Audio) u64 {
+        return if (a.opts.backend == .manual) 0 else @as(u64, a.opts.latency_ms) * std.time.ns_per_ms;
+    }
+
     /// The mix into `out` (stereo frames at `rate`): what the thread sends; a manual backend's sink calls it.
     pub fn render(a: *Audio, out: []f32) void {
         a.hold();
@@ -598,6 +646,68 @@ test "#815: paused voices are silent and resume where they were; volumes scale, 
     _ = try n.play(try n.adopt(q), .{ .volume = 1 });
     n.mix(&out);
     try testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5 }, &out);
+}
+
+test "#1094: a voice's position in its sound's seconds; seek moves it, held to the sound, and cuts what was queued" {
+    var m: Mixer = .{};
+    var samples: [rate / 2]f32 = @splat(0.25); // half a second at 24 kHz is a second
+    const p = testPcm(rate / 2, 1, &samples);
+    const v = try m.play(try m.adopt(p), .{});
+    try testing.expectEqual(@as(?f64, 0), m.position(v));
+    var out: [rate / 4 * channels]f32 = undefined; // a quarter second of the mix
+    m.mix(&out);
+    try testing.expectApproxEqAbs(@as(f64, 0.25), m.position(v).?, 1e-9);
+    _ = m.takeCut();
+    m.seek(v, 0.75);
+    try testing.expectApproxEqAbs(@as(f64, 0.75), m.position(v).?, 1e-9);
+    try testing.expect(m.takeCut());
+    m.seek(v, 9);
+    try testing.expectApproxEqAbs(@as(f64, 1), m.position(v).?, 1e-9);
+    m.seek(v, -3);
+    try testing.expectEqual(@as(?f64, 0), m.position(v));
+    m.seek(v, std.math.nan(f64));
+    try testing.expectEqual(@as(?f64, 0), m.position(v));
+    m.seek(v, 1);
+    m.mix(&out); // at its end: ended
+    try testing.expectEqual(@as(?f64, null), m.position(v));
+    // A stream has no position of its own.
+    const Silent = struct {
+        fn fill(_: *anyopaque, o: []f32) usize {
+            return o.len / channels;
+        }
+    };
+    var ctx: u8 = 0;
+    const st = try m.stream(.{ .ctx = &ctx, .fill = Silent.fill }, .{});
+    try testing.expectEqual(@as(?f64, null), m.position(st));
+    m.seek(st, 1); // nothing
+    try testing.expect(m.playing(st));
+}
+
+test "#1094: a sound's samples that aren't finite mix as silence" {
+    var m: Mixer = .{};
+    var samples = [_]f32{ std.math.nan(f32), std.math.inf(f32) };
+    _ = try m.play(try m.adopt(testPcm(rate, 1, &samples)), .{});
+    var out: [4]f32 = undefined;
+    m.mix(&out);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0 }, &out);
+}
+
+test "#1094: the Audio's heard position: the manual backend's as mixed, the server's less its latency" {
+    var a: Audio = .init(testing.allocator, .{ .backend = .manual });
+    a.start();
+    defer a.deinit();
+    try testing.expectEqual(@as(u64, 0), a.latencyNs());
+    var samples: [rate]f32 = @splat(0);
+    const v = try a.play(try a.load(testPcm(rate, 1, &samples)), .{});
+    var out: [rate / 10 * channels]f32 = undefined;
+    a.render(&out);
+    try testing.expectApproxEqAbs(@as(f64, 0.1), a.position(v).?, 1e-9);
+    a.seek(v, 0.5);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), a.position(v).?, 1e-9);
+    var b: Audio = .init(testing.allocator, .{ .backend = .manual, .latency_ms = 100 });
+    b.opts.backend = .pulse; // as the server's: what's queued ahead not yet heard
+    defer b.deinit();
+    try testing.expectEqual(@as(u64, 100 * std.time.ns_per_ms), b.latencyNs());
 }
 
 test "#815: stereo plays as it is; more channels take their first two; at most max_voices" {
