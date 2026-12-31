@@ -27,6 +27,7 @@ const vp8 = @import("vp8.zig");
 const vp9 = @import("vp9/vp9.zig");
 
 const Image = png.Image;
+const Waker = @import("../core/wake.zig");
 
 /// What a track carries.
 pub const TrackKind = enum { video, audio, subtitle };
@@ -515,6 +516,12 @@ pub const Player = struct {
     seeking: ?i64 = null,
     /// Whether that seek has decoded a picture yet.
     seek_got: bool = false,
+    /// Moved by every seek and jump: a packet decoded for an older one is thrown away.
+    gen: u64 = 0,
+    /// The decoder starts over before its next packet (a seek, a jump): done by whoever decodes.
+    reset_owed: bool = false,
+    /// #982: decoding off the caller's thread (`useIo`); null: `update` decodes, within `max_decodes`.
+    sync: ?*Sync = null,
 
     /// Where a player is: playing or able to, at the end, or given up.
     pub const State = enum {
@@ -552,8 +559,46 @@ pub const Player = struct {
         return p;
     }
 
-    /// Frees its buffers and decoder.
+    /// What the player and its decoding task share (#982), under `mutex`: the task plans a packet under the
+    /// lock, decodes it outside it (the decoder and the slot it writes are the task's meanwhile), and commits
+    /// it under the lock unless a seek moved `gen` since.
+    const Sync = struct {
+        mutex: std.Io.Mutex = .init,
+        io: std.Io,
+        waker: *Waker,
+        group: std.Io.Group = .init,
+        running: bool = false,
+        stopping: bool = false,
+        /// Tasks started (counted; tests).
+        started: u32 = 0,
+
+        fn lock(sy: *Sync) void {
+            sy.mutex.lockUncancelable(sy.io);
+        }
+        fn unlock(sy: *Sync) void {
+            sy.mutex.unlock(sy.io);
+        }
+    };
+
+    /// #982: from now on packets decode in a task on `io` (`run`'s, `Frame.io`), `waker` asked for a frame as
+    /// each lands; `update` only takes what's ready. Once; out of memory, or no `io` able to run a task: decoded
+    /// by `update` as before.
+    pub fn useIo(p: *Player, io: std.Io, waker: *Waker) void {
+        if (p.sync != null) return;
+        const sy = p.gpa.create(Sync) catch return;
+        sy.* = .{ .io = io, .waker = waker };
+        p.sync = sy;
+    }
+
+    /// Frees its buffers and decoder, once its decoding task stopped.
     pub fn deinit(p: *Player) void {
+        if (p.sync) |sy| {
+            sy.lock();
+            sy.stopping = true;
+            sy.unlock();
+            sy.group.await(sy.io) catch {};
+            p.gpa.destroy(sy);
+        }
         p.decoder.deinit();
         for (p.slots) |s| p.gpa.free(s);
         p.gpa.free(p.slots);
@@ -561,8 +606,17 @@ pub const Player = struct {
         p.gpa.free(p.shown.pixels);
     }
 
+    fn lock(p: *Player) void {
+        if (p.sync) |sy| sy.lock();
+    }
+    fn unlock(p: *Player) void {
+        if (p.sync) |sy| sy.unlock();
+    }
+
     /// Plays from `wall_ns`; once ended, from the start.
     pub fn play(p: *Player, wall_ns: i64) void {
+        p.lock();
+        defer p.unlock();
         if (p.state == .ended) {
             p.state = .ready; // review of #982: so it ends again
             p.seekTo(0);
@@ -574,17 +628,23 @@ pub const Player = struct {
 
     /// Pauses at `wall_ns`.
     pub fn pause(p: *Player, wall_ns: i64) void {
+        p.lock();
+        defer p.unlock();
         p.clock.pause(wall_ns);
     }
 
     /// Plays at `rate` from `wall_ns`, held to the clock's range.
     pub fn setRate(p: *Player, rate: f64, wall_ns: i64) void {
+        p.lock();
+        defer p.unlock();
         p.clock.setRate(rate, wall_ns);
     }
 
     /// The picture at `t_ns` (held to the video's length), from the keyframe before it; playing or paused
     /// as it was.
     pub fn seek(p: *Player, t_ns: i64, wall_ns: i64) void {
+        p.lock();
+        defer p.unlock();
         const t = std.math.clamp(t_ns, 0, p.video.duration_ns);
         if (p.state == .ended) p.state = .ready;
         p.seekTo(t);
@@ -595,7 +655,7 @@ pub const Player = struct {
     fn seekTo(p: *Player, t_ns: i64) void {
         p.head = 0;
         p.ahead = 0;
-        p.decoder.reset();
+        p.restart();
         p.failures = 0;
         p.failing = false;
         if (p.state == .failed) p.state = .ready;
@@ -603,68 +663,182 @@ pub const Player = struct {
         p.next = v.keyframeBefore(v.packet(0).pts_ns +| t_ns);
         p.seeking = t_ns;
         p.seek_got = false;
-        var budget = p.opts.max_decodes;
-        p.stepSeek(&budget);
+        if (p.sync == null) {
+            var budget = p.opts.max_decodes;
+            p.work(&budget);
+            p.take(t_ns, false);
+        }
     }
 
-    /// Review of #1083: a seek's packets from its keyframe to its time decoded, at most `budget` of them; once
-    /// past its time (or failed) the seek is done.
-    fn stepSeek(p: *Player, budget: *u32) void {
-        const t_ns = p.seeking orelse return;
+    /// The decoder starts over at the next packet; what's being decoded now is thrown away.
+    fn restart(p: *Player) void {
+        p.gen +%= 1;
+        p.reset_owed = true;
+    }
+
+    /// A packet to decode and where its picture goes.
+    const Job = struct { index: usize, slot: usize, seek: bool, gen: u64, reset: bool };
+
+    /// The next packet to decode, a budget's unit taken; null: nothing to (the queue full, the packets done,
+    /// failed, or the budget spent). A seek past its time is finished on the way.
+    fn plan(p: *Player, budget: *u32) ?Job {
         const v = p.video;
         const first = v.packet(0).pts_ns;
-        var i = p.next;
-        defer p.next = i;
-        const done = while (i < v.packetCount()) : (i += 1) {
-            const pk = v.packet(i);
-            // Review of #982: a keyframe later than the time asked waits for its own time (black till then).
-            // Times saturate: a hostile file's are anywhere in an i64.
-            if (pk.pts_ns -| first > t_ns) break true;
-            if (budget.* == 0) break false;
-            budget.* -= 1;
-            // Review of #982: a seek's failures count as playing's do.
-            p.decodes += 1;
-            const pic = p.decoder.decode(pk, p.shown.pixels, v.width, v.height) catch false;
-            // #985 security review: a packet with no picture (an altref) counts as a failure until one shows,
-            // so a stream of them can't be decoded without end.
-            if (!pic) {
-                p.failures += 1;
-                if (p.failures >= p.opts.max_failures) {
-                    i += 1;
-                    p.state = .failed;
-                    break true;
+        while (true) {
+            if (p.state == .failed or p.failing or budget.* == 0) return null;
+            var slot = (p.head + p.ahead) % p.slots.len;
+            const seeks = p.seeking != null;
+            if (p.seeking) |t| {
+                // Review of #982: a keyframe later than the time asked waits for its own time (black till then).
+                // Times saturate: a hostile file's are anywhere in an i64.
+                if (p.next >= v.packetCount() or v.packet(p.next).pts_ns -| first > t) {
+                    p.finishSeek(t);
+                    continue;
                 }
-                continue;
-            }
-            p.failures = 0;
+                slot = p.head;
+            } else if (p.ahead >= p.slots.len or p.next >= v.packetCount()) return null;
+            budget.* -= 1;
+            const job: Job = .{ .index = p.next, .slot = slot, .seek = seeks, .gen = p.gen, .reset = p.reset_owed };
+            p.reset_owed = false;
+            return job;
+        }
+    }
+
+    /// A job's packet decoded into its slot: the decoder's and the slot's owner's work, outside any lock.
+    fn decodeJob(p: *Player, job: Job) bool {
+        const v = p.video;
+        if (job.reset) p.decoder.reset();
+        return p.decoder.decode(v.packet(job.index), p.slots[job.slot], v.width, v.height) catch false;
+    }
+
+    /// A job's outcome kept, unless a seek or jump came since.
+    fn commit(p: *Player, job: Job, pic: bool) void {
+        if (job.gen != p.gen) return;
+        const v = p.video;
+        p.next = job.index + 1;
+        p.decodes += 1;
+        // #985 security review: a packet with no picture (an altref) counts as a failure until one shows, so a
+        // stream of them can't be decoded without end. Review of #982: a seek's failures count as playing's do.
+        if (!pic) {
+            p.failures += 1;
+            if (p.failures < p.opts.max_failures) return;
+            if (job.seek) {
+                p.state = .failed;
+                p.finishSeek(p.seeking.?);
+            } else p.failing = true; // review of #982: the frames queued still show; `update` fails it once they have
+            return;
+        }
+        p.failures = 0;
+        if (job.seek) {
             p.seek_got = true;
-        } else true;
-        if (!done) return;
-        // Nothing at the time asked decoded: black there, never a picture of another time.
-        if (!p.seek_got) @memset(p.shown.pixels, 0xFF000000);
-        p.shown_pts = t_ns;
+            return;
+        }
+        p.pts[job.slot] = v.packet(job.index).pts_ns -| v.packet(0).pts_ns;
+        p.ahead += 1;
+    }
+
+    /// A seek's picture, its last packet's (nothing decoded: black, never a picture of another time), queued
+    /// at its time.
+    fn finishSeek(p: *Player, t_ns: i64) void {
+        if (!p.seek_got) @memset(p.slots[p.head], 0xFF000000);
+        p.pts[p.head] = t_ns;
+        p.ahead = 1;
         p.seeking = null;
     }
 
+    /// Packets decoded here, at most `budget` of them (no task: `update`'s own thread).
+    fn work(p: *Player, budget: *u32) void {
+        while (p.plan(budget)) |job| p.commit(job, p.decodeJob(job));
+    }
+
+    /// The task decoding ahead (#982): a packet at a time until there's nothing to do or the player goes.
+    fn task(p: *Player, sy: *Sync) void {
+        var landed = false;
+        while (true) {
+            sy.lock();
+            var budget: u32 = std.math.maxInt(u32);
+            // A player going stops it now, not once its queue is full.
+            const job = if (sy.stopping) null else p.plan(&budget);
+            if (job == null) {
+                sy.running = false;
+                sy.unlock();
+                sy.waker.done(landed);
+                return;
+            }
+            sy.unlock();
+            const pic = p.decodeJob(job.?);
+            sy.lock();
+            const was = p.ahead;
+            const seeking = p.seeking != null;
+            p.commit(job.?, pic);
+            const news = p.ahead != was or (seeking and p.seeking == null) or p.state == .failed;
+            sy.unlock();
+            if (news) {
+                landed = true;
+                sy.waker.wake();
+            }
+        }
+    }
+
+    /// Whether there's a packet to decode (a seek going on, or room in the queue and packets left).
+    fn hasWork(p: *const Player) bool {
+        if (p.state == .failed or p.failing) return false;
+        // A seek empties the queue, and the task finishes one before it stops: room is left while it goes on.
+        return p.ahead < p.slots.len and p.next < p.video.packetCount();
+    }
+
+    /// The task started when there's work and it isn't running; it can't start: `false`, decoded here.
+    fn kick(p: *Player, sy: *Sync) bool {
+        if (sy.running or !p.hasWork()) return true;
+        sy.running = true;
+        sy.waker.begin();
+        sy.group.concurrent(sy.io, task, .{ p, sy }) catch {
+            // No task can run on this Io: decoded in `update` from now on, never asked again.
+            sy.running = false;
+            sy.waker.done(false);
+            p.sync = null;
+            p.gpa.destroy(sy);
+            return false;
+        };
+        sy.started += 1;
+        return true;
+    }
+
+    /// The frames due at `now` taken from the queue, those before the last dropped (`late`: a frame already
+    /// taken this call).
+    fn take(p: *Player, now: i64, took_in: bool) void {
+        var took = took_in;
+        while (p.ahead > 0 and p.pts[p.head] <= now) {
+            if (took) p.dropped += 1;
+            std.mem.swap([]u32, &p.slots[p.head], &p.shown.pixels);
+            p.shown_pts = p.pts[p.head];
+            p.head = (p.head + 1) % p.slots.len;
+            p.ahead -= 1;
+            took = true;
+        }
+    }
+
     /// What `update` gives: the frame to draw and when the next is due on the wall clock (null: none is, paused,
-    /// ended or failed).
+    /// ended or failed; with a task, also while it decodes: its `waker` asks the frame).
     pub const Shown = struct { image: *const Image, next_wall_ns: ?i64 };
 
     /// Frames decoded ahead, the one due at `wall_ns` taken (those before it dropped), the end noticed.
     pub fn update(p: *Player, wall_ns: i64) Shown {
+        p.lock();
+        defer p.unlock();
         const v = p.video;
         const first = v.packet(0).pts_ns;
         var budget = p.opts.max_decodes;
-        // Review of #1083: a seek still decoding goes on within the budget, the clock held at its time, a frame
-        // asked at once till it's done.
+        const off = if (p.sync) |sy| p.kick(sy) else false;
+        // Review of #1083: a seek still decoding goes on (within the budget here), the clock held at its time, a
+        // frame asked at once till it's done (with a task, its waker's).
         if (p.seeking) |t| {
-            p.stepSeek(&budget);
+            if (!off) p.work(&budget);
             p.clock.seek(t, wall_ns);
             if (p.state == .failed) p.clock.pause(wall_ns);
-            if (p.seeking != null) return .{ .image = &p.shown, .next_wall_ns = wall_ns };
+            if (p.seeking != null) return .{ .image = &p.shown, .next_wall_ns = if (off) null else wall_ns };
         }
         const now = p.clock.at(wall_ns);
-        var took = false;
         // Review of #1083: behind all that's queued, a keyframe at or before now past the next packet starts it
         // again from there, the packets between never decoded.
         const queued_end = if (p.ahead > 0) p.pts[(p.head + p.ahead - 1) % p.slots.len] else p.shown_pts;
@@ -674,24 +848,26 @@ pub const Player = struct {
                 p.dropped +|= p.ahead + (k - p.next);
                 p.ahead = 0;
                 p.head = 0;
-                p.decoder.reset();
+                p.restart();
                 p.next = k;
             }
         }
-        // Frames due taken, the queue filled again while the ones it held were all due (a stall), within the budget.
-        while (true) {
-            p.fill(first, &budget);
-            while (p.ahead > 0 and p.pts[p.head] <= now) {
-                if (took) p.dropped += 1;
-                std.mem.swap([]u32, &p.slots[p.head], &p.shown.pixels);
-                p.shown_pts = p.pts[p.head];
-                p.head = (p.head + 1) % p.slots.len;
-                p.ahead -= 1;
-                took = true;
+        var took = false;
+        if (off) {
+            p.take(now, false);
+            if (p.sync) |sy| _ = p.kick(sy);
+        } else {
+            // Frames due taken, the queue filled again while the ones it held were all due (a stall), within the
+            // budget.
+            while (true) {
+                p.work(&budget);
+                const was = p.ahead;
+                p.take(now, took);
+                took = took or p.ahead != was;
+                if (p.ahead > 0 or p.next >= v.packetCount() or p.state == .failed or p.failing or budget == 0) break;
             }
-            if (p.ahead > 0 or p.next >= v.packetCount() or p.state == .failed or p.failing or budget == 0) break;
+            p.work(&budget);
         }
-        p.fill(first, &budget);
         if (p.failing and p.ahead == 0) {
             // Review of #1083: the picture stopped, so does the clock.
             p.state = .failed;
@@ -704,32 +880,6 @@ pub const Player = struct {
         }
         const due: ?i64 = if (p.state == .failed) null else if (p.ahead > 0) p.pts[p.head] else if (p.state == .ready and p.next >= v.packetCount()) v.duration_ns else null;
         return .{ .image = &p.shown, .next_wall_ns = if (due) |d| p.clock.wallAt(d) else null };
-    }
-
-    /// Packets decoded into free slots until the queue is full or the packets end.
-    fn fill(p: *Player, first: i64, budget: *u32) void {
-        const v = p.video;
-        while (p.ahead < p.slots.len and p.next < v.packetCount() and p.state != .failed and !p.failing and budget.* > 0) {
-            budget.* -= 1;
-            const pk = v.packet(p.next);
-            p.next += 1;
-            const slot = (p.head + p.ahead) % p.slots.len;
-            p.decodes += 1;
-            const pic = p.decoder.decode(pk, p.slots[slot], v.width, v.height) catch {
-                p.failures += 1;
-                // Review of #982: the frames queued still show; `update` fails it once they have.
-                if (p.failures >= p.opts.max_failures) p.failing = true;
-                continue;
-            };
-            if (!pic) {
-                p.failures += 1;
-                if (p.failures >= p.opts.max_failures) p.failing = true;
-                continue;
-            }
-            p.failures = 0;
-            p.pts[slot] = pk.pts_ns -| first;
-            p.ahead += 1;
-        }
     }
 };
 
@@ -879,6 +1029,145 @@ test "#982: the queue's memory bounded; a stream with no picture fails, its fram
     sp.play(0);
     _ = sp.update(1000 * ms);
     try testing.expectEqual(Player.State.ended, sp.state);
+}
+
+/// Test-only: `update` with the decoding task (#982) as an app's frames go: the task's work let finish and
+/// `update` again, as its wake asks, until nothing more lands (at most 16 rounds).
+fn settled(p: *Player, w: *Waker, wall: i64) Player.Shown {
+    var s = p.update(wall);
+    for (0..16) |_| {
+        w.settle(testing.io);
+        if (!w.take()) break;
+        s = p.update(wall);
+    }
+    return s;
+}
+
+test "#982: decoding in a task off the caller's thread shows what decoding in update does" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 40, 8);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var w: Waker = .init();
+    defer w.deinit();
+    var here = try Player.init(gpa, &v, .{ .max_frames = 3 });
+    defer here.deinit();
+    var off = try Player.init(gpa, &v, .{ .max_frames = 3 });
+    defer off.deinit();
+    off.useIo(testing.io, &w);
+    here.play(0);
+    off.play(0);
+    var t: i64 = 0;
+    while (t <= 1700 * ms) : (t += 20 * ms) {
+        const a = here.update(t);
+        const b = settled(&off, &w, t);
+        try testing.expectEqual(red(a.image), red(b.image));
+        try testing.expectEqual(a.next_wall_ns, b.next_wall_ns);
+        try testing.expectEqual(here.state, off.state);
+    }
+    try testing.expectEqual(Player.State.ended, off.state);
+    try testing.expect(off.sync.?.started > 0); // decoded in tasks, not in update
+    // Nothing left to decode: no task started for nothing.
+    const started = off.sync.?.started;
+    for (0..3) |_| _ = settled(&off, &w, 1800 * ms);
+    try testing.expectEqual(started, off.sync.?.started);
+    // A seek, then a stall the queue can't cover (a jump to the keyframe before now).
+    here.seek(13 * 40 * ms, 2000 * ms);
+    off.seek(13 * 40 * ms, 2000 * ms);
+    try testing.expectEqual(red(here.update(2000 * ms).image), red(settled(&off, &w, 2000 * ms).image));
+    here.play(2000 * ms);
+    off.play(2000 * ms);
+    try testing.expectEqual(red(here.update(2900 * ms).image), red(settled(&off, &w, 2900 * ms).image));
+    try testing.expect(off.dropped > 0);
+}
+
+test "#982: the task: a seek while it decodes throws its packet away; a player let go while it runs waits for it" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 400, 50);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var w: Waker = .init();
+    defer w.deinit();
+    for (0..20) |k| {
+        var p = try Player.init(gpa, &v, .{ .max_frames = 8 });
+        p.useIo(testing.io, &w);
+        p.play(0);
+        _ = p.update(0); // the task started
+        p.seek(@as(i64, @intCast(k)) * 160 * ms, 0);
+        if (k % 2 == 0) {
+            p.deinit(); // while it runs
+            continue;
+        }
+        const s = settled(&p, &w, 0);
+        // The seek's frame: keyframe (k * 4 / 50 * 50) plus the deltas to frame k * 4.
+        try testing.expectEqual(@as(u8, @intCast((k * 4) % 256)), red(s.image));
+        p.deinit();
+    }
+    try testing.expect(!w.busy());
+}
+
+test "#982: a packet decoded for an older seek is thrown away, the next packet the new seek's" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 40, 8);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{ .max_frames = 3 });
+    defer p.deinit();
+    var budget: u32 = 1;
+    const job = p.plan(&budget).?;
+    const pic = p.decodeJob(job);
+    p.seekTo(20 * 40 * ms); // meanwhile: a seek done
+    const next = p.next;
+    const ahead = p.ahead;
+    p.commit(job, pic); // the old packet's
+    try testing.expectEqual(next, p.next);
+    try testing.expectEqual(ahead, p.ahead);
+    try testing.expectEqual(@as(u8, 20), red(&p.shown));
+    // A job planned after the seek starts the decoder over.
+    p.restart();
+    budget = 1;
+    try testing.expect(p.plan(&budget).?.reset);
+    budget = 1;
+    try testing.expect(!p.plan(&budget).?.reset);
+}
+
+test "#982: the task fails a stream with no picture as update does, and out of memory decodes in update" {
+    const gpa = testing.allocator;
+    const none = try test_video.encode(gpa, 2, 2, &.{
+        .{ .pts_ms = 0, .keyframe = false, .data = &.{ 1, 1, 1 } },
+        .{ .pts_ms = 40, .keyframe = false, .data = &.{ 1, 1, 1 } },
+        .{ .pts_ms = 80, .keyframe = false, .data = &.{ 1, 1, 1 } },
+    });
+    defer gpa.free(none);
+    var nv = try Video.open(gpa, none, .{});
+    defer nv.deinit();
+    var w: Waker = .init();
+    defer w.deinit();
+    var np = try Player.init(gpa, &nv, .{ .max_failures = 2 });
+    defer np.deinit();
+    np.useIo(testing.io, &w);
+    np.play(0);
+    _ = settled(&np, &w, 10 * ms);
+    const s = np.update(10 * ms);
+    try testing.expectEqual(Player.State.failed, np.state);
+    try testing.expectEqual(@as(u32, 0xFF000000), s.image.pixels[0]);
+    // No memory for what it shares with a task: decoded in update.
+    const bytes = try testVideo(gpa, 10, 4);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var p = try Player.init(gpa, &v, .{});
+    defer p.deinit();
+    p.gpa = fa.allocator();
+    p.useIo(testing.io, &w);
+    p.gpa = gpa;
+    try testing.expect(p.sync == null);
+    p.seek(6 * 40 * ms, 0);
+    try testing.expectEqual(@as(u8, 6), red(p.update(0).image));
 }
 
 test "#982: hostile videos: every prefix and byte flip opens or fails, plays without a panic; out of memory leaks nothing" {

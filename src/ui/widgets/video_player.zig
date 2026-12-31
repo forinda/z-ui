@@ -11,8 +11,8 @@
 //!
 //! For screen readers the video is one focusable `image` node named by `Options.label`, its value its state and time
 //! ("Playing, 0:12 of 1:30"), the controls inside it. ponytail: AT-SPI's ROLE_VIDEO isn't used (its number unchecked
-//! here); no volume or mute until an audio codec decodes a track's sound; frames decoded on the frame's thread by
-//! `Player.update` (the core's limit), so never buffering: no spinner.
+//! here); no volume or mute until an audio codec decodes a track's sound; no buffering spinner (#982: under `run` frames
+//! decode in a task on `Frame.io`, the last frame held while it catches up; without an Io in `Player.update`).
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
 const DrawList = @import("../render/DrawList.zig");
@@ -147,6 +147,8 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 
     // The picture: the poster until playback starts, then the frame due.
     const shown: *const @import("../media/load.zig").Image = if (view.started) blk: {
+        // #982: under `run`, frames decode in a task on its Io; its waker asks a frame as each lands.
+        if (f.io) |io| if (f.waker) |w| p.useIo(io, w);
         const s = p.update(wall);
         // A wait past a u32 of ms (a hostile time, a slow rate) asks at the limit; `update` works it out again then.
         if (s.next_wall_ns) |due| f.redrawIn(@intCast(std.math.clamp(@divFloor((due -| wall) +| (std.time.ns_per_ms - 1), std.time.ns_per_ms), 1, std.math.maxInt(u32))));
