@@ -79,9 +79,9 @@ pub const vorbis_order = [9][]const u8{ &.{}, &.{0}, &.{ 0, 1 }, &.{ 0, 2, 1 }, 
 pub const aac_order = [9][]const u8{ &.{}, &.{0}, &.{ 0, 1 }, &.{ 1, 2, 0 }, &.{ 1, 2, 0, 3 }, &.{ 1, 2, 0, 3, 4 }, &.{ 1, 2, 0, 5, 3, 4 }, &.{}, &.{ 1, 2, 0, 7, 5, 6, 3, 4 } };
 
 /// Interleaved frames of `channels` put in WAVE's order in place, `orders[channels]` naming each one's source;
-/// a count it names no order for left as it is.
+/// a count it names no order for (none, 0) left as it is.
 pub fn toWaveOrder(samples: []f32, channels: usize, orders: *const [9][]const u8) void {
-    if (channels >= orders.len or orders[channels].len != channels) return;
+    if (channels == 0 or channels >= orders.len or orders[channels].len != channels) return;
     const from = orders[channels];
     var tmp: [8]f32 = undefined;
     var i: usize = 0;
@@ -89,6 +89,15 @@ pub fn toWaveOrder(samples: []f32, channels: usize, orders: *const [9][]const u8
         @memcpy(tmp[0..channels], samples[i..][0..channels]);
         for (from, 0..) |src, c| samples[i + c] = tmp[src];
     }
+}
+
+test "review of #1107: no channels leaves the samples as they are, and ends" {
+    var s = [_]f32{ 1, 2 };
+    toWaveOrder(&s, 0, &vorbis_order);
+    toWaveOrder(&.{}, 0, &aac_order);
+    toWaveOrder(&s, 7, &aac_order);
+    toWaveOrder(&s, 9, &aac_order);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, &s);
 }
 
 test "review of #1107: 5.1 from Vorbis's and AAC's orders into WAVE's, left and right first" {
