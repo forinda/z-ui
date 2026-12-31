@@ -172,8 +172,6 @@ fn directory(gpa: std.mem.Allocator, d: *Document, top: iff.Chunk, dirm: []const
     var at: usize = @as(usize, n) * 4;
     var pages: std.ArrayList(iff.Chunk) = .empty;
     var shared: std.ArrayList(Document.Component) = .empty;
-    // Review of #1112: a page's FORM listed once; aliases would have its INFO found again for each.
-    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     const top_start = @intFromPtr(top.data.ptr) - @intFromPtr(bytes.ptr);
     const top_end = top_start + top.data.len;
     for (0..n) |k| {
@@ -188,7 +186,6 @@ fn directory(gpa: std.mem.Allocator, d: *Document, top: iff.Chunk, dirm: []const
             1 => {
                 if (!std.mem.eql(u8, &c.kind, "DJVU")) return error.Malformed;
                 if (pages.items.len >= max_pages) return error.TooLarge;
-                if ((try seen.getOrPut(a, off)).found_existing) return error.Malformed;
                 try pages.append(a, c);
             },
             // The id is in `raw`, freed on return: kept a copy.
@@ -197,6 +194,16 @@ fn directory(gpa: std.mem.Allocator, d: *Document, top: iff.Chunk, dirm: []const
         }
     }
     if (pages.items.len == 0) return error.Malformed;
+    // Review of #1112: pages' FORMs never overlap (one listed twice, or one nested in another), so finding every
+    // page's INFO reads the file once at most.
+    const ranges = try a.alloc([2]usize, pages.items.len);
+    for (pages.items, ranges) |c, *r| r.* = .{ c.offset, @intFromPtr(c.data.ptr) - @intFromPtr(bytes.ptr) + c.data.len };
+    std.mem.sortUnstable([2]usize, ranges, {}, struct {
+        fn lt(_: void, x: [2]usize, y: [2]usize) bool {
+            return x[0] < y[0];
+        }
+    }.lt);
+    for (ranges[0 .. ranges.len - 1], ranges[1..]) |x, y| if (y[0] < x[1]) return error.Malformed;
     d.pages = pages.items;
     d.shared = shared.items;
 }
@@ -746,7 +753,7 @@ test "djvu: overlapping word zones read the text a bounded number of times; a wo
     try std.testing.expectEqual(@as(usize, 1), ws.len);
 }
 
-test "review of #1112: a directory listing one page FORM twice is malformed" {
+test "review of #1112: a directory listing one page FORM twice, or one inside another, is malformed" {
     const gpa = std.testing.allocator;
     const file = @embedFile("../testdata/djvu/bundle.djvu");
     var good = try Document.open(gpa, file, .{});
