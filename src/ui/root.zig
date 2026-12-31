@@ -316,6 +316,13 @@ pub const media = struct {
     pub const subtitles = @import("media/subtitles.zig");
     /// #990: the Ogg container: its streams' packets, Opus, Vorbis, FLAC and Theora headers.
     pub const ogg = @import("media/ogg.zig");
+    /// #990: Opus: packets (`opus.Decoder`), files as sounds (`opus.file.decode`), framing (`opus.packet`).
+    pub const opus = struct {
+        pub const Decoder = @import("media/opus/opus.zig").Decoder;
+        pub const max_packet_samples = @import("media/opus/opus.zig").max_packet_samples;
+        pub const packet = @import("media/opus/packet.zig");
+        pub const file = @import("media/opus/file.zig");
+    };
     /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
     pub const vp8 = @import("media/vp8.zig");
     /// #986: VP9 frames (`vp9.Decoder`), WebM's and MP4's VP9 videos.
@@ -690,6 +697,15 @@ test {
     _ = @import("media/vp9/inter.zig");
     _ = @import("media/vp9/intermode.zig");
     _ = @import("media/vp9/vp9.zig");
+    _ = @import("media/opus/range.zig");
+    _ = @import("media/opus/packet.zig");
+    _ = @import("media/opus/silk.zig");
+    _ = @import("media/opus/celt.zig");
+    _ = @import("media/opus/opus.zig");
+    _ = @import("media/opus/file.zig");
+    _ = media.opus.Decoder.init(1);
+    _ = &media.opus.file.decode;
+    _ = &media.opus.packet.parse;
     _ = @import("core/drag.zig");
     _ = @import("core/action.zig");
     _ = @import("core/theme.zig");
