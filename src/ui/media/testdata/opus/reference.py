@@ -1,6 +1,8 @@
 """libopus's decode of an Ogg Opus file's packets, for zui's tests (#990): every packet after the two headers
 decoded at the rate asked, the output untrimmed (pre-skip kept), as raw little-endian samples: s16, or f32 with
---float; with --lose N every Nth packet is taken as lost (decoded with no data, as long as it was). Run with python3 -I; it needs only libopus (ctypes) and reads the Ogg pages itself."""
+--float; with --lose N every Nth packet is taken as lost (decoded with no data, as long as it was). Run with python3 -I; it needs only libopus (ctypes) and reads the Ogg pages itself. --lib PATH loads another
+build: RFC 6716's own reference decoder (its Appendix A source built as a shared library), whose concealment zui
+follows, where libopus 1.5's later concealment differs."""
 import ctypes, ctypes.util, struct, sys
 
 def packets(data):
@@ -27,7 +29,7 @@ def main():
     head = pk[0]
     assert head[:8] == b"OpusHead"
     channels = head[9]
-    lib = ctypes.CDLL(ctypes.util.find_library("opus"))
+    lib = ctypes.CDLL(sys.argv[sys.argv.index("--lib") + 1] if "--lib" in sys.argv else ctypes.util.find_library("opus"))
     err = ctypes.c_int()
     if head[18] == 0:
         lib.opus_decoder_create.restype = ctypes.c_void_p
@@ -44,7 +46,11 @@ def main():
     res = bytearray()
     for i, p in enumerate(pk[2:]):
         if lose and (i + 1) % lose == 0:
-            n = lib.opus_packet_get_nb_samples(p, len(p), rate)  # a multistream packet's first stream: its length
+            # A multistream packet's first stream: its length. (RFC 6716's 1.0 API has only the decoder's form.)
+            if hasattr(lib, "opus_packet_get_nb_samples"):
+                n = lib.opus_packet_get_nb_samples(p, len(p), rate)
+            else:
+                n = lib.opus_decoder_get_nb_samples(ctypes.c_void_p(dec), p, len(p))
             p = None
         else:
             n = frame

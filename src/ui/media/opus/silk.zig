@@ -176,9 +176,9 @@ fn sumSqrShift(x: []const i16) struct { energy: i32, shift: u5 } {
         nrg = smlabb(nrg, x[i], x[i]);
         nrg = smlabb(nrg, x[i + 1], x[i + 1]);
         if (nrg < 0) {
+            // The C's `break` skips its `i += 2`: the pair that overflowed is added again, shifted.
             nrg = @bitCast(@as(u32, @bitCast(nrg)) >> 2);
             shft = 2;
-            i += 2;
             break;
         }
     }
@@ -1536,9 +1536,15 @@ const ogg = @import("../ogg.zig");
 /// rate its resampler copies, a few samples late (`delay_matrix_dec`), at 48 kHz it resamples.
 /// With `lose`, every `lose`th packet is taken as lost, as `reference.py --lose` does.
 fn expectFixture(comptime name: []const u8, comptime rate: u32, channels: usize, comptime lose: usize, comptime api_hz: u32) !void {
+    return expectFrom(name, rate, channels, lose, api_hz, false);
+}
+
+/// `expectFixture` against libopus's decode, or with `rfc` RFC 6716's own reference decoder's (its Appendix A
+/// source: `reference.py --lib`), whose concealment this is: then every sample, losses and all.
+fn expectFrom(comptime name: []const u8, comptime rate: u32, channels: usize, comptime lose: usize, comptime api_hz: u32, comptime rfc: bool) !void {
     const gpa = testing.allocator;
     const bytes = @embedFile("../testdata/opus/" ++ name ++ ".opus");
-    const suffix = if (lose == 0) "" else std.fmt.comptimePrint(".lose{d}", .{lose});
+    const suffix = (if (lose == 0) "" else std.fmt.comptimePrint(".lose{d}", .{lose})) ++ (if (rfc) ".rfc" else "");
     const want_bytes = @embedFile(std.fmt.comptimePrint("../testdata/opus/{s}{s}.{d}.s16", .{ name, suffix, api_hz }));
     var demuxed = try ogg.parse(gpa, bytes, .{});
     defer demuxed.deinit();
@@ -1573,8 +1579,8 @@ fn expectFixture(comptime name: []const u8, comptime rate: u32, channels: usize,
     // Concealment is the decoder's own (RFC 6716 §4.4: non-normative), and this is the RFC's; libopus's
     // has moved on (its comfort noise during loss). So with loss, the samples are libopus's up to the
     // first lost packet, and close to them from there.
-    const exact = @min(want.len, first_lost orelse want.len);
-    if (lose != 0) {
+    const exact = if (rfc) want.len else @min(want.len, first_lost orelse want.len);
+    if (lose != 0 and !rfc) {
         var signal: f64 = 0;
         var noise: f64 = 0;
         for (want, got.items[0..want.len]) |w, g| {
@@ -1619,6 +1625,28 @@ test "#990: SILK's concealment of lost packets is libopus's, sample for sample" 
     try expectFixture("silk_wb", 16000, 1, 7, 16000);
     try expectFixture("silk_wb60", 16000, 1, 3, 16000);
     try expectFixture("silk_st", 16000, 2, 5, 16000);
+}
+
+test "#990: SILK's concealment is RFC 6716's reference decoder's, sample for sample, losses and all" {
+    try expectFrom("silk_wb", 16000, 1, 7, 16000, true);
+    try expectFrom("silk_wb60", 16000, 1, 3, 16000, true);
+    try expectFrom("silk_st", 16000, 2, 5, 16000, true);
+}
+
+test "#990: sumSqrShift as the RFC's silk_sum_sqr_shift: full-scale samples overflow and shift" {
+    // Worked out by a Python port of the RFC's C, whose break leaves the pair that overflowed to be added again.
+    const cases = .{
+        .{ @as([8]i16, @splat(32767)), 671047680, 4 },
+        .{ @as([9]i16, @splat(32767)), 738152448, 4 },
+        .{ [_]i16{ -32768, 32767, -32768, 32767, -32768, 32767, -32768, 32767, -32768, 32767 }, 805281792, 4 },
+        .{ [_]i16{ 1000, -2000, 3000 }, 14000000, 0 },
+    };
+    inline for (cases) |c| {
+        const x = c[0];
+        const r = sumSqrShift(&x);
+        try testing.expectEqual(@as(i32, c[1]), r.energy);
+        try testing.expectEqual(@as(u5, c[2]), r.shift);
+    }
 }
 
 test "#990: SILK never panics on hostile frames: random bytes and flipped fixtures, rates, lengths and channels switching" {
