@@ -31,6 +31,7 @@ const wav = @import("wav.zig");
 const opus_file = @import("opus/file.zig");
 const ogg = @import("ogg.zig");
 const flac = @import("flac.zig");
+const vorbis_file = @import("vorbis/file.zig");
 const mp3 = @import("mp3/mp3.zig");
 const video = @import("video.zig");
 const test_video = @import("test_video.zig");
@@ -853,12 +854,24 @@ fn contains(list: []const []const u8, item: []const u8) bool {
     return false;
 }
 
-/// A container's sound: its Opus, else (#1095) its FLAC.
+/// A container's sound: its Opus, else (#1095) its FLAC, else (#991) its Vorbis.
 fn containerSound(gpa: std.mem.Allocator, bytes: []const u8) !wav.Pcm {
     return opus_file.decode(gpa, bytes, .{}) catch |e| switch (e) {
-        error.Unsupported => flac.decodeContainer(gpa, bytes, .{}),
+        error.Unsupported => flac.decodeContainer(gpa, bytes, .{}) catch |f| switch (f) {
+            error.Unsupported => vorbis_file.decode(gpa, bytes, .{}),
+            else => f,
+        },
         else => e,
     };
+}
+
+test "#991: Ogg and WebM Vorbis load as sounds" {
+    inline for (.{ "stereo.ogg", "stereo.webm" }) |name| {
+        var m = try load(testing.allocator, @embedFile("testdata/vorbis/" ++ name), .{});
+        defer m.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 44100), m.value.sound.rate);
+        try testing.expectEqual(@as(u8, 2), m.value.sound.channels);
+    }
 }
 
 test "#1096: MP3 loads as a sound; Layer II isn't one" {
@@ -891,8 +904,8 @@ test "#990: Ogg Opus, and WebM, Matroska and MP4 holding only Opus, load as soun
     var v = try load(testing.allocator, @embedFile("testdata/mkv/vp8_opus.webm"), .{});
     defer v.deinit(testing.allocator);
     try testing.expect(v.value == .video);
-    // Ogg without Opus: not a sound zui decodes.
-    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/ogg/vorbis.ogg"), .{}));
+    // An Ogg file holding a video (Theora): not a sound.
+    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/ogg/theora_vorbis.ogg"), .{}));
 }
 
 test "#815: a WAV loads as a sound, its samples kept; its size none" {
