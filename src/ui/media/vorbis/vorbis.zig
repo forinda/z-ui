@@ -187,7 +187,7 @@ fn readCodebook(r: *Bits, b: *Budget) Error!Codebook {
             defer b.gpa.free(mult);
             for (mult) |*m| m.* = r.read(value_bits);
             if (r.eop) return error.Malformed;
-            const values = try b.alloc(f32, @as(usize, entries) * dims);
+            const values = try b.alloc(f32, std.math.mul(usize, entries, dims) catch return error.TooLarge);
             errdefer b.gpa.free(values);
             for (0..entries) |e| {
                 var last: f32 = 0;
@@ -798,13 +798,15 @@ fn renderLine(x0: i32, y0: i32, x1: i32, y1: i32, v: []f32) void {
     const n: i32 = @intCast(v.len);
     if (x < n) v[@intCast(x)] *= inverse_db[@intCast(std.math.clamp(y, 0, 255))];
     x += 1;
-    while (x < x1) : (x += 1) {
+    // The slope is the whole line's; what falls past the block isn't drawn, so isn't walked.
+    const stop = @min(x1, n);
+    while (x < stop) : (x += 1) {
         err += ady;
         if (err >= adx) {
             err -= adx;
             y += sy;
         } else y += base;
-        if (x < n) v[@intCast(x)] *= inverse_db[@intCast(std.math.clamp(y, 0, 255))];
+        v[@intCast(x)] *= inverse_db[@intCast(std.math.clamp(y, 0, 255))];
     }
 }
 

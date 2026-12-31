@@ -98,6 +98,8 @@ fn run(gpa: std.mem.Allocator, dec: *vorbis.Decoder, packets: anytype, track: u6
         const n = dec.decode(p.data, block) orelse 0;
         if (n > 0) {
             if (out.items.len + n * ch > limits.max_samples) return error.TooLarge;
+            // A hostile codebook's values reach infinity: samples made finite and held to full scale.
+            for (block[0 .. n * ch]) |*x| x.* = if (std.math.isFinite(x.*)) std.math.clamp(x.*, -1, 1) else 0;
             try out.appendSlice(gpa, block[0 .. n * ch]);
         }
         decoded += n;
@@ -278,4 +280,19 @@ test "#991: a first page's granule short of the samples decoded through it start
     var whole = try decode(gpa, @embedFile("../testdata/vorbis/stereo.ogg"), .{});
     defer whole.deinit(gpa);
     try testing.expectEqualSlices(f32, whole.samples[200..][0..64], pcm.samples[0..64]);
+}
+
+test "#991: samples a hostile codebook makes infinite come out finite, within full scale" {
+    const gpa = testing.allocator;
+    var d = try ogg.parse(gpa, @embedFile("../testdata/vorbis/mono.ogg"), .{});
+    defer d.deinit();
+    const t = d.tracks[0];
+    var dec = try vorbis.Decoder.init(gpa, t.head, t.setup);
+    defer dec.deinit();
+    for (dec.books) |cb| for (cb.values) |*v| {
+        v.* = std.math.inf(f32);
+    };
+    var pcm = try run(gpa, &dec, d.packets, 0, .{}, true);
+    defer pcm.deinit(gpa);
+    for (pcm.samples) |x| try testing.expect(std.math.isFinite(x) and @abs(x) <= 1);
 }
