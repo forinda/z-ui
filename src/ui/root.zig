@@ -690,6 +690,8 @@ test {
     _ = @import("media/vp9/inter.zig");
     _ = @import("media/vp9/intermode.zig");
     _ = @import("media/vp9/vp9.zig");
+    _ = @import("media/opus/range.zig");
+    _ = @import("media/opus/packet.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/action.zig");
     _ = @import("core/theme.zig");

@@ -122,6 +122,7 @@ pub const notices = [_]Notice{
     .{ .name = "Lucide icons", .text = @embedFile("notice/lucide.txt") },
     .{ .name = "X11 keysyms", .text = @embedFile("notice/x11-keysyms.txt") },
     .{ .name = "AV1 tables", .text = @embedFile("notice/aom.txt") },
+    .{ .name = "Opus decoder", .text = @embedFile("notice/opus.txt") },
     .{ .name = "Inter", .text = @embedFile("notice/Inter-OFL.txt") },
     .{ .name = "JetBrains Mono", .text = @embedFile("notice/JetBrainsMono-OFL.txt") },
 };
