@@ -231,10 +231,12 @@ pub const Decoder = struct {
     fn output(d: *Decoder, st: *State, slot: *Slot, g: obu.Grain) !*const Picture {
         // The slot held first, then a unit's earlier shown frame let go (one unit may show several): never a
         // copy left behind (security review of #987).
+        // The grain made first: a failure leaves nothing published (the caller still owns an unheld slot).
+        const grained: ?Picture = if (st.seq.film_grain_params_present and g.apply) try grain.apply(d.gpa, &slot.pic, &g) else null;
         slot.count += 1;
         d.dropShown(st);
+        st.shown = grained;
         st.shown_slot = slot;
-        if (st.seq.film_grain_params_present and g.apply) st.shown = try grain.apply(d.gpa, &slot.pic, &g);
         return if (st.shown) |*p| p else &slot.pic;
     }
 
@@ -547,6 +549,22 @@ test "security review of #987: two frames shown in one unit leave nothing behind
     defer d.deinit();
     _ = (try d.decode(unit0)).?;
     try std.testing.expectError(error.Malformed, d.decode(obu_bytes.items));
+}
+
+test "security review of #987: out of memory anywhere in a film-grain stream leaks and frees nothing twice" {
+    const bytes = @embedFile("../testdata/av1/inter_grain.obu");
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, b: []const u8) !void {
+            var d: Decoder = .init(gpa, 1 << 22);
+            defer d.deinit();
+            var at: usize = 0;
+            var units: usize = 0;
+            while (try nextUnit(b, &at)) |unit| : (units += 1) {
+                if (units == 2) break;
+                _ = try d.decode(unit);
+            }
+        }
+    }.f, .{bytes});
 }
 
 test "#987: a frame naming an empty slot is refused, the stream going on from its next key frame" {
