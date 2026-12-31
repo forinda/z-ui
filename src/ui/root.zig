@@ -639,6 +639,7 @@ test {
     _ = @import("media/bmp.zig");
     _ = @import("media/qoi.zig");
     _ = @import("media/wav.zig");
+    _ = @import("media/flac.zig");
     _ = @import("media/hdr.zig");
     _ = @import("media/dds.zig");
     _ = @import("media/psd.zig");
