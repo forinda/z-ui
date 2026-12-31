@@ -6,7 +6,7 @@
 //!
 //! Containers and codecs come as their own stories, each a variant of `Container` and `Decoder` here: Matroska and
 //! WebM (#984, `mkv.zig`), MP4 and QuickTime (#983, `mp4.zig`), VP8 (#985, `vp8.zig`), VP9 (#986, `vp9/`), AV1
-//! (#987, `av1/`), H.264 (#988, `h264/`); in test builds zui's test video (`test_video.zig`) too. A codec's frames
+//! (#987, `av1/`), H.264 (#988, `h264/`), HEVC (#989, `hevc/`); in test builds zui's test video (`test_video.zig`) too. A codec's frames
 //! that aren't shown (VP8's altref) are decoded and kept from the screen; one whose frames come out of order
 //! (H.264's B-frames) gives each with its own time, later than its packet.
 //!
@@ -28,6 +28,7 @@ const vp8 = @import("vp8.zig");
 const vp9 = @import("vp9/vp9.zig");
 const av1 = @import("av1/av1.zig");
 const h264 = @import("h264/h264.zig");
+const hevc = @import("hevc/hevc.zig");
 const load = @import("load.zig");
 const wav = @import("wav.zig");
 
@@ -83,7 +84,7 @@ pub const Codec = enum {
 
     /// Whether zui decodes it yet.
     pub fn decodable(c: Codec) bool {
-        return c == .test_intra or c == .vp8 or c == .vp9 or c == .av1 or c == .h264;
+        return c == .test_intra or c == .vp8 or c == .vp9 or c == .av1 or c == .h264 or c == .hevc;
     }
 };
 
@@ -142,6 +143,8 @@ const Decoder = union(enum) {
     /// #988: H.264 (`h264/`), WebM's V_MPEG4/ISO/AVC, MP4's avc1 and avc3: its frames in time order, later
     /// than their packets (B-frames), each with its own time.
     h264: h264.Decoder,
+    /// #989: HEVC (`hevc/`), WebM's V_MPEGH/ISO/HEVC, MP4's hvc1 and hev1: reordered as H.264's.
+    hevc: hevc.Decoder,
 
     /// The decoder of `codec`; only for one that's `decodable`. Frames past the track's `w` × `h` don't
     /// decode (#985 security review: a key frame bigger than the track would only be cut); H.264's by
@@ -166,6 +169,13 @@ const Decoder = union(enum) {
                 if (config.len > 0) d.configure(config) catch {};
                 return .{ .h264 = d };
             },
+            .hevc => {
+                // Coded sizes are whole minimum coding blocks (up to 64) past the shown ones.
+                var d = try hevc.Decoder.init(gpa, (@as(u64, w) + 63) * (@as(u64, h) + 63));
+                // hvcC: its NAL unit lengths and parameter sets, as avcC's.
+                if (config.len > 0) d.configure(config) catch {};
+                return .{ .hevc = d };
+            },
             else => unreachable,
         };
     }
@@ -177,6 +187,7 @@ const Decoder = union(enum) {
             .vp9 => |*v| v.deinit(),
             .av1 => |*v| v.deinit(),
             .h264 => |*v| v.deinit(),
+            .hevc => |*v| v.deinit(),
         }
     }
 
@@ -187,13 +198,14 @@ const Decoder = union(enum) {
             .vp9 => |*v| v.reset(),
             .av1 => |*v| v.reset(),
             .h264 => |*v| v.reset(),
+            .hevc => |*v| v.reset(),
         }
     }
 
     /// Frames decoded and still to give out (H.264's reordering): `decode` with no packet takes the next.
     fn pending(d: *const Decoder) bool {
         return switch (d.*) {
-            .h264 => |*v| v.ready.items.len > 0,
+            inline .h264, .hevc => |*v| v.ready.items.len > 0,
             else => false,
         };
     }
@@ -201,7 +213,7 @@ const Decoder = union(enum) {
     /// Whether it holds a frame at or before `t_ns` not yet given out (a seek's to wait for).
     fn holds(d: *const Decoder, t_ns: i64) bool {
         return switch (d.*) {
-            .h264 => |*v| v.holds(t_ns),
+            inline .h264, .hevc => |*v| v.holds(t_ns),
             else => false,
         };
     }
@@ -212,21 +224,9 @@ const Decoder = union(enum) {
     /// at or before it given (a seek's).
     // ponytail: out of memory while decoding is a frame that doesn't decode.
     fn decode(d: *Decoder, packet: ?Packet, last: bool, until: ?i64, out: []u32, w: u32, h: u32) error{Malformed}!?i64 {
-        if (d.* == .h264) {
-            const v = &d.h264;
-            var bad = false;
-            if (packet) |p| {
-                v.decode(p.data, p.pts_ns) catch |e| {
-                    if (e == error.OutOfMemory) return error.Malformed;
-                    bad = true;
-                };
-                v.endPicture() catch return error.Malformed;
-                if (last) v.flush() catch return error.Malformed;
-            }
-            if (until) |t| if (v.ready.items.len > 0 and v.ready.items[0].pts > t) return if (bad) error.Malformed else null;
-            const f = v.next() orelse return if (bad) error.Malformed else null;
-            f.toRgbInto(out, w, h);
-            return f.pts;
+        switch (d.*) {
+            inline .h264, .hevc => |*v| return reordered(v, packet, last, until, out, w, h),
+            else => {},
         }
         const p = packet orelse return null;
         switch (d.*) {
@@ -253,9 +253,26 @@ const Decoder = union(enum) {
                 const pic = (v.decode(p.data) catch return error.Malformed) orelse return null;
                 av1.toPixelsInto(pic, .of(pic), out, w, h);
             },
-            .h264 => unreachable,
+            .h264, .hevc => unreachable,
         }
         return p.pts_ns;
+    }
+
+    /// H.264's and HEVC's: pictures given out in time order from the decoder's buffer, each with its time.
+    fn reordered(v: anytype, packet: ?Packet, last: bool, until: ?i64, out: []u32, w: u32, h: u32) error{Malformed}!?i64 {
+        var bad = false;
+        if (packet) |p| {
+            v.decode(p.data, p.pts_ns) catch |e| {
+                if (e == error.OutOfMemory) return error.Malformed;
+                bad = true;
+            };
+            v.endPicture() catch return error.Malformed;
+            if (last) v.flush() catch return error.Malformed;
+        }
+        if (until) |t| if (v.ready.items.len > 0 and v.ready.items[0].pts > t) return if (bad) error.Malformed else null;
+        const f = v.next() orelse return if (bad) error.Malformed else null;
+        f.toRgbInto(out, w, h);
+        return f.pts;
     }
 };
 
@@ -1630,6 +1647,58 @@ test "#988: an H.264 video in MP4 plays: avcC's sets, B-frames given in time ord
                 var line = lines.next().?;
                 while (line[0] == '#') line = lines.next().?;
                 try testing.expectEqualStrings(std.mem.trim(u8, line[std.mem.lastIndexOfScalar(u8, line, ',').? + 1 ..], " "), &h264.md5Of(f));
+                const px = try gpa.alloc(u32, @as(usize, v.width) * v.height);
+                errdefer gpa.free(px);
+                f.toRgbInto(px, v.width, v.height);
+                try want.append(gpa, px);
+                try times.append(gpa, f.pts - v.packets[0].pts_ns);
+            }
+        }
+        try testing.expect(lines.next() == null);
+    }
+    try testing.expectEqual(@as(usize, 10), want.items.len);
+    for (times.items[1..], times.items[0 .. times.items.len - 1]) |a, b| try testing.expect(a > b);
+    try testing.expectEqualSlices(u32, want.items[0], v.poster.pixels);
+    try testing.expectEqual(times.items[9] + 40 * std.time.ns_per_ms, v.duration_ns);
+    var p = try Player.init(gpa, &v, .{ .max_frames = 3 });
+    defer p.deinit();
+    p.play(0);
+    for (want.items, times.items) |f, t| try testing.expectEqualSlices(u32, f, p.update(t).image.pixels);
+    try testing.expectEqual(@as(u64, 0), p.dropped);
+    try testing.expect(p.update(times.items[9] + 100 * std.time.ns_per_ms).image == &p.shown);
+    // A seek to a B-frame's time: held by the decoder past the packets at or before it, then given.
+    for ([_]usize{ 6, 2, 8, 0 }) |k| {
+        p.seek(times.items[k], 1_000_000_000);
+        try testing.expectEqualSlices(u32, want.items[k], p.update(1_000_000_000).image.pixels);
+    }
+}
+
+test "#989: an HEVC video in MP4 plays: hvcC's sets, B-frames given in time order, ffmpeg's frames, seeks the same" {
+    const gpa = testing.allocator;
+    const sums_file = @embedFile("testdata/hevc/hevc_mp4.md5");
+    var v = try Video.open(gpa, @embedFile("testdata/hevc/hevc.mp4"), .{});
+    defer v.deinit();
+    try testing.expectEqual(Codec.hevc, v.tracks[v.video_track].codec);
+    var want: std.ArrayList([]u32) = .empty;
+    defer {
+        for (want.items) |f| gpa.free(f);
+        want.deinit(gpa);
+    }
+    var times: std.ArrayList(i64) = .empty;
+    defer times.deinit(gpa);
+    {
+        var lines = std.mem.tokenizeScalar(u8, sums_file, '\n');
+        var d = try hevc.Decoder.init(gpa, 1 << 20);
+        defer d.deinit();
+        try d.configure(v.tracks[v.video_track].config);
+        for (v.packets, 0..) |pk, i| {
+            try d.decode(pk.data, pk.pts_ns);
+            try d.endPicture();
+            if (i + 1 == v.packets.len) try d.flush();
+            while (d.next()) |f| {
+                var line = lines.next().?;
+                while (line[0] == '#') line = lines.next().?;
+                try testing.expectEqualStrings(std.mem.trim(u8, line[std.mem.lastIndexOfScalar(u8, line, ',').? + 1 ..], " "), &hevc.md5Of(f));
                 const px = try gpa.alloc(u32, @as(usize, v.width) * v.height);
                 errdefer gpa.free(px);
                 f.toRgbInto(px, v.width, v.height);

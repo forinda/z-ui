@@ -167,7 +167,7 @@ pub const mimes = [_][]const u8{
     "image/x-xbm",             "image/apng",               "image/tiff",                "image/vnd.radiance",             "image/x-hdr",
     "image/vnd-ms.dds",        "image/x-dds",              "image/vnd.adobe.photoshop", "image/x-photoshop",              "image/x-exr",
     "image/icns",              "image/x-icns",             "image/heif",                "application/vnd.ms-xpsdocument", "application/oxps",
-    "image/avif",              "image/jxl",
+    "image/avif",              "image/jxl",                "image/heic",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
@@ -182,6 +182,7 @@ pub const globs = [_][]const u8{
     "*.tif",  "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic",  "*.HDR",  "*.PIC",  "*.dds",  "*.DDS",
     "*.psd",  "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR",  "*.icns", "*.ICNS", "*.heif", "*.hif",
     "*.HEIF", "*.HIF",  "*.xps",  "*.oxps", "*.XPS",  "*.OXPS", "*.avif", "*.AVIF", "*.jxl",  "*.JXL",
+    "*.heic", "*.HEIC",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
