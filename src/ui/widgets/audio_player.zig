@@ -56,6 +56,8 @@ pub const AudioView = struct {
     ended: bool = false,
     /// 0..1, as the volume slider shows it.
     volume: f32 = 1,
+    /// #993: how fast it's read (a video's rate), its pitch with it.
+    speed: f32 = 1,
     muted: bool = false,
 
     /// A view of `pcm` (copied: the caller's may go) on `a`; nothing playing. `error.TooManySounds` past
@@ -93,7 +95,10 @@ pub const AudioView = struct {
         if (v.voice) |x| if (!v.audio.playing(x)) {
             v.voice = null;
         };
-        if (v.voice == null) v.voice = v.audio.play(v.sound, .{ .paused = true, .volume = v.gain() }) catch return false;
+        if (v.voice == null) {
+            v.voice = v.audio.play(v.sound, .{ .paused = true, .volume = v.gain() }) catch return false;
+            v.audio.setSpeed(v.voice.?, v.speed);
+        }
         v.audio.seek(v.voice.?, v.at_s);
         v.audio.pause(v.voice.?, false);
         v.playing = true;
@@ -125,12 +130,19 @@ pub const AudioView = struct {
         if (v.voice) |x| v.audio.setVolume(x, v.gain());
     }
 
+    /// #993: reads it `speed` times as fast (`Audio.setSpeed`: 1/16..16, NaN 1).
+    pub fn setSpeed(v: *AudioView, speed: f32) void {
+        v.speed = if (std.math.isNan(speed)) 1 else std.math.clamp(speed, 1.0 / 16.0, 16);
+        if (v.voice) |x| v.audio.setSpeed(x, v.speed);
+    }
+
     fn gain(v: *const AudioView) f32 {
         return if (v.muted) 0 else v.volume;
     }
 
-    /// A voice gone while it played: it reached the end.
-    fn follow(v: *AudioView) void {
+    /// A voice gone while it played: it reached the end (`ended`). Called by the player each frame; an app driving
+    /// a view itself calls it before reading `playing`.
+    pub fn follow(v: *AudioView) void {
         if (!v.playing) return;
         const x = v.voice orelse return;
         if (v.audio.playing(x)) return;

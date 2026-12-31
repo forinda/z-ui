@@ -6,12 +6,17 @@
 //! caption tracks, fullscreen (the window's, through `Frame.window_request`). It shows while paused, while the pointer
 //! is over the video or the focus is inside it, and for `controls_ms` after the pointer or a key last moved there.
 //! Keys to the focused video: Space and K play or pause, J and L go 10 s back and on, Left and Right 5 s, Home and End
-//! the start and the end, F fullscreen, C captions on or off. A click on the picture plays or pauses. Captions show
+//! the start and the end, F fullscreen, C captions on or off; with a sound (#993, `VideoView.withSound`) M mutes and
+//! Up and Down move its volume. A click on the picture plays or pauses. Captions show
 //! over the picture (`captions.zig`), above the bar while it shows.
+//!
+//! #993: a video's sound (`withSound`) plays through `zui.audio` beside it, and its heard time (`Audio.position`) is
+//! the clock: each frame the player is drawn toward it (`media.video.Player.steer`), frames held or dropped to keep
+//! within one, a jump a seek. Pause, seek and the end go to both; once the sound is over the wall clock goes on.
 //!
 //! For screen readers the video is one focusable `image` node named by `Options.label`, its value its state and time
 //! ("Playing, 0:12 of 1:30"), the controls inside it. ponytail: AT-SPI's ROLE_VIDEO isn't used (its number unchecked
-//! here); no volume or mute until an audio codec decodes a track's sound; no buffering spinner (#982: under `run` frames
+//! here); no volume slider (keys and a mute button); no buffering spinner (#982: under `run` frames
 //! decode in a task on `Frame.io`, the last frame held while it catches up; without an Io in `Player.update`).
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -31,6 +36,8 @@ const menu = @import("menu.zig");
 const menu_button = @import("menu_button.zig");
 const captions = @import("captions.zig");
 const preview = @import("preview.zig");
+const audio = @import("../audio/audio.zig");
+const audio_player = @import("audio_player.zig");
 
 /// How long the controls stay after the pointer or a key last moved over a playing video.
 pub const controls_ms = 3000;
@@ -52,15 +59,43 @@ pub const VideoView = struct {
     active_until_ms: i64 = 0,
     /// Where the pointer was last frame (pixels), so a move keeps the controls.
     last_pointer: ?[2]f32 = null,
+    /// #993: the video's sound, played through an `Audio`; its heard time the player's clock (`withSound`).
+    sound: ?audio_player.AudioView = null,
+    /// Where the sound's first sample falls on the player's clock.
+    sound_start_ns: i64 = 0,
 
     /// A view of `v` (borrowed: it outlives the view) with a player of its own; nothing playing.
     pub fn init(gpa: std.mem.Allocator, v: *const video.Video, opts: video.PlayerOptions) error{OutOfMemory}!VideoView {
         return .{ .player = try .init(gpa, v, opts) };
     }
 
-    /// Frees the player.
+    /// Frees the player (and its sound).
     pub fn deinit(v: *VideoView) void {
+        if (v.sound) |*s| s.deinit();
         v.player.deinit();
+    }
+
+    /// #993: decodes the video's sound (`media.video.Video.sound`) and plays it through `a` beside the picture, its
+    /// heard time the clock the frames follow. False when the video has none zui decodes.
+    pub fn withSound(v: *VideoView, gpa: std.mem.Allocator, a: *audio.Audio) !bool {
+        const s = (try v.player.video.sound(gpa)) orelse return false;
+        defer gpa.free(s.pcm.samples);
+        if (v.sound) |*old| old.deinit();
+        v.sound = null;
+        v.sound = try audio_player.AudioView.init(a, s.pcm);
+        v.sound_start_ns = s.start_ns;
+        // As the picture is: a sound attached mid-play joins it.
+        if (v.started) {
+            v.sound.?.seek(soundSeconds(v, v.player.clock.at(v.player.clock.base_wall_ns)));
+            if (v.playing()) _ = v.sound.?.play();
+        }
+        return true;
+    }
+
+    /// #993: plays at `rate` (held to `media.video.Clock`'s 1/16..16), the sound read as fast (its pitch with it).
+    pub fn setRate(v: *VideoView, rate: f64, wall_ns: i64) void {
+        v.player.setRate(rate, wall_ns);
+        if (v.sound) |*s| s.setSpeed(@floatCast(v.player.clock.rate));
     }
 
     /// Whether the clock runs.
@@ -128,6 +163,10 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
             .f => if (!k.repeat) {
                 result.fullscreen = !f.window.state.fullscreen;
             },
+            // #993: the sound's volume and mute.
+            .m => if (!k.repeat) if (view.sound) |*snd| snd.setVolume(snd.volume, !snd.muted),
+            .up => if (view.sound) |*snd| snd.setVolume(snd.volume + audio_player.volume_step, false),
+            .down => if (view.sound) |*snd| snd.setVolume(snd.volume - audio_player.volume_step, snd.muted),
             .c => if (!k.repeat and opts.captions.len > 0) {
                 view.caption = if (view.caption) |c| blk: {
                     view.last_caption = c;
@@ -149,7 +188,13 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const shown: *const @import("../media/load.zig").Image = if (view.started) blk: {
         // #982: under `run`, frames decode in a task on its Io; its waker asks a frame as each lands.
         if (f.io) |io| if (f.waker) |w| p.useIo(io, w);
+        // #993: the frames follow what's heard while the sound plays; once it's over, the wall.
+        if (view.sound) |*snd| {
+            snd.follow();
+            if (snd.playing) p.steer(view.sound_start_ns +| @as(i64, @intFromFloat(std.math.clamp(snd.position() * std.time.ns_per_s, 0, 9e18))), wall);
+        }
         const s = p.update(wall);
+        if (p.state != .ready) if (view.sound) |*snd| snd.pause();
         // A wait past a u32 of ms (a hostile time, a slow rate) asks at the limit; `update` works it out again then.
         if (s.next_wall_ns) |due| f.redrawIn(@intCast(std.math.clamp(@divFloor((due -| wall) +| (std.time.ns_per_ms - 1), std.time.ns_per_ms), 1, std.math.maxInt(u32))));
         break :blk s.image;
@@ -226,6 +271,16 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         if (try button.iconButton(f, src, .{ .x = end, .y = bar.y, .w = ch, .h = ch }, full_icon, full_text, .{ .key = 2, .variant = .flat }))
             result.fullscreen = !f.window.state.fullscreen;
         end -= pad;
+        if (view.sound) |*snd| {
+            end -= ch;
+            const mute_icon = if (snd.muted or snd.volume == 0) lucide.volume_x else lucide.volume_2;
+            const mute_text: []const u8 = if (snd.muted) "Unmute" else "Mute";
+            if (try button.iconButton(f, src, .{ .x = end, .y = bar.y, .w = ch, .h = ch }, mute_icon, mute_text, .{ .key = 6, .variant = .flat })) {
+                snd.setVolume(snd.volume, !snd.muted);
+                f.redraw = true;
+            }
+            end -= pad;
+        }
         if (opts.captions.len > 0) {
             const cw = @round(ch * 1.5); // the icon and the menu's chevron
             end -= cw;
@@ -283,16 +338,36 @@ fn contains(r: Rect, x: f32, y: f32) bool {
 fn start(view: *VideoView, wall: i64) void {
     view.started = true;
     view.player.play(wall);
+    playSound(view, wall);
 }
 
 fn toggle(view: *VideoView, wall: i64) void {
     if (!view.started) return start(view, wall);
-    if (view.playing() and view.player.state != .ended) view.player.pause(wall) else view.player.play(wall);
+    if (view.playing() and view.player.state != .ended) {
+        view.player.pause(wall);
+        if (view.sound) |*s| s.pause();
+    } else {
+        view.player.play(wall);
+        playSound(view, wall);
+    }
 }
 
 fn seekTo(view: *VideoView, t_ns: i64, wall: i64) void {
     view.started = true;
     view.player.seek(t_ns, wall);
+    if (view.sound) |*s| s.seek(soundSeconds(view, view.player.clock.at(wall)));
+}
+
+/// #993: the sound from where the picture is.
+fn playSound(view: *VideoView, wall: i64) void {
+    const s = &(view.sound orelse return);
+    s.seek(soundSeconds(view, view.player.clock.at(wall)));
+    _ = s.play();
+}
+
+/// Where the clock's `t_ns` falls in the sound, in its seconds.
+fn soundSeconds(view: *const VideoView, t_ns: i64) f64 {
+    return @as(f64, @floatFromInt(t_ns -| view.sound_start_ns)) / std.time.ns_per_s;
 }
 
 fn seekBy(view: *VideoView, by: i64, wall: i64) void {
@@ -750,4 +825,75 @@ test "#994: out of memory building the player leaves nothing behind" {
         }
     };
     try testing.checkAllAllocationFailures(t_ui.no_growth, Run.run, .{ &v, &tr });
+}
+
+test "#993: a video's sound plays with it: the frames follow what's heard; pause, seek and the end together" {
+    var a: audio.Audio = .init(testing.allocator, .{ .backend = .manual });
+    a.start();
+    defer a.deinit();
+    var v = try video.Video.open(testing.allocator, @embedFile("../media/testdata/mkv/vp8_opus.webm"), .{});
+    defer v.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var view = try VideoView.init(testing.allocator, &v, .{});
+    defer view.deinit();
+    try testing.expect(try view.withSound(testing.allocator, &a));
+    const Frame = struct {
+        fn at(tu: *t_ui.TestUi, vw: *VideoView, ms_at: i64) !void {
+            tu.ui.clock_ms = ms_at;
+            var f = try tu.frame(320, 180, 1);
+            _ = try videoPlayer(&f, @src(), whole, vw, .{});
+            try f.end();
+        }
+    };
+    try Frame.at(&t, &view, 0);
+    start(&view, 0);
+    try testing.expect(view.sound.?.playing);
+    // The sound heard 600 ms on while the wall stands still: the frames follow it.
+    var out: [audio.rate * 6 / 10 * audio.channels]f32 = undefined;
+    a.render(&out);
+    try Frame.at(&t, &view, 0);
+    try testing.expectApproxEqAbs(@as(f64, 0.6), @as(f64, @floatFromInt(view.player.clock.at(0) - view.sound_start_ns)) / std.time.ns_per_s, 0.001);
+    toggle(&view, 0);
+    try testing.expect(!view.sound.?.playing);
+    seekTo(&view, 200 * ms, 0);
+    try testing.expectApproxEqAbs(@as(f64, 0.2) - @as(f64, @floatFromInt(view.sound_start_ns)) / std.time.ns_per_s, view.sound.?.position(), 0.001);
+    toggle(&view, 0);
+    try testing.expect(view.sound.?.playing);
+    // M mutes the sound; Up gives it back.
+    t_ui.click(&t.ui, 160, 40);
+    try Frame.at(&t, &view, 0);
+    t_ui.key(&t.ui, .m);
+    try Frame.at(&t, &view, 0);
+    try testing.expect(view.sound.?.muted);
+    t_ui.key(&t.ui, .up);
+    try Frame.at(&t, &view, 0);
+    try testing.expect(!view.sound.?.muted);
+    view.setRate(2, 0);
+    try testing.expectEqual(@as(f64, 2), view.player.clock.rate);
+    try testing.expectEqual(@as(f32, 2), view.sound.?.speed);
+    // The end: the sound stops with the picture.
+    seekTo(&view, v.duration_ns, 0);
+    toggle(&view, 0);
+    _ = view.player.update(std.math.maxInt(i32));
+    try Frame.at(&t, &view, std.math.maxInt(i32));
+    try testing.expect(!view.sound.?.playing);
+}
+
+test "#993: out of memory attaching a video's sound leaves nothing behind" {
+    var v = try video.Video.open(testing.allocator, @embedFile("../media/testdata/mkv/vp8_opus.webm"), .{});
+    defer v.deinit();
+    const Run = struct {
+        fn run(gpa: std.mem.Allocator, vid: *const video.Video) !void {
+            var a: audio.Audio = .init(gpa, .{ .backend = .manual });
+            a.start();
+            defer a.deinit();
+            var view = try VideoView.init(gpa, vid, .{});
+            defer view.deinit();
+            _ = try view.withSound(gpa, &a);
+            start(&view, 0);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{&v});
 }
