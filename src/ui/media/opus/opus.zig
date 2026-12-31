@@ -42,6 +42,9 @@ pub const Decoder = struct {
     silk_channels: usize = 1,
     prev_mode: ?Mode = null,
     prev_redundancy: bool = false,
+    /// The last frame began with a transition made of concealment (RFC 6716 §4.5.2: non-normative, so not
+    /// libopus's samples): its first 5 ms.
+    concealed_transition: bool = false,
 
     pub fn init(channels: usize) Decoder {
         std.debug.assert(channels == 1 or channels == 2);
@@ -222,6 +225,7 @@ pub const Decoder = struct {
             @memcpy(pcm[0 .. f2_5 * ch], redundant_audio[0 .. f2_5 * ch]);
             smoothFade(redundant_audio[ch * f2_5 ..], pcm[ch * f2_5 ..], pcm[ch * f2_5 ..], ch);
         }
+        d.concealed_transition = transition;
         if (transition) {
             if (audiosize >= f5) {
                 @memcpy(pcm[0 .. f2_5 * ch], pcm_transition[0 .. f2_5 * ch]);
@@ -272,15 +276,11 @@ fn compare(comptime name: []const u8, channels: usize, lose: usize) !struct { sn
     var out: [max_packet_samples * 2]f32 = undefined;
     for (demuxed.packets, 1..) |p, i| {
         const was = d.prev_mode;
-        const before = d.prev_redundancy;
         const n = if (lose != 0 and i % lose == 0)
             d.conceal(try packetSamples(p.data), &out)
         else
             try d.decode(p.data, &out);
-        if (was) |m| {
-            const now = packet.Toc.of(p.data[0]).mode();
-            if ((now == .celt) != (m == .celt) and !(now == .celt and before)) try skip.append(gpa, .{ got.items.len, got.items.len + f5 * channels });
-        }
+        if (was != null and d.concealed_transition) try skip.append(gpa, .{ got.items.len, got.items.len + f5 * channels });
         try got.appendSlice(gpa, out[0 .. n * channels]);
     }
     try testing.expectEqual(want.len, got.items.len);
@@ -305,7 +305,7 @@ fn packetSamples(data: []const u8) !usize {
 }
 
 test "#990: Opus packets decoded as libopus decodes them: SILK, CELT, at 48 kHz" {
-    inline for (.{ .{ "celt_fb20", 1 }, .{ "celt_st10", 2 }, .{ "silk_nb", 1 }, .{ "silk_st", 2 }, .{ "hyb_fb", 1 }, .{ "hyb_st", 2 }, .{ "switch", 1 }, .{ "splice_mono", 1 }, .{ "splice_stereo", 2 } }) |f| {
+    inline for (.{ .{ "celt_fb20", 1 }, .{ "celt_st10", 2 }, .{ "silk_nb", 1 }, .{ "silk_st", 2 }, .{ "hyb_fb", 1 }, .{ "hyb_st", 2 }, .{ "switch", 1 }, .{ "splice_mono", 1 }, .{ "splice_stereo", 2 }, .{ "redund_mono", 1 }, .{ "redund_st", 2 } }) |f| {
         const r = try compare(f[0], f[1], 0);
         // SILK exact, the rest 108 to 149 dB, at most 3.8e-6 a sample: float rounding.
         try testing.expect(r.snr > 90);

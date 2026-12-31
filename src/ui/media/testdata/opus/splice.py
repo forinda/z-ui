@@ -56,4 +56,5 @@ def main():
         pages.append(page(2 + i, (i + 1) * 960, 4 if i == len(spliced) - 1 else 0, p))
     open(out, "wb").write(b"".join(pages))
 
-main()
+if __name__ == "__main__":
+    main()
