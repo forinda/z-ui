@@ -231,22 +231,27 @@ fn decodeOgg(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!wa
         if (t.codec == .opus) break i;
     } else return error.Unsupported;
     const head = try parseHead(d.tracks[track].head);
-    // The end: the stream's last granule (RFC 7845 §4.4), counted from its first sample (§4.5).
+    return run(gpa, d.packets, track, head, oggEnd(d.packets, track), limits);
+}
+
+/// An Ogg Opus stream's end in samples from its first packet's (pre-skip included): its last granule
+/// (RFC 7845 §4.4) less the granule of its first sample, which is the first page's granule less what that page's
+/// packets hold (§4.5: a stream may start past 0). Granules are untrusted: worked out saturating.
+fn oggEnd(packets: []const ogg.Packet, track: usize) ?i64 {
     var first_granule: ?i64 = null;
     var through_first: i64 = 0;
     var last_granule: ?i64 = null;
-    for (d.packets) |p| {
+    for (packets) |p| {
         if (p.track != track) continue;
         if (first_granule == null) {
             const n = packet.parse(p.data) catch continue;
-            through_first += n.samples();
+            through_first += @intCast(n.samples());
             if (p.granule) |g| first_granule = g;
         }
         if (p.granule) |g| last_granule = g;
     }
-    const start = if (first_granule) |g| @max(0, g - through_first) else 0;
-    const end: ?i64 = if (last_granule) |g| g - start else null;
-    return run(gpa, d.packets, track, head, end, limits);
+    const start: i64 = if (first_granule) |g| @max(0, g -| through_first) else 0;
+    return if (last_granule) |g| g -| start else null;
 }
 
 fn decodeMatroska(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!wav.Pcm {
@@ -265,6 +270,12 @@ fn decodeMatroska(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Err
     return run(gpa, d.packets, track.number, head, null, limits);
 }
 
+/// A container's duration as an end in samples, pre-skip included: saturating, as the duration is the file's.
+fn endOfDuration(ns: i64, pre_skip: u16) i64 {
+    const n = @divTrunc(@as(i128, ns) * 48, 1_000_000) + pre_skip;
+    return std.math.cast(i64, n) orelse if (n < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
+
 fn decodeMp4(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!wav.Pcm {
     var d = mp4.parse(gpa, bytes, .{}) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
@@ -278,7 +289,7 @@ fn decodeMp4(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!wa
     } else return error.Unsupported;
     const head = try parseDops(track.config);
     // ponytail: the end is the movie's duration; an edit list's own isn't read here.
-    const end: ?i64 = if (d.duration_ns) |ns| @as(i64, head.pre_skip) + @divTrunc(ns * 48, 1_000_000) else null;
+    const end: ?i64 = if (d.duration_ns) |ns| endOfDuration(ns, head.pre_skip) else null;
     return run(gpa, d.packets, track.id, head, end, limits);
 }
 
@@ -307,6 +318,8 @@ fn run(gpa: std.mem.Allocator, packets: anytype, track: anytype, head: Head, end
         };
         if (want) |w| keep_to = @min(n, w - decoded);
         decoded += n;
+        // The budget holds what's decoded too: padding the file says to drop can't make it decode without end.
+        if ((decoded -| (@as(usize, head.pre_skip) + opus.max_packet_samples)) * ch > limits.max_samples) return error.TooLarge;
         if (keep_to <= keep_from) continue;
         const add = (keep_to - keep_from) * ch;
         if (out.items.len + add > limits.max_samples) return error.TooLarge;
@@ -389,6 +402,61 @@ test "#990: Opus in WebM, Matroska and MP4 decodes to the samples the same packe
         // Their ends: WebM's and Matroska's DiscardPadding, MP4's duration; to the sample.
         try testing.expectEqualSlices(f32, ref.samples, pcm.samples);
     }
+}
+
+test "#990: a multistream packet whose streams hold different lengths is concealed, every decoder as it was" {
+    // Two mono streams; a self-delimited 20 ms CELT frame of silence (code 0, a 2-byte frame), then a 10 ms one.
+    const h = try parseHead("OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x01\x02\x00\x00\x01");
+    var s = try Streams.init(testing.allocator, h);
+    defer s.deinit(testing.allocator);
+    const same = [_]u8{ 0xf8, 2, 0xff, 0xff, 0xf8, 0xff, 0xff };
+    try testing.expectEqual(@as(?usize, 960), s.decodeStreams(&same));
+    const differ = [_]u8{ 0xf8, 2, 0xff, 0xff, 0xf0, 0xff, 0xff };
+    try testing.expectEqual(@as(?usize, null), s.decodeStreams(&differ));
+}
+
+test "#990: an Ogg stream's end: its last granule, less where its first sample is" {
+    const p20 = [_]u8{ 0xf8, 0xff, 0xff }; // 960 samples
+    const from0 = [_]ogg.Packet{
+        .{ .track = 0, .data = &p20, .keyframe = true, .granule = 960 },
+        .{ .track = 0, .data = &p20, .keyframe = true },
+        .{ .track = 0, .data = &p20, .keyframe = true, .granule = 2500 },
+    };
+    try testing.expectEqual(@as(?i64, 2500), oggEnd(&from0, 0));
+    // A stream starting at 10000: its first page's granule past what its packets hold.
+    var later = from0;
+    later[0].granule = 10960;
+    later[2].granule = 12500;
+    try testing.expectEqual(@as(?i64, 2500), oggEnd(&later, 0));
+    // Hostile granules: saturated, no overflow.
+    later[0].granule = std.math.minInt(i64);
+    later[2].granule = std.math.maxInt(i64);
+    _ = oggEnd(&later, 0);
+    try testing.expectEqual(@as(?i64, null), oggEnd(&from0, 1));
+    try testing.expectEqual(@as(i64, 442_721_857_769_341), endOfDuration(std.math.maxInt(i64), 312));
+    try testing.expect(endOfDuration(std.math.minInt(i64), 312) < 0);
+    try testing.expectEqual(@as(i64, 4800 + 312), endOfDuration(100_000_000, 312));
+}
+
+test "#990: packets padded away still count against the budget: a file can't decode without end" {
+    const silent = [_]u8{ 0xf8, 0xff, 0xff };
+    var packets: [100]mkv.Packet = undefined;
+    for (&packets) |*p| p.* = .{ .track = 1, .pts_ns = 0, .keyframe = true, .data = &silent, .discard_ns = std.time.ns_per_s };
+    const h = try parseHead("OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00");
+    try testing.expectError(error.TooLarge, run(testing.allocator, &packets, @as(u64, 1), h, null, .{ .max_samples = 20_000 }));
+    var pcm = try run(testing.allocator, packets[0..10], @as(u64, 1), h, null, .{ .max_samples = 20_000 });
+    defer pcm.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), pcm.samples.len);
+}
+
+test "#990: MP4's dOps: big-endian, its gain and pre-skip read" {
+    const dops = [_]u8{ 0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0xff, 0x00, 0 };
+    const h = try parseDops(&dops);
+    try testing.expectEqual(@as(u16, 312), h.pre_skip);
+    try testing.expectEqual(@as(i16, -256), h.gain_q8);
+    try testing.expectEqual(@as(u8, 1), h.coupled);
+    try testing.expectError(error.Unsupported, parseDops(&[_]u8{ 0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 2 }));
+    for (0..dops.len) |n| _ = parseDops(dops[0..n]) catch {};
 }
 
 test "#990: a video's Opus isn't a sound: the playback core's" {
