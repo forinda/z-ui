@@ -112,7 +112,12 @@ const File = struct {
     /// A filter not yet read: its source and parameters, decoded when
     /// first read (the program reads on past `filter` first).
     pending: ?Pending = null,
+    /// Filters under it (its source's and theirs): `materialize` goes down the chain.
+    depth: u8 = 0,
 };
+
+/// Filters on filters at most this deep (security review of #978: each is a frame of `materialize`).
+const max_filter_depth = 32;
 
 const Pending = struct {
     src: Obj,
@@ -494,6 +499,8 @@ pub const Interp = struct {
 
     ops: usize = 0,
     used: usize = 0,
+    /// Bytes of image pixels put on the page (`limits.out.max_decoded`).
+    drawn: usize = 0,
     nested: usize = 0,
     groups: usize = 0,
     rng: u32 = 1,
@@ -910,7 +917,8 @@ pub const Interp = struct {
                 f.cur = std.math.add(i64, f.cur, f.inc) catch {
                     // Past an i64: this turn is the last.
                     f.inc = 0;
-                    f.limit = f.cur - 1;
+                    f.cur = 1;
+                    f.limit = 0;
                     try it.pushInt(v);
                     return it.call(proc);
                 };
@@ -1446,7 +1454,7 @@ pub const Interp = struct {
                 const o = try it.pop();
                 switch (o.v) {
                     .string, .array => |r| {
-                        if (i < 0 or n < 0 or i + n > r.len) return error.Rangecheck;
+                        if (i < 0 or n < 0 or i > r.len or n > r.len - i) return error.Rangecheck;
                         const sub: Ref = .{ .id = r.id, .off = r.off + @as(u32, @intCast(i)), .len = @intCast(n) };
                         try it.push(.{ .v = if (o.v == .string) .{ .string = sub } else .{ .array = sub }, .x = o.x });
                     },
@@ -1462,13 +1470,13 @@ pub const Interp = struct {
                     .string => |r| {
                         if (src.v != .string) return error.Typecheck;
                         const s = it.bytesOf(src.v.string);
-                        if (i + @as(i64, @intCast(s.len)) > r.len) return error.Rangecheck;
+                        if (i > r.len or s.len > r.len - @as(usize, @intCast(i))) return error.Rangecheck;
                         std.mem.copyForwards(u8, it.bytesOf(r)[@intCast(i)..], s);
                     },
                     .array => |r| {
                         if (src.v != .array) return error.Typecheck;
                         const s = it.arrayOf(src.v.array);
-                        if (i + @as(i64, @intCast(s.len)) > r.len) return error.Rangecheck;
+                        if (i > r.len or s.len > r.len - @as(usize, @intCast(i))) return error.Rangecheck;
                         std.mem.copyForwards(Obj, it.arrayOf(r)[@intCast(i)..], s);
                     },
                     else => return error.Typecheck,
@@ -1984,6 +1992,7 @@ pub const Interp = struct {
                 if (it.gstates.items.len >= 1 << 16) return error.LimitCheck;
                 try it.charge(256);
                 var g = it.gs;
+                try it.charge(it.gs.path.items.len * @sizeOf(Segment));
                 g.path = try it.gs.path.clone(it.vm);
                 g.opened = 0;
                 try it.gstates.append(it.vm, g);
@@ -1993,6 +2002,7 @@ pub const Interp = struct {
                 const o = try it.pop();
                 if (o.v != .gstate) return error.Typecheck;
                 var g = it.gs;
+                try it.charge(it.gs.path.items.len * @sizeOf(Segment));
                 g.path = try it.gs.path.clone(it.vm);
                 g.opened = 0;
                 it.gstates.items[o.v.gstate] = g;
@@ -2005,6 +2015,7 @@ pub const Interp = struct {
                 const opened = it.gs.opened;
                 const g = it.gstates.items[o.v.gstate];
                 it.gs = g;
+                try it.charge(g.path.items.len * @sizeOf(Segment));
                 it.gs.path = try g.path.clone(it.vm);
                 it.gs.opened = opened;
             },
@@ -2213,7 +2224,8 @@ pub const Interp = struct {
         const f = &it.files.items[id];
         if (f.closed) return 0;
         const n = @min(dst.len, f.s.bytes.len - f.s.pos);
-        @memcpy(dst[0..n], f.s.bytes[f.s.pos..][0..n]);
+        // A string read into itself overlaps.
+        @memmove(dst[0..n], f.s.bytes[f.s.pos..][0..n]);
         f.s.pos += n;
         return n;
     }
@@ -2472,6 +2484,9 @@ pub const Interp = struct {
     fn bind(it: *Interp, o: *Obj, depth: usize) Err!void {
         if (o.v != .array or depth > 64) return;
         for (it.arrayOf(o.v.array)) |*e| {
+            // Security review of #978: a procedure nesting one shared array many times over is visited as often:
+            // each element an operation.
+            try it.tick();
             if (e.x and e.v == .name) {
                 if (try it.lookup(e.*)) |v| if (v.v == .op) {
                     e.* = v;
@@ -2485,6 +2500,7 @@ pub const Interp = struct {
     fn gsave(it: *Interp, by_save: bool) Err!void {
         if (it.saves.items.len >= it.limits.max_saves) return error.LimitCheck;
         var copy = it.gs;
+        try it.charge(it.gs.path.items.len * @sizeOf(Segment));
         copy.path = try it.gs.path.clone(it.vm);
         copy.by_save = by_save;
         try it.saves.append(it.vm, copy);
@@ -2502,6 +2518,7 @@ pub const Interp = struct {
             try it.closeOpened(it.gs.opened);
             it.gs.path.deinit(it.vm);
             it.gs = s;
+            try it.charge(s.path.items.len * @sizeOf(Segment));
             it.gs.path = try s.path.clone(it.vm);
             it.gs.opened = 0;
             it.gs.by_save = false;
@@ -2753,12 +2770,13 @@ pub const Interp = struct {
     /// one-output functions, or a procedure) at `x`: its outputs.
     fn evalFunction(it: *Interp, f: Obj, x_in: f64, out: *[8]f64, depth: usize) Err!usize {
         if (depth > 8) return error.LimitCheck;
+        try it.tick();
         switch (f.v) {
             .dict => |d| {
                 var x = x_in;
                 if (it.getName(d, "Domain")) |dom| if (dom.v == .array and dom.v.array.len >= 2) {
                     const a = it.arrayOf(dom.v.array);
-                    x = std.math.clamp(x, numOf(a[0]) orelse 0, numOf(a[1]) orelse 1);
+                    x = @max(numOf(a[0]) orelse 0, @min(x, numOf(a[1]) orelse 1));
                 };
                 switch (intOf(it.getName(d, "FunctionType")) orelse return 0) {
                     2 => {
@@ -3122,8 +3140,9 @@ pub const Interp = struct {
             if (kind == .mask) polarity = if (decode) |dd| dd.len >= 1 and (numOf(dd[0]) orelse 0) == 1 else false;
         } else {
             if (kind == .color) {
-                ncomp = @intCast(try it.popInt());
-                if (ncomp != 1 and ncomp != 3 and ncomp != 4) return error.Rangecheck;
+                const n = try it.popInt();
+                if (n != 1 and n != 3 and n != 4) return error.Rangecheck;
+                ncomp = @intCast(n);
                 const multi = try it.popBool();
                 nsrc = if (multi) ncomp else 1;
                 var k = nsrc;
@@ -3165,6 +3184,9 @@ pub const Interp = struct {
             };
         }
         if (it.limits.out.text_only) return;
+        // Security review of #978: every image's pixels counted against the page's decoded budget.
+        it.drawn +|= uw * uh * 4;
+        if (it.drawn > it.limits.out.max_decoded) return error.LimitCheck;
         const out = try it.a.alloc(u32, uw * uh);
         if (picture) |pic| {
             @memcpy(out, pic.pixels);
@@ -3215,6 +3237,7 @@ pub const Interp = struct {
 
     /// `n` bytes from an image's data source (zeros where it runs out).
     fn readSource(it: *Interp, src: Obj, n: usize) Err![]const u8 {
+        try it.charge(n);
         const buf = try it.vm.alloc(u8, n);
         @memset(buf, 0);
         var got: usize = 0;
@@ -3265,7 +3288,9 @@ pub const Interp = struct {
             else => return error.Typecheck,
         }
         if (!known(name)) return error.Undefined;
-        const file: File = .{ .s = .{ .bytes = &.{} }, .pending = .{ .src = src, .name = name, .count = count, .eod = eod } };
+        const depth: u8 = if (src.v == .file) it.files.items[src.v.file].depth + 1 else 0;
+        if (depth > max_filter_depth) return error.LimitCheck;
+        const file: File = .{ .s = .{ .bytes = &.{} }, .pending = .{ .src = src, .name = name, .count = count, .eod = eod }, .depth = depth };
         const id: u32 = @intCast(it.files.items.len);
         try it.files.append(it.vm, file);
         try it.push(.lit(.{ .file = id }));
@@ -3297,6 +3322,7 @@ pub const Interp = struct {
                     try it.callNow(src);
                     const o = try it.pop();
                     if (o.v != .string or o.v.string.len == 0) break;
+                    try it.charge(o.v.string.len);
                     try acc.appendSlice(it.vm, it.bytesOf(o.v.string));
                 }
                 break :blk acc.items;
@@ -4177,4 +4203,43 @@ test "ps interp: arcs on the circle, closepath kept, transforms in PostScript's 
         else => {},
     };
     try testing.expectEqual(@as(i32, 0), open);
+}
+
+test "security review of #978: intervals past any length, bombs of bind and functions, chains of filters, hostile operands" {
+    // Each refused or capped, never a panic or a hang; what's left on the stack says the error was caught.
+    try expectStack("{ (abc) 2147483647 2147483647 getinterval } stopped { clear 1 } { clear 0 } ifelse", &.{1});
+    try expectStack("{ (abc) 2147483647 (x) putinterval } stopped { clear 1 } { clear 0 } ifelse", &.{1});
+    try expectStack("{ [1 2] 2147483647 [3] putinterval } stopped { clear 1 } { clear 0 } ifelse", &.{1});
+    try expectStack("{ 1 1 8 [1 0 0 1 0 0] {<00>} false 1000 colorimage } stopped { clear 1 } { clear 0 } ifelse", &.{1});
+    try expectStack("{ 1 1 8 [1 0 0 1 0 0] {<00>} false -1 colorimage } stopped { clear 1 } { clear 0 } ifelse", &.{1});
+    try expectStack("{ (00) 40 { /ASCIIHexDecode filter } repeat } stopped { clear 1 } { clear 0 } ifelse", &.{1});
+    // A reversed Domain, a function nesting itself as arrays (each call an operation).
+    try expectStack("<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 10 0] /Function << /FunctionType 2 /Domain [1 0] /C0 [0] /C1 [1] /N 1 >> >> shfill 7", &.{7});
+    // A string read into itself.
+    try expectStack("/s (abcdef) def s 0 () /SubFileDecode filter s readstring pop length", &.{6});
+    // A procedure of 2^40 visits: capped by max_ops, the run ending.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var out: content.Output = .{};
+    var it = try Interp.init(arena.allocator(), arena.allocator(), &out, "/p {1} def 40 { /p [/p load /p load] cvx def } repeat /p load bind", .{ .max_ops = 1 << 16 });
+    try it.runProgram();
+    try testing.expect(it.ops > 1 << 16);
+}
+
+test "security review of #978: image data and pixels counted against the budgets" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var out: content.Output = .{};
+    var limits: Limits = .{ .max_vm = 1 << 20 };
+    limits.out.max_decoded = 1 << 16;
+    // 200 × 200 pixels: 160 KB of pixels past the 64 KB page budget, its 40 KB of samples within the VM's.
+    var it = try Interp.init(arena.allocator(), arena.allocator(), &out, "200 200 8 [200 0 0 200 0 0] {<00>} image", limits);
+    try it.runProgram();
+    for (out.items.items) |i| try testing.expect(i != .image);
+    // 2000 × 2000 samples: past the VM's budget before they're read.
+    var out2: content.Output = .{};
+    var it2 = try Interp.init(arena.allocator(), arena.allocator(), &out2, "2000 2000 8 [2000 0 0 2000 0 0] {<00>} image", limits);
+    try it2.runProgram();
+    try testing.expect(it2.used > limits.max_vm);
+    for (out2.items.items) |i| try testing.expect(i != .image);
 }
