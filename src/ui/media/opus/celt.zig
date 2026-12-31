@@ -1305,14 +1305,16 @@ pub const Decoder = struct {
         for (0..d.channels) |c| std.mem.copyForwards(f32, d.decode_mem[c][0 .. decode_buffer - n], d.decode_mem[c][n..decode_buffer]);
     }
 
-    /// `celt_decode_with_ec`: a frame of `n` samples (120, 240, 480 or 960) a channel into `out`,
+    /// `celt_decode_with_ec`: a frame of `n` samples (120, 240, 480 or 960; another is silence) a channel into `out`,
     /// interleaved, from `rd` over the frame's `len` bytes; `rd` null conceals a lost frame.
     pub fn decode(d: *Decoder, rd_in: ?*range.Decoder, n: usize, out: []f32) void {
         const lm: usize = switch (n) {
             120 => 0,
             240 => 1,
             480 => 2,
-            else => 3,
+            960 => 3,
+            // Not a CELT frame's length: silence, nothing read.
+            else => return @memset(out[0..@min(out.len, n * d.channels)], 0),
         };
         const m: usize = @as(usize, 1) << @intCast(lm);
         const c_count = d.stream_channels;

@@ -108,27 +108,55 @@ fn frameLength(data: []const u8, at: *usize) Error!usize {
 
 /// The frames of `data` (§3.2), every rule of §3.4 checked.
 pub fn parse(data: []const u8) Error!Packet {
+    return (try parseFramed(data, false)).packet;
+}
+
+/// A packet and the bytes it took of `data`: all of them, or with `self_delimited` (RFC 6716 Appendix B,
+/// every stream but the last of a multistream packet) the last frame's length read too, and the rest left.
+pub fn parseFramed(data: []const u8, self_delimited: bool) Error!struct { packet: Packet, len: usize } {
     if (data.len < 1) return error.Malformed; // R1
     var p: Packet = .{ .toc = .of(data[0]), .count = 0, .frames = undefined };
     var at: usize = 1;
+    var used: usize = data.len;
     switch (p.toc.code) {
         0 => {
             p.count = 1;
-            p.frames[0] = data[1..];
+            if (self_delimited) {
+                const n = try frameLength(data, &at);
+                if (n > data.len - at) return error.Malformed;
+                p.frames[0] = data[at..][0..n];
+                used = at + n;
+            } else p.frames[0] = data[1..];
         },
         1 => {
-            const rest = data.len - 1;
-            if (rest % 2 != 0) return error.Malformed; // R3
             p.count = 2;
-            p.frames[0] = data[1..][0 .. rest / 2];
-            p.frames[1] = data[1 + rest / 2 ..];
+            if (self_delimited) {
+                const n = try frameLength(data, &at);
+                if (n > (data.len - at) / 2) return error.Malformed;
+                p.frames[0] = data[at..][0..n];
+                p.frames[1] = data[at + n ..][0..n];
+                used = at + 2 * n;
+            } else {
+                const rest = data.len - 1;
+                if (rest % 2 != 0) return error.Malformed; // R3
+                p.frames[0] = data[1..][0 .. rest / 2];
+                p.frames[1] = data[1 + rest / 2 ..];
+            }
         },
         2 => {
             const n1 = try frameLength(data, &at); // R4
-            if (n1 > data.len - at) return error.Malformed;
             p.count = 2;
-            p.frames[0] = data[at..][0..n1];
-            p.frames[1] = data[at + n1 ..];
+            if (self_delimited) {
+                const n2 = try frameLength(data, &at);
+                if (n1 > data.len - at or n2 > data.len - at - n1) return error.Malformed;
+                p.frames[0] = data[at..][0..n1];
+                p.frames[1] = data[at + n1 ..][0..n2];
+                used = at + n1 + n2;
+            } else {
+                if (n1 > data.len - at) return error.Malformed;
+                p.frames[0] = data[at..][0..n1];
+                p.frames[1] = data[at + n1 ..];
+            }
         },
         3 => {
             if (data.len < 2) return error.Malformed; // R6, R7
@@ -138,9 +166,9 @@ pub fn parse(data: []const u8) Error!Packet {
             if (m == 0 or m * p.toc.frameSamples() > 5760) return error.Malformed; // R5
             const vbr = fc & 0x80 != 0;
             var end = data.len;
+            var pad: usize = 0;
             if (fc & 0x40 != 0) {
                 // Opus padding: 255 means 254 more and another length byte.
-                var pad: usize = 0;
                 while (true) {
                     if (at >= data.len) return error.Malformed;
                     const b = data[at];
@@ -152,14 +180,29 @@ pub fn parse(data: []const u8) Error!Packet {
                 end -= pad;
             }
             p.count = m;
-            if (vbr) {
-                var lens: [max_frames]usize = undefined;
-                var sum: usize = 0;
-                for (lens[0 .. m - 1]) |*l| {
-                    if (at >= end) return error.Malformed;
-                    l.* = try frameLength(data[0..end], &at);
-                    sum += l.*;
+            var lens: [max_frames]usize = undefined;
+            var sum: usize = 0;
+            if (vbr) for (lens[0 .. m - 1]) |*l| {
+                if (at >= end) return error.Malformed;
+                l.* = try frameLength(data[0..end], &at);
+                sum += l.*;
+            };
+            if (self_delimited) {
+                const last = try frameLength(data[0..end], &at);
+                if (vbr) {
+                    if (sum > end - at or last > end - at - sum) return error.Malformed;
+                    lens[m - 1] = last;
+                } else {
+                    if (last * m > end - at) return error.Malformed;
+                    @memset(lens[0..m], last);
                 }
+                var off = at;
+                for (lens[0..m], 0..) |l, i| {
+                    p.frames[i] = data[off..][0..l];
+                    off += l;
+                }
+                used = off + pad;
+            } else if (vbr) {
                 if (sum > end - at) return error.Malformed; // R7
                 var off = at;
                 for (lens[0 .. m - 1], 0..) |l, i| {
@@ -176,7 +219,7 @@ pub fn parse(data: []const u8) Error!Packet {
         },
     }
     for (p.slice()) |f| if (f.len > max_frame_bytes) return error.Malformed; // R2
-    return p;
+    return .{ .packet = p, .len = used };
 }
 
 const testing = std.testing;
@@ -280,4 +323,37 @@ test "#990: frames over 1275 bytes refused (R2); every prefix and byte flips of 
             try testing.expect(total <= s.len);
         };
     }
+}
+
+test "#990: self-delimited packets (Appendix B): the last frame's length read, the rest of the bytes left" {
+    // Code 0: a frame of 3, then two more bytes another stream's.
+    const c0 = [_]u8{ 0x00, 3, 'a', 'b', 'c', 'x', 'y' };
+    const r0 = try parseFramed(&c0, true);
+    try testing.expectEqual(@as(usize, 5), r0.len);
+    try testing.expectEqualStrings("abc", r0.packet.frames[0]);
+    // Code 1: two frames of 2 by one length.
+    const c1 = [_]u8{ 0x01, 2, 'a', 'b', 'c', 'd', 'x' };
+    const r1 = try parseFramed(&c1, true);
+    try testing.expectEqual(@as(usize, 6), r1.len);
+    try testing.expectEqualStrings("cd", r1.packet.frames[1]);
+    // Code 2: 1 then 2.
+    const c2 = [_]u8{ 0x02, 1, 2, 'a', 'b', 'c', 'x' };
+    const r2 = try parseFramed(&c2, true);
+    try testing.expectEqual(@as(usize, 6), r2.len);
+    try testing.expectEqualStrings("bc", r2.packet.frames[1]);
+    // Code 3, CBR, 3 frames of 1 with a byte of padding after them.
+    const c3 = [_]u8{ 0x03, 0x43, 1, 1, 'a', 'b', 'c', 0, 'x' };
+    const r3 = try parseFramed(&c3, true);
+    try testing.expectEqual(@as(usize, 8), r3.len);
+    try testing.expectEqualStrings("c", r3.packet.frames[2]);
+    // Code 3, VBR: 1, 2, then 1 by the extra length.
+    const c4 = [_]u8{ 0x03, 0x83, 1, 2, 1, 'a', 'b', 'c', 'd', 'x' };
+    const r4 = try parseFramed(&c4, true);
+    try testing.expectEqual(@as(usize, 9), r4.len);
+    try testing.expectEqualStrings("d", r4.packet.frames[2]);
+    // Lengths past the bytes refused; every prefix of each fails or holds.
+    try testing.expectError(error.Malformed, parseFramed(&[_]u8{ 0x00, 9, 'a' }, true));
+    for ([_][]const u8{ &c0, &c1, &c2, &c3, &c4 }) |c| for (0..c.len) |n| {
+        if (parseFramed(c[0..n], true)) |r| try testing.expect(r.len <= n) else |_| {}
+    };
 }

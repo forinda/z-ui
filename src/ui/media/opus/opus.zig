@@ -64,9 +64,9 @@ pub const Decoder = struct {
     }
 
     /// `samples` a channel of what a lost packet would have held (its length, as the last's), into `out`: at
-    /// most a packet's worth (`max_packet_samples`) and what `out` holds.
+    /// most a packet's worth (`max_packet_samples`) and what `out` holds, in whole 2.5 ms.
     pub fn conceal(d: *Decoder, samples_in: usize, out: []f32) usize {
-        const samples = @min(samples_in, max_packet_samples, out.len / d.channels);
+        const samples = @min(samples_in, max_packet_samples, out.len / d.channels) / f2_5 * f2_5;
         var n: usize = 0;
         while (n < samples) {
             const got = d.decodeFrame(null, samples - n, out[n * d.channels ..]);
@@ -99,11 +99,25 @@ pub const Decoder = struct {
                 @memset(pcm[0 .. audiosize * ch], 0);
                 return audiosize;
             };
+            // Concealed only in the lengths frames have, as libopus 1.5 does (never 12.5 or 30 ms): at most 20 ms
+            // at a time, a length between those 10 or 5 ms.
             if (frame_size > f20 and mode != .silk) {
                 var n: usize = 0;
-                while (n < frame_size) : (n += f20) _ = d.decodeFrame(null, f20, pcm[n * ch ..]);
-                return frame_size;
+                while (n < frame_size) {
+                    const got = d.decodeFrame(null, @min(f20, frame_size - n), pcm[n * ch ..]);
+                    if (got == 0) break;
+                    n += got;
+                }
+                return n;
             }
+            if (audiosize < f20) {
+                if (audiosize > f10) {
+                    audiosize = f10;
+                } else if (mode != .silk and audiosize > f5 and audiosize < f10) {
+                    audiosize = f5;
+                }
+            }
+            frame_size = audiosize;
         }
         var transition = false;
         var pcm_transition: [f5 * 2]f32 = undefined;
@@ -301,6 +315,29 @@ test "#990: lost packets concealed in every mode, switching too: the samples a p
         // they are numbers. Past each loss, `compare` leaves out nothing, so its SNR says the stream recovers.
         const r = try compare(f[0], f[1], 5);
         try testing.expect(r.snr > 3);
+    }
+}
+
+test "#990: concealment of any length asked, into buffers sized to fit: whole frames' lengths, never past" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    const fx = @embedFile("../testdata/opus/splice_stereo.opus");
+    const gpa = testing.allocator;
+    var demuxed = try ogg.parse(gpa, fx, .{});
+    defer demuxed.deinit();
+    for ([_]usize{ 1, 2 }) |channels| {
+        var d = Decoder.init(channels);
+        var big: [max_packet_samples * 2]f32 = undefined;
+        for (demuxed.packets) |p| {
+            _ = try d.decode(p.data, &big);
+            const want = r.uintLessThan(usize, max_packet_samples + 200);
+            const room = r.uintLessThan(usize, max_packet_samples * channels + 1);
+            const out = try gpa.alloc(f32, room);
+            defer gpa.free(out);
+            const n = d.conceal(want, out);
+            try testing.expect(n * channels <= room and n <= want and n % f2_5 == 0);
+            for (out[0 .. n * channels]) |v| try testing.expect(std.math.isFinite(v));
+        }
     }
 }
 
