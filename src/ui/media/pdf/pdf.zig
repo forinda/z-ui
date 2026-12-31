@@ -34,6 +34,7 @@ const testing = std.testing;
 
 const Transform = path.Transform;
 const xps = @import("../xps/xps.zig");
+const djvu = @import("../djvu/djvu.zig");
 
 /// Why a document or page couldn't be read.
 pub const Error = File.Error || error{NoSuchPage};
@@ -107,6 +108,12 @@ pub const Document = struct {
     /// #979: an XPS package's pages in place of a PDF's (`openXps`):
     /// `file`, `cache` and `pages` then unused.
     xps: ?*xps.Package = null,
+    /// #980: a DjVu document's pages in place of a PDF's (`openDjvu`): each
+    /// page one image over its box (its INFO's size at its dpi), its text
+    /// layer's words as spans.
+    djvu: ?*djvu.Document = null,
+    /// Each DjVu page's box and turn, read once by `openDjvu`.
+    djvu_shown: []const Shown = &.{},
 
     /// The document's caches (fonts, forms, images) are shared by every
     /// page read: once a task reads it, reads take this lock in turn.
@@ -164,12 +171,47 @@ pub const Document = struct {
         return .{ .gpa = gpa, .arena = arena, .file = undefined, .cache = undefined, .pages = &.{}, .opts = opts, .sync = sync, .xps = pkg };
     }
 
+    /// #980: opens the DjVu document in `bytes` (borrowed, as `open`'s): its
+    /// pages are paged through as a PDF's.
+    pub fn openDjvu(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        arena.* = .init(gpa);
+        errdefer {
+            arena.deinit();
+            gpa.destroy(arena);
+        }
+        const a = arena.allocator();
+        const doc = try a.create(djvu.Document);
+        doc.* = djvu.Document.open(gpa, bytes, .{ .max_pixels = opts.limits.image.max_pixels }) catch |e| return djvuError(e);
+        errdefer doc.deinit();
+        const shown = try a.alloc(Shown, doc.pageCount());
+        for (shown, 0..) |*sh, i| {
+            const info = doc.info(i) catch |e| return djvuError(e);
+            // Pixels at the page's dpi to points.
+            const k = 72 / @as(f32, @floatFromInt(info.dpi));
+            sh.* = .{ .box = .{ 0, 0, @as(f32, @floatFromInt(info.width)) * k, @as(f32, @floatFromInt(info.height)) * k }, .rotate = @as(u16, info.turns) * 90 };
+        }
+        const sync = try a.create(Sync);
+        sync.* = .{};
+        return .{ .gpa = gpa, .arena = arena, .file = undefined, .cache = undefined, .pages = &.{}, .opts = opts, .sync = sync, .djvu = doc, .djvu_shown = shown };
+    }
+
+    fn djvuError(e: djvu.Error) Error {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge => error.TooLarge,
+            error.Unsupported => error.Unsupported,
+            error.Malformed => error.Malformed,
+        };
+    }
+
     /// Frees the document (and the pages' fonts, which it keeps).
     /// Waits for its tasks first (`spawn`).
     pub fn deinit(d: *Document) void {
         d.sync.stop.store(true, .release);
         if (d.sync.io) |io| d.sync.group.await(io) catch {};
         if (d.xps) |p| p.deinit();
+        if (d.djvu) |p| p.deinit();
         if (d.owned) |b| d.gpa.free(b);
         d.arena.deinit();
         d.gpa.destroy(d.arena);
@@ -194,6 +236,7 @@ pub const Document = struct {
     /// How many pages it has.
     pub fn pageCount(d: *const Document) usize {
         if (d.xps) |p| return p.pageCount();
+        if (d.djvu != null) return d.djvu_shown.len;
         return d.pages.len;
     }
 
@@ -203,6 +246,7 @@ pub const Document = struct {
             const sz = p.pageSize(i);
             return .{ .box = .{ 0, 0, sz[0], sz[1] }, .rotate = 0 };
         }
+        if (d.djvu != null) return d.djvu_shown[i];
         return shownOf(d.pages[i]);
     }
 
@@ -223,6 +267,44 @@ pub const Document = struct {
         /// Its text alone: nothing drawn, no image decoded (#905).
         text_only: bool = false,
     };
+
+    /// #980: a DjVu page: its composed pixels as one image over the box, its
+    /// words as spans (baselines at their boxes' bottoms, their bytes spread
+    /// evenly across them, a character's later bytes at its start).
+    fn djvuPage(d: *Document, doc: *djvu.Document, gpa: std.mem.Allocator, i: usize, how: PageOptions) Error!Page {
+        var p: Page = .{ .arena = .init(gpa), .shown = d.djvu_shown[i] };
+        errdefer p.arena.deinit();
+        const a = p.arena.allocator();
+        const box = p.shown.box;
+        const info = doc.info(i) catch |e| return djvuError(e);
+        const k = box[2] / @as(f32, @floatFromInt(info.width));
+        const words = doc.words(a, i) catch |e| return djvuError(e);
+        const spans = try a.alloc(content.Span, words.len);
+        for (spans, words) |*sp, w| {
+            const x0 = @as(f32, @floatFromInt(w.x0)) * k;
+            const width = @as(f32, @floatFromInt(@max(w.x1 - w.x0, 0))) * k;
+            const carets = try a.alloc(f32, w.text.len + 1);
+            var chars: usize = 0;
+            for (w.text) |c| chars += @intFromBool(c & 0xc0 != 0x80);
+            var seen: usize = 0;
+            for (w.text, 0..) |c, b| {
+                if (c & 0xc0 != 0x80) seen += 1;
+                carets[b] = width * @as(f32, @floatFromInt(seen - 1)) / @as(f32, @floatFromInt(@max(chars, 1)));
+            }
+            carets[w.text.len] = width;
+            sp.* = .{ .text = w.text, .x = x0, .y = @as(f32, @floatFromInt(w.y0)) * k, .size = @as(f32, @floatFromInt(@max(w.y1 - w.y0, 1))) * k, .width = width, .carets = carets };
+        }
+        p.spans = spans;
+        if (how.text_only) return p;
+        const img = doc.render(d.gpa, i) catch |e| return djvuError(e);
+        defer img.deinit(d.gpa);
+        const items = try a.alloc(content.Item, 1);
+        // The unit square onto the box, the image's first row along its top.
+        items[0] = .{ .image = .{ .transform = .{ .a = box[2], .d = box[3] }, .width = img.width, .height = img.height, .pixels = try a.dupe(u32, img.pixels) } };
+        try orientAll(a, items, p.shown.screen(), d.opts.limits.max_decoded);
+        p.items = items;
+        return p;
+    }
 
     /// Page `i`'s text (`Page.text`), read with `text_only`; the caller
     /// owns it (`gpa`).
@@ -288,6 +370,7 @@ pub const Document = struct {
             p.spans = got.spans;
             return p;
         }
+        if (d.djvu) |doc| return djvuPage(d, doc, gpa, i, how);
         const pg = d.pages[i];
         var p: Page = .{ .arena = .init(gpa), .shown = shownOf(pg) };
         errdefer p.arena.deinit();
@@ -1568,4 +1651,26 @@ test "#920 review: a box covers a run whose carets go back and forth, its letter
     defer testing.allocator.free(b);
     try testing.expectEqual(1, b.len);
     try testing.expect(b[0].x <= 0 and b[0].x + b[0].w >= 30);
+}
+
+test "#980: a DjVu page through the page source: its box at its dpi, one image, its words as text" {
+    const gpa = std.testing.allocator;
+    var d = try Document.openDjvu(gpa, @embedFile("../testdata/djvu/zones.djvu"), .{});
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 1), d.pageCount());
+    const sz = d.pageSize(0);
+    try std.testing.expectApproxEqAbs(@as(f32, 48), sz.w, 0.01); // 200 px at 300 dpi
+    try std.testing.expectApproxEqAbs(@as(f32, 21.6), sz.h, 0.01);
+    var p = try d.page(gpa, 0);
+    defer p.deinit();
+    try std.testing.expectEqual(@as(usize, 1), p.items.len);
+    try std.testing.expectEqual(@as(u32, 200), p.items[0].image.width);
+    const text = try p.text(gpa);
+    defer gpa.free(text);
+    for ([_][]const u8{ "ABCDE", "jEBCA", "CAB", "jade", "ACED" }) |w| try std.testing.expect(std.mem.indexOf(u8, text, w) != null);
+    // Text alone: no image.
+    var t = try d.pageWith(gpa, 0, .{ .text_only = true });
+    defer t.deinit();
+    try std.testing.expectEqual(@as(usize, 0), t.items.len);
+    try std.testing.expectEqual(@as(usize, 8), t.spans.len);
 }

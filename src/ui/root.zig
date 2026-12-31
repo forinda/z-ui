@@ -298,6 +298,9 @@ pub const media = struct {
     /// XPS and OpenXPS documents (`xps.Package.open`); `pdf.Document.openXps`
     /// pages through them as a PDF's.
     pub const xps = @import("media/xps/xps.zig");
+    /// DjVu documents (#980, `djvu.Document.open`); `pdf.Document.openDjvu`
+    /// pages through them as a PDF's.
+    pub const djvu = @import("media/djvu/djvu.zig");
     /// JPEG XL (#974): bare codestreams and the container; lossless
     /// Modular images so far.
     pub const jxl = @import("media/jxl/jxl.zig");
@@ -665,6 +668,7 @@ test {
     _ = @import("media/heif.zig");
     _ = @import("media/zip.zig");
     _ = @import("media/xps/xps.zig");
+    _ = @import("media/djvu/djvu.zig");
     _ = @import("media/av1/av1.zig");
     _ = @import("media/h264/h264.zig");
     _ = @import("media/hevc/hevc.zig");
