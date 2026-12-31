@@ -121,10 +121,7 @@ pub const Decoder = struct {
     pub fn configure(d: *Decoder, config_obus: []const u8) Error!void {
         const st = try d.state();
         var it: obu.Iterator = .{ .bytes = config_obus };
-        while (try it.next()) |o| if (o.kind == t.OBU_SEQUENCE_HEADER) {
-            st.seq = try obu.sequenceHeader(o.data);
-            st.have_seq = true;
-        };
+        while (try it.next()) |o| if (o.kind == t.OBU_SEQUENCE_HEADER) try setSequence(st, o.data);
     }
 
     fn state(d: *Decoder) !*State {
@@ -153,10 +150,7 @@ pub const Decoder = struct {
                 }
             }
             switch (o.kind) {
-                t.OBU_SEQUENCE_HEADER => {
-                    st.seq = try obu.sequenceHeader(o.data);
-                    st.have_seq = true;
-                },
+                t.OBU_SEQUENCE_HEADER => try setSequence(st, o.data),
                 t.OBU_FRAME, t.OBU_FRAME_HEADER => {
                     // A header repeated while its frame's tiles come: the same frame's.
                     if (st.frame != null) continue;
@@ -223,10 +217,24 @@ pub const Decoder = struct {
     }
 
     /// The frame shown: the slot's picture, with film grain when asked.
+    /// A sequence header (§7.5): never changed while a frame's tile groups are being read (the frame points
+    /// at it); one of another colour format empties the slots (security review of #987).
+    fn setSequence(st: *State, data: []const u8) Error!void {
+        const seq = try obu.sequenceHeader(data);
+        if (st.have_seq and std.meta.eql(seq, st.seq)) return;
+        if (st.frame != null) return error.Malformed;
+        if (st.have_seq and !std.meta.eql(seq.color, st.seq.color)) st.refs.valid = @splat(false);
+        st.seq = seq;
+        st.have_seq = true;
+    }
+
     fn output(d: *Decoder, st: *State, slot: *Slot, g: obu.Grain) !*const Picture {
-        if (st.seq.film_grain_params_present and g.apply) st.shown = try grain.apply(d.gpa, &slot.pic, &g);
+        // The slot held first, then a unit's earlier shown frame let go (one unit may show several): never a
+        // copy left behind (security review of #987).
         slot.count += 1;
+        d.dropShown(st);
         st.shown_slot = slot;
+        if (st.seq.film_grain_params_present and g.apply) st.shown = try grain.apply(d.gpa, &slot.pic, &g);
         return if (st.shown) |*p| p else &slot.pic;
     }
 
@@ -255,6 +263,11 @@ pub const Decoder = struct {
             if (2 * @as(u64, h.frame_width) < uw or 2 * @as(u64, h.frame_height) < fh or
                 h.frame_width > 16 * @as(u64, uw) or h.frame_height > 16 * @as(u64, fh)) return error.Malformed;
             if (slot.pic.width[0] < uw or slot.pic.height[0] < fh) return error.Malformed;
+            // Security review of #987: a reference of another format (planes, subsampling, depth) never read
+            // as this frame's.
+            const c = st.seq.color;
+            if (slot.pic.num_planes != c.num_planes or slot.pic.sub_x != c.subsampling_x or
+                slot.pic.sub_y != c.subsampling_y or slot.pic.bit_depth != c.bit_depth) return error.Malformed;
             ctx.refs[j] = .{ .planes = undefined, .stride = slot.pic.stride, .upscaled_width = uw, .frame_width = st.refs.frame_width[idx], .frame_height = fh };
             for (0..3) |p| ctx.refs[j].planes[p] = slot.pic.planes[p];
         }
@@ -502,6 +515,38 @@ test "#987: out of memory anywhere leaks nothing" {
             }
         }
     }.f, .{bytes});
+}
+
+test "security review of #987: two frames shown in one unit leave nothing behind; a sequence of another format empties the slots" {
+    const gpa = std.testing.allocator;
+    const bytes = @embedFile("../testdata/av1/inter_basic.obu");
+    var at: usize = 0;
+    const unit0 = (try nextUnit(bytes, &at)).?;
+    const unit1 = (try nextUnit(bytes, &at)).?;
+    const unit2 = (try nextUnit(bytes, &at)).?;
+    {
+        var d: Decoder = .init(gpa, 1 << 22);
+        defer d.deinit();
+        _ = (try d.decode(unit0)).?;
+        const both = try std.mem.concat(gpa, u8, &.{ unit1, unit2 });
+        defer gpa.free(both);
+        _ = (try d.decode(both)).?;
+    }
+    // The 10-bit stream's sequence header before an 8-bit inter frame: its references are of another depth.
+    const ten = @embedFile("../testdata/av1/inter_10bit.obu");
+    var it: obu.Iterator = .{ .bytes = ten };
+    const seq = while (try it.next()) |o| {
+        if (o.kind == t.OBU_SEQUENCE_HEADER) break o.data;
+    } else return error.TestUnexpectedResult;
+    var obu_bytes: std.ArrayList(u8) = .empty;
+    defer obu_bytes.deinit(gpa);
+    try obu_bytes.appendSlice(gpa, &.{ (t.OBU_SEQUENCE_HEADER << 3) | 2, @intCast(seq.len) });
+    try obu_bytes.appendSlice(gpa, seq);
+    try obu_bytes.appendSlice(gpa, unit1);
+    var d: Decoder = .init(gpa, 1 << 22);
+    defer d.deinit();
+    _ = (try d.decode(unit0)).?;
+    try std.testing.expectError(error.Malformed, d.decode(obu_bytes.items));
 }
 
 test "#987: a frame naming an empty slot is refused, the stream going on from its next key frame" {
