@@ -693,6 +693,8 @@ fn applyPulses(q: *[1024]i16, start: usize, pulses: []const [2]u8) Error!void {
         if (at >= 1024) return error.Malformed;
         const amp: i16 = p[1];
         q[at] = if (q[at] > 0) q[at] +| amp else q[at] -| amp;
+        // The standard's largest magnitude: the 4/3 power table ends there.
+        if (@abs(q[at]) > 8191) return error.Malformed;
     }
 }
 
@@ -803,8 +805,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!w
             first = p.pts_ns;
             break;
         };
-        const skip: u64 = if (first) |f| (if (f < 0) samplesOf(-f, config.rate) else 0) else 0;
-        const end: ?u64 = if (d.duration_ns) |ns| (if (ns > 0 and !d.fragmented) samplesOf(ns, config.rate) else null) else null;
+        const skip: u64 = if (first) |f| (if (f < 0) samplesOf(@abs(f), config.rate) else 0) else 0;
+        const end: ?u64 = if (d.duration_ns) |ns| (if (ns > 0 and !d.fragmented) samplesOf(@intCast(ns), config.rate) else null) else null;
         return run(gpa, config, d.packets, track.id, skip, end, limits);
     }
     if (mkv.sniff(bytes) != null) {
@@ -820,8 +822,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!w
     return error.Unsupported;
 }
 
-fn samplesOf(ns: i64, rate: u32) u64 {
-    return @intCast(@divTrunc(@as(i128, ns) * rate + 500_000_000, 1_000_000_000));
+fn samplesOf(ns: u64, rate: u32) u64 {
+    return @intCast((@as(u128, ns) * rate + 500_000_000) / 1_000_000_000);
 }
 
 fn mapErr(e: anyerror) Error {
@@ -1136,6 +1138,17 @@ test "#992: pulses: offsets from the band's start, amplitudes away from zero" {
     try testing.expectEqual(@as(i16, -7), q[12]);
     try testing.expectEqual(@as(i16, -7), q[15]); // a zero goes negative
     try testing.expectError(error.Malformed, applyPulses(&q, 1020, &.{.{ 31, 1 }}));
+    // Past the standard's 8191 a magnitude has no 4/3 power in the table.
+    q[100] = 8191;
+    try testing.expectError(error.Malformed, applyPulses(&q, 100, &.{ .{ 0, 15 }, .{ 0, 15 }, .{ 0, 15 }, .{ 0, 15 } }));
+    q[200] = -8190;
+    try applyPulses(&q, 200, &.{.{ 0, 1 }});
+    try testing.expectEqual(@as(i16, -8191), q[200]);
+}
+
+test "#992: priming of any length, the most negative time too" {
+    try testing.expectEqual(@as(u64, 44100), samplesOf(1_000_000_000, 44100));
+    try testing.expectEqual(@as(u64, 406_750_706_825_296), samplesOf(@abs(@as(i64, std.math.minInt(i64))), 44100));
 }
 
 test "#992: stereo: intensity inverted only by M/S's per-band flag; M/S never on a noise band" {
