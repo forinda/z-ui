@@ -967,12 +967,17 @@ test "#984: WebM and Matroska known by their DocType; #985: a WebM's VP8 loaded 
     try testing.expectEqual(Media.Size{ .w = 64, .h = 48 }, m.size());
 }
 
-test "#983: MP4 and QuickTime known by their brands, HEIF's left to HEIF; H.264 not decoded yet" {
+test "#983: MP4 and QuickTime known by their brands, HEIF's left to HEIF" {
     try testing.expectEqual(Kind.mp4, sniff(@embedFile("testdata/mp4/h264_aac.mp4")).?);
     try testing.expectEqual(Kind.mp4, sniff(@embedFile("testdata/mp4/frag.mp4")).?);
     try testing.expectEqual(Kind.quicktime, sniff(@embedFile("testdata/mp4/rot.mov")).?);
     try testing.expectEqual(Kind.avif, sniff(@embedFile("testdata/heif/basic.avif")).?);
-    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/mp4/h264_aac.mp4"), .{}));
+    // #988: H.264 plays.
+    {
+        var h = try load(testing.allocator, @embedFile("testdata/mp4/h264_aac.mp4"), .{});
+        defer h.deinit(testing.allocator);
+        try testing.expect(h.value == .video);
+    }
     // #987: AV1 plays.
     var m = try load(testing.allocator, @embedFile("testdata/mp4/av1.mp4"), .{});
     defer m.deinit(testing.allocator);

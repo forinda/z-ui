@@ -666,6 +666,7 @@ test {
     _ = @import("media/zip.zig");
     _ = @import("media/xps/xps.zig");
     _ = @import("media/av1/av1.zig");
+    _ = @import("media/h264/h264.zig");
     _ = @import("media/jxl/jxl.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");

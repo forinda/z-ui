@@ -143,8 +143,9 @@ pub fn toPixels(gpa: std.mem.Allocator, pic: *const Picture, colour: Colour) ![]
 }
 
 /// `toPixels` into a `w` × `h` image of the caller's (#986: a video frame): the picture at its top left, cut
-/// or black around it.
-pub fn toPixelsInto(pic: *const Picture, colour: Colour, out: []u32, out_w: usize, out_h: usize) void {
+/// or black around it. #988: `pic` any picture with `Picture`'s `width`, `height`, `num_planes`, `bit_depth`,
+/// `sub_x`, `sub_y` and `at` (H.264's 8-bit planes).
+pub fn toPixelsInto(pic: anytype, colour: Colour, out: []u32, out_w: usize, out_h: usize) void {
     if (pic.width[0] != out_w or pic.height[0] != out_h) @memset(out[0 .. out_w * out_h], 0xff000000);
     const w = @min(pic.width[0], out_w);
     const h = @min(pic.height[0], out_h);
@@ -183,7 +184,7 @@ pub fn toPixelsInto(pic: *const Picture, colour: Colour, out: []u32, out_w: usiz
 /// Plane `p`'s sample under luma (x, y), filtered: along each subsampled
 /// axis 3/4 of the nearer chroma sample and 1/4 of the next, the edges
 /// held.
-fn chroma(pic: *const Picture, p: usize, x: usize, y: usize) f32 {
+fn chroma(pic: anytype, p: usize, x: usize, y: usize) f32 {
     const xs = taps(x, pic.sub_x, pic.width[p]);
     const yt = taps(y, pic.sub_y, pic.height[p]);
     var sum: u32 = 0;
