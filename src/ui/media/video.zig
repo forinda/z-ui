@@ -568,6 +568,8 @@ pub const Player = struct {
         waker: *Waker,
         group: std.Io.Group = .init,
         running: bool = false,
+        /// A task was started since the group was last awaited: its resources are the group's till then.
+        launched: bool = false,
         stopping: bool = false,
         /// Tasks started (counted; tests).
         started: u32 = 0,
@@ -575,16 +577,33 @@ pub const Player = struct {
         fn lock(sy: *Sync) void {
             sy.mutex.lockUncancelable(sy.io);
         }
+        /// A finished task's resources given back (`Io.Group`: `await` must follow every `concurrent`); one still
+        /// running waited for.
+        fn reap(sy: *Sync) void {
+            if (!sy.launched) return;
+            sy.group.await(sy.io) catch {};
+            sy.launched = false;
+        }
         fn unlock(sy: *Sync) void {
             sy.mutex.unlock(sy.io);
         }
     };
 
     /// #982: from now on packets decode in a task on `io` (`run`'s, `Frame.io`), `waker` asked for a frame as
-    /// each lands; `update` only takes what's ready. Once; out of memory, or no `io` able to run a task: decoded
-    /// by `update` as before.
+    /// each lands; `update` only takes what's ready. Out of memory, or no `io` able to run a task: decoded by
+    /// `update` as before. Another `io` or waker later (another `run`) is taken once no task is running; the
+    /// first must outlive the player meanwhile, as a `pdf.Document`'s does.
     pub fn useIo(p: *Player, io: std.Io, waker: *Waker) void {
-        if (p.sync != null) return;
+        if (p.sync) |sy| {
+            sy.mutex.lockUncancelable(io);
+            defer sy.mutex.unlock(io);
+            const same = sy.io.userdata == io.userdata and sy.io.vtable == io.vtable and sy.waker == waker;
+            if (same or sy.running) return;
+            sy.reap();
+            sy.io = io;
+            sy.waker = waker;
+            return;
+        }
         const sy = p.gpa.create(Sync) catch return;
         sy.* = .{ .io = io, .waker = waker };
         p.sync = sy;
@@ -596,7 +615,7 @@ pub const Player = struct {
             sy.lock();
             sy.stopping = true;
             sy.unlock();
-            sy.group.await(sy.io) catch {};
+            sy.group.await(sy.io) catch {}; // whether launched or not: one may be finishing
             p.gpa.destroy(sy);
         }
         p.decoder.deinit();
@@ -760,9 +779,11 @@ pub const Player = struct {
             // A player going stops it now, not once its queue is full.
             const job = if (sy.stopping) null else p.plan(&budget);
             if (job == null) {
+                // Read before the unlock: from then on the player may reap, switch or free `sy`.
+                const waker = sy.waker;
                 sy.running = false;
                 sy.unlock();
-                sy.waker.done(landed);
+                waker.done(landed);
                 return;
             }
             sy.unlock();
@@ -789,17 +810,21 @@ pub const Player = struct {
 
     /// The task started when there's work and it isn't running; it can't start: `false`, decoded here.
     fn kick(p: *Player, sy: *Sync) bool {
-        if (sy.running or !p.hasWork()) return true;
+        if (sy.running) return true;
+        sy.reap();
+        if (!p.hasWork()) return true;
         sy.running = true;
         sy.waker.begin();
         sy.group.concurrent(sy.io, task, .{ p, sy }) catch {
-            // No task can run on this Io: decoded in `update` from now on, never asked again.
+            // No task can run on this Io: decoded in `update` from now on, never asked again. Nothing of the
+            // group's is left (reaped above), so `sy` goes.
             sy.running = false;
             sy.waker.done(false);
             p.sync = null;
             p.gpa.destroy(sy);
             return false;
         };
+        sy.launched = true;
         sy.started += 1;
         return true;
     }
@@ -1080,6 +1105,15 @@ test "#982: decoding in a task off the caller's thread shows what decoding in up
     off.play(2000 * ms);
     try testing.expectEqual(red(here.update(2900 * ms).image), red(settled(&off, &w, 2900 * ms).image));
     try testing.expect(off.dropped > 0);
+    // Another waker (another run's): taken once no task runs, its tasks counted there.
+    var w2: Waker = .init();
+    defer w2.deinit();
+    off.useIo(testing.io, &w2);
+    try testing.expectEqual(&w2, off.sync.?.waker);
+    off.seek(0, 3000 * ms);
+    _ = settled(&off, &w2, 3000 * ms);
+    try testing.expect(off.sync.?.started > started);
+    try testing.expect(!w.busy() and !w2.busy());
 }
 
 test "#982: the task: a seek while it decodes throws its packet away; a player let go while it runs waits for it" {
