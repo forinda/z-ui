@@ -693,6 +693,7 @@ test {
     _ = @import("media/opus/range.zig");
     _ = @import("media/opus/packet.zig");
     _ = @import("media/opus/silk.zig");
+    _ = @import("media/opus/celt.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/action.zig");
     _ = @import("core/theme.zig");

@@ -11,6 +11,13 @@ enc() { # name seconds bitrate bandwidth-cutoff frame-ms channels application
     -c:a libopus -b:a "$3" -cutoff "$4" -frame_duration "$5" -application "$7" -vbr on "$1.opus"
 }
 dec() { python3 -I reference.py "$1.opus" "$2" "$1.$2.s16"; }
+fdec() { python3 -I reference.py "$1.opus" 48000 "$1.48000.f32" --float; }
+bursts() { echo "aevalsrc=0.6*sin(2*PI*660*t)*lt(mod(t\,0.25)\,0.03):s=48000:d=$1"; }
+cenc() { # CELT (lowdelay: CELT alone) name seconds bitrate cutoff frame-ms channels
+  ffmpeg -v error -y -f lavfi -i "$(src 440 $2)" -f lavfi -i "anoisesrc=d=$2:c=pink:r=48000:a=0.05" -f lavfi -i "$(bursts $2)" \
+    -filter_complex "[0][1][2]amix=inputs=3,aformat=channel_layouts=$( [ "$6" = 2 ] && echo stereo || echo mono)" \
+    -c:a libopus -b:a "$3" -cutoff "$4" -frame_duration "$5" -application lowdelay -vbr on "$1.opus"
+}
 lost() { python3 -I reference.py "$1.opus" "$2" "$1.lose$3.$2.s16" --lose "$3"; }
 enc silk_nb 1 8k 4000 20 1 voip;      dec silk_nb 8000
 enc silk_mb 1 10k 6000 20 1 voip;     dec silk_mb 12000
@@ -20,3 +27,10 @@ enc silk_wb60 1 16k 8000 60 1 voip;   dec silk_wb60 16000
 enc silk_st 1 24k 8000 20 2 voip;     dec silk_st 16000
 # Packet loss: every 7th packet concealed (SILK's PLC, its comfort noise and the glue after it).
 lost silk_wb 16000 7; lost silk_wb60 16000 3; lost silk_st 16000 5
+# CELT: libopus's float decode at 48 kHz (raw f32 little-endian); zui's is within rounding of it.
+cenc celt_fb20 1 64k 20000 20 1;   fdec celt_fb20
+cenc celt_st10 1 96k 20000 10 2;   fdec celt_st10
+cenc celt_fb5 1 48k 20000 5 1;     fdec celt_fb5
+cenc celt_st2_5 1 128k 20000 2.5 2; fdec celt_st2_5
+cenc celt_wb20 1 32k 8000 20 1;    fdec celt_wb20
+cenc celt_swb20 1 24k 12000 20 2;  fdec celt_swb20
