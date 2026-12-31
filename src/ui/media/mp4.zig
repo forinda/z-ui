@@ -80,6 +80,8 @@ pub const Demuxed = struct {
     packets: []Packet,
     /// The movie's duration as `mvhd` says (it may lie: use the packets).
     duration_ns: ?i64,
+    /// #990: samples came in movie fragments (`moof`): `duration_ns` may leave them out.
+    fragmented: bool = false,
 
     /// Frees the tracks and packets (not the bytes they borrow).
     pub fn deinit(d: *Demuxed, gpa: std.mem.Allocator) void {
@@ -637,6 +639,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!De
     errdefer p.packets.deinit(gpa);
     var it: iso.Boxes = .{ .bytes = bytes };
     var seen_moov = false;
+    var fragmented = false;
     while (true) {
         const start = it.at;
         const b = (try it.next()) orelse break;
@@ -648,6 +651,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!De
         } else if (is(b.kind, "moof")) {
             // Before the movie box (§ 8.8.4: it comes first) a fragment names no track known: `Malformed`.
             try p.moof(b.body, start);
+            fragmented = true;
         }
     }
     if (!seen_moov) return error.Malformed;
@@ -660,7 +664,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!De
             return indexOf(ts, x.track) < indexOf(ts, y.track);
         }
     }.lt);
-    return .{ .flavor = flavor, .tracks = tracks, .packets = try p.packets.toOwnedSlice(gpa), .duration_ns = p.duration };
+    return .{ .flavor = flavor, .tracks = tracks, .packets = try p.packets.toOwnedSlice(gpa), .duration_ns = p.duration, .fragmented = fragmented };
 }
 
 fn indexOf(ts: []const Track, id: u32) usize {

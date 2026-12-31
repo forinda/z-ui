@@ -107,8 +107,9 @@ pub const Decoder = struct {
                 return audiosize;
             };
             // Concealed only in the lengths frames have, as libopus 1.5 does (never 12.5 or 30 ms): at most 20 ms
-            // at a time, a length between those 10 or 5 ms.
-            if (frame_size > f20 and mode != .silk) {
+            // at a time in every mode (the RFC's leaves SILK out, and its loop then runs past a 30 ms ask), a
+            // length between those 10 or 5 ms.
+            if (frame_size > f20) {
                 var n: usize = 0;
                 while (n < frame_size) {
                     const got = d.decodeFrame(null, @min(f20, frame_size - n), pcm[n * ch ..]);
@@ -311,6 +312,22 @@ test "#990: Opus packets decoded as libopus decodes them: SILK, CELT, at 48 kHz"
         try testing.expect(r.snr > 90);
         try testing.expect(r.max < 1e-4);
     }
+}
+
+test "#990: a stereo-coded SILK stream decoded to one channel is its mid, as libopus gives it" {
+    const gpa = testing.allocator;
+    var demuxed = try ogg.parse(gpa, @embedFile("../testdata/opus/silk_st.opus"), .{});
+    defer demuxed.deinit();
+    const want = std.mem.bytesAsSlice(i16, @embedFile("../testdata/opus/silk_st.mono.48000.s16"));
+    var d = Decoder.init(1);
+    var out: [max_packet_samples]f32 = undefined;
+    var at: usize = 0;
+    for (demuxed.packets) |p| {
+        const n = try d.decode(p.data, &out);
+        for (out[0..n], want[at..][0..n]) |g, w| try testing.expectEqual(@as(f32, @floatFromInt(w)) / 32768.0, g);
+        at += n;
+    }
+    try testing.expectEqual(want.len, at);
 }
 
 test "#990: lost packets concealed in every mode, switching too: the samples a packet held, never a panic" {

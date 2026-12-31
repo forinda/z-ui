@@ -1,6 +1,6 @@
 """libopus's decode of an Ogg Opus file's packets, for zui's tests (#990): every packet after the two headers
 decoded at the rate asked, the output untrimmed (pre-skip kept), as raw little-endian samples: s16, or f32 with
---float; with --lose N every Nth packet is taken as lost (decoded with no data, as long as it was). Run with python3 -I; it needs only libopus (ctypes) and reads the Ogg pages itself. --lib PATH loads another
+--float; --channels N decodes to N channels; with --lose N every Nth packet is taken as lost (decoded with no data, as long as it was). Run with python3 -I; it needs only libopus (ctypes) and reads the Ogg pages itself. --lib PATH loads another
 build: RFC 6716's own reference decoder (its Appendix A source built as a shared library), whose concealment zui
 follows, where libopus 1.5's later concealment differs."""
 import ctypes, ctypes.util, struct, sys
@@ -29,6 +29,9 @@ def main():
     head = pk[0]
     assert head[:8] == b"OpusHead"
     channels = head[9]
+    if "--channels" in sys.argv:
+        # Decoded to another channel count than the header's (family 0 only): a stereo stream to mono is its mid.
+        channels = int(sys.argv[sys.argv.index("--channels") + 1])
     lib = ctypes.CDLL(sys.argv[sys.argv.index("--lib") + 1] if "--lib" in sys.argv else ctypes.util.find_library("opus"))
     err = ctypes.c_int()
     if head[18] == 0:

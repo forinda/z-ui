@@ -1357,7 +1357,8 @@ pub const Decoder = struct {
             }
             c.frames_decoded += 1;
         }
-        if (channels == 2) {
+        // Stereo-coded to one output channel: the mid (`silk_Decode`'s condition on both counts).
+        if (channels == 2 and ctl.api_channels == 2) {
             stereoMsToLr(&d.stereo, &tmp[0], &tmp[1], ms_pred, cs[0].fs_khz, n_out);
         } else {
             @memcpy(tmp[0][0..2], &d.stereo.s_mid);

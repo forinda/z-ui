@@ -174,6 +174,7 @@ pub fn parseFramed(data: []const u8, self_delimited: bool) Error!struct { packet
                     const b = data[at];
                     at += 1;
                     pad += if (b == 255) 254 else b;
+                    if (pad > data.len) return error.Malformed; // never past the bytes: no overflow on 32 bits
                     if (b != 255) break;
                 }
                 if (pad > end - at) return error.Malformed; // R6, R7: P at most N - 2

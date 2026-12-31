@@ -18,6 +18,18 @@ def packets(data):
                 cur = b""
     return out
 
+def samples(p):
+    """A packet's length at 48 kHz from its TOC and frame count (RFC 6716 section 3.1)."""
+    config, code = p[0] >> 3, p[0] & 3
+    if config < 12:
+        size = [480, 960, 1920, 2880][config & 3]
+    elif config < 16:
+        size = [480, 960][config & 1]
+    else:
+        size = [120, 240, 480, 960][config & 3]
+    count = {0: 1, 1: 2, 2: 2, 3: p[1] & 0x3f if len(p) > 1 else 0}[code]
+    return size * count
+
 def crc(data):
     """Ogg's CRC-32: polynomial 0x04c11db7, not reflected, no final xor."""
     r = 0
@@ -52,8 +64,10 @@ def main():
     head = b"OpusHead" + bytes([1, channels]) + struct.pack("<HIhB", 0, 48000, 0, 0)
     tags = b"OpusTags" + struct.pack("<I", 3) + b"zui" + struct.pack("<I", 0)
     pages = [page(0, 0, 2, head), page(1, 0, 0, tags)]
+    granule = 0
     for i, p in enumerate(spliced):
-        pages.append(page(2 + i, (i + 1) * 960, 4 if i == len(spliced) - 1 else 0, p))
+        granule += samples(p)
+        pages.append(page(2 + i, granule, 4 if i == len(spliced) - 1 else 0, p))
     open(out, "wb").write(b"".join(pages))
 
 if __name__ == "__main__":

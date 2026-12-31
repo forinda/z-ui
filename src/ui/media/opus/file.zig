@@ -288,8 +288,9 @@ fn decodeMp4(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!wa
         if (t.kind == .audio and std.mem.eql(u8, &t.format, "Opus")) break t;
     } else return error.Unsupported;
     const head = try parseDops(track.config);
-    // ponytail: the end is the movie's duration; an edit list's own isn't read here.
-    const end: ?i64 = if (d.duration_ns) |ns| endOfDuration(ns, head.pre_skip) else null;
+    // The end: the movie's duration, unless it's fragmented (its samples in `moof`s, which the duration may
+    // leave out: 0, or short) or says 0. ponytail: an edit list's own end isn't read here.
+    const end: ?i64 = if (d.duration_ns) |ns| (if (ns > 0 and !d.fragmented) endOfDuration(ns, head.pre_skip) else null) else null;
     return run(gpa, d.packets, track.id, head, end, limits);
 }
 
@@ -304,7 +305,7 @@ fn run(gpa: std.mem.Allocator, packets: anytype, track: anytype, head: Head, end
     const buf = try gpa.alloc(f32, opus.max_packet_samples * max_channels);
     defer gpa.free(buf);
     var decoded: usize = 0;
-    const want: ?usize = if (end) |e| (if (e <= 0) 0 else @intCast(e)) else null;
+    const want: ?usize = if (end) |e| (if (e <= 0) 0 else std.math.cast(usize, e) orelse std.math.maxInt(usize)) else null;
     for (packets) |p| {
         if (p.track != track) continue;
         if (want) |w| if (decoded >= w) break;
@@ -457,6 +458,18 @@ test "#990: MP4's dOps: big-endian, its gain and pre-skip read" {
     try testing.expectEqual(@as(u8, 1), h.coupled);
     try testing.expectError(error.Unsupported, parseDops(&[_]u8{ 0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 2 }));
     for (0..dops.len) |n| _ = parseDops(dops[0..n]) catch {};
+}
+
+test "#990: a fragmented MP4 keeps every sample past the pre-skip: its movie's duration 0, or short" {
+    var ref = try decode(testing.allocator, @embedFile("../testdata/opus/silk_st.opus"), .{});
+    defer ref.deinit(testing.allocator);
+    inline for (.{ "file_st_frag.mp4", "file_st_frag_short.mp4" }) |name| {
+        var pcm = try decode(testing.allocator, @embedFile("../testdata/opus/" ++ name), .{});
+        defer pcm.deinit(testing.allocator);
+        // Not cut at the movie's duration: the packets' samples, the last packet whole.
+        try testing.expect(pcm.samples.len >= ref.samples.len);
+        try testing.expectEqualSlices(f32, ref.samples, pcm.samples[0..ref.samples.len]);
+    }
 }
 
 test "#990: a video's Opus isn't a sound: the playback core's" {
