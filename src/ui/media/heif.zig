@@ -20,10 +20,11 @@
 //! `imir` in the order associated, `av1C`/`hvcC`/`jpgC` configuration,
 //! and an alpha auxiliary image (`auxl`, `auxC`; `prem` premultiplied)
 //! are given as a `Container`. Thumbnails and metadata items are passed
-//! over. `decode` decodes JPEG items and AV1 ones (`media.av1`: av1C's
-//! OBUs then the item's, turned to colour by nclx's matrix and range,
-//! else the sequence header's), puts grids together, applies the alpha,
-//! the profile and the transformations; HEVC is `Unsupported`.
+//! over. `decode` decodes JPEG items, AV1 ones (`media.av1`: av1C's
+//! OBUs then the item's) and HEVC ones (`media.hevc`, #977: hvcC's sets
+//! then the item's NAL units), each turned to colour by nclx's matrix and
+//! range, else the stream's own; puts grids together, applies the alpha,
+//! the profile and the transformations.
 //!
 //! Untrusted input: every box's size checked against what holds it
 //! (64-bit sizes too), boxes read only at the levels the spec puts them
@@ -44,6 +45,7 @@ const png = @import("png.zig");
 const jpeg = @import("jpeg.zig");
 const icc = @import("icc.zig");
 const av1 = @import("av1/av1.zig");
+const hevc = @import("hevc/hevc.zig");
 const test_icc = @import("test_icc.zig");
 
 /// Why a file couldn't be read.
@@ -564,7 +566,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Con
     return c;
 }
 
-/// Decodes the primary image: JPEG and AV1 items; HEVC `Unsupported`.
+/// Decodes the primary image: JPEG, AV1 and HEVC items.
 /// The caller frees it with `Image.deinit`.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Image {
     var c = try parse(gpa, bytes, opts);
@@ -642,7 +644,7 @@ fn decodeTile(gpa: std.mem.Allocator, t: Coded, opts: Options, profile: bool, nc
     switch (t.codec) {
         .jpeg => {},
         .av1 => return decodeAv1(gpa, t, opts, nclx),
-        .hevc => return error.Unsupported,
+        .hevc => return decodeHevc(gpa, t, opts, nclx),
     }
     // jpgC: the JPEG's header, before each item's data.
     const joined = if (t.config.len == 0) null else try std.mem.concat(gpa, u8, &.{ t.config, t.data });
@@ -672,6 +674,39 @@ fn decodeAv1(gpa: std.mem.Allocator, t: Coded, opts: Options, nclx: ?Nclx) Error
     var colour: av1.Colour = .of(&pic);
     if (nclx) |n| colour = .{ .matrix = @truncate(@min(n.matrix, 255)), .full_range = n.full_range };
     const pixels = try av1.toPixels(gpa, &pic, colour);
+    return .{ .width = t.width, .height = t.height, .pixels = pixels };
+}
+
+/// An HEVC item (HEIC, ISO/IEC 23008-12 Annex B): hvcC's parameter sets and NAL unit length, then the
+/// item's NAL units, its one picture turned to colour by nclx's matrix and range, else its VUI's.
+fn decodeHevc(gpa: std.mem.Allocator, t: Coded, opts: Options, nclx: ?Nclx) Error!Image {
+    // An item holds its NAL units by length: without hvcC there's neither the sets nor the length.
+    if (t.config.len == 0) return error.Malformed;
+    var d = hevc.Decoder.init(gpa, opts.max_pixels);
+    defer d.deinit();
+    const Hevc = @TypeOf(d.decode(&.{}, 0));
+    const map = struct {
+        fn f(r: Hevc) Error!void {
+            r catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.TooLarge => error.TooLarge,
+                error.Unsupported => error.Unsupported,
+                else => error.Malformed,
+            };
+        }
+    }.f;
+    try map(d.configure(t.config));
+    try map(d.decode(t.data, 0));
+    try map(d.flush());
+    const f = d.next() orelse return error.Malformed;
+    if (f.width != t.width or f.height != t.height) return error.Malformed;
+    var frame = f.*;
+    if (nclx) |n| {
+        frame.matrix = @truncate(@min(n.matrix, 255));
+        frame.full_range = n.full_range;
+    }
+    const pixels = try gpa.alloc(u32, @as(usize, t.width) * t.height);
+    frame.toRgbInto(pixels, t.width, t.height);
     return .{ .width = t.width, .height = t.height, .pixels = pixels };
 }
 
@@ -847,7 +882,8 @@ test "heif (#975): what's missing or unknown: no pitm, no ispe, another handler,
     try testing.expectError(error.Malformed, decode(gpa, retagged(&buf, file, "iinf", "xinf"), .{}));
     try testing.expectError(error.Malformed, decode(gpa, retagged(&buf, file, "hdlr", "xdlr"), .{}));
     try testing.expectError(error.Unsupported, decode(gpa, retagged(&buf, file, "pict", "vide"), .{}));
-    try testing.expectError(error.Unsupported, decode(gpa, retagged(&buf, file, "\x00\x01\x00\x00jpeg", "\x00\x01\x00\x00hvc1"), .{}));
+    // A JPEG's bytes named HEVC: no stream (and no hvcC) to decode.
+    try testing.expectError(error.Malformed, decode(gpa, retagged(&buf, file, "\x00\x01\x00\x00jpeg", "\x00\x01\x00\x00hvc1"), .{}));
     try testing.expectError(error.Unsupported, decode(gpa, retagged(&buf, file, "\x00\x01\x00\x00jpeg", "\x00\x01\x00\x00iovl"), .{}));
     const turned = @embedFile("testdata/heif/turned.heif");
     try testing.expectError(error.Unsupported, decode(gpa, retagged(&buf, turned, "irot", "xrot"), .{}));
@@ -1129,8 +1165,12 @@ test "heif (#975 review): a grid's pixels worked out past u64: tiles of 2^32 −
 /// (straight; premultiplied here as `decode` gives it), each channel within
 /// `tolerance`: the chroma filters' and alpha's rounding.
 fn expectAvif(comptime name: []const u8, comptime ref: []const u8, w: u32, h: u32, tolerance: u32) !void {
+    return expectImage(name ++ ".avif", ref, w, h, tolerance);
+}
+
+fn expectImage(comptime name: []const u8, comptime ref: []const u8, w: u32, h: u32, tolerance: u32) !void {
     const gpa = testing.allocator;
-    const img = try decode(gpa, @embedFile("testdata/heif/" ++ name ++ ".avif"), .{});
+    const img = try decode(gpa, @embedFile("testdata/heif/" ++ name), .{});
     defer img.deinit(gpa);
     try testing.expectEqual(w, img.width);
     try testing.expectEqual(h, img.height);
@@ -1156,6 +1196,21 @@ test "heif (#976): AVIF images decode to ffmpeg's within its chroma filter's rou
     try expectAvif("mono", "mono", 40, 24, 2);
     try expectAvif("alpha_av1", "alpha_av1", 64, 48, 2);
     try expectAvif("grid_av1", "grid_av1", 64, 48, 2);
+}
+
+test "heif (#977): HEIC images (HEVC items: 4:2:0, a conformance window, 10 bits) decode to ffmpeg's within its chroma filter's rounding" {
+    try expectImage("basic_hevc.heic", "basic_hevc", 80, 56, 2);
+    try expectImage("odd_hevc.heic", "odd_hevc", 70, 46, 2);
+    try expectImage("hbd10_hevc.heic", "hbd10_hevc", 72, 40, 2);
+}
+
+test "heif (#977): an HEVC item of another size than its ispe says, with no hvcC, or past the cap, is refused" {
+    const gpa = testing.allocator;
+    const file = @embedFile("testdata/heif/basic_hevc.heic");
+    var buf: [file.len]u8 = undefined;
+    try testing.expectError(error.Malformed, decode(gpa, retagged(&buf, file, "ispe\x00\x00\x00\x00\x00\x00\x00\x50", "ispe\x00\x00\x00\x00\x00\x00\x00\x51"), .{}));
+    try testing.expectError(error.Malformed, decode(gpa, retagged(&buf, file, "hvcC", "pasp"), .{}));
+    try testing.expectError(error.TooLarge, decode(gpa, file, .{ .max_pixels = 1000 }));
 }
 
 test "heif (#976): an AV1 item of another size than its ispe says, or with no frame, is refused" {
