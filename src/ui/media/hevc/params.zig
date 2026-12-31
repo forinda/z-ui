@@ -348,7 +348,8 @@ pub fn parseSps(rbsp: []const u8, max_pixels: u64) Error!Sps {
     if (s.width == 0 or s.height == 0) return error.Malformed;
     if (@as(u64, s.width) * s.height > max_pixels) return error.TooLarge;
     if (try r.flag()) {
-        for (&s.crop) |*c| c.* = try r.ueMax(s.width) * 2; // SubWidthC, SubHeightC 2
+        // Left and right by the width, top and bottom by the height (review of #1110); SubWidthC, SubHeightC 2.
+        for (&s.crop, 0..) |*c, k| c.* = try r.ueMax(if (k < 2) s.width else s.height) * 2;
         if (@as(u64, s.crop[0]) + s.crop[1] >= s.width or @as(u64, s.crop[2]) + s.crop[3] >= s.height) return error.Malformed;
     }
     const luma_bits = try r.ueMax(8);

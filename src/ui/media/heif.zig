@@ -682,7 +682,7 @@ fn decodeAv1(gpa: std.mem.Allocator, t: Coded, opts: Options, nclx: ?Nclx) Error
 fn decodeHevc(gpa: std.mem.Allocator, t: Coded, opts: Options, nclx: ?Nclx) Error!Image {
     // An item holds its NAL units by length: without hvcC there's neither the sets nor the length.
     if (t.config.len == 0) return error.Malformed;
-    var d = hevc.Decoder.init(gpa, opts.max_pixels);
+    var d = try hevc.Decoder.init(gpa, opts.max_pixels);
     defer d.deinit();
     const Hevc = @TypeOf(d.decode(&.{}, 0));
     const map = struct {

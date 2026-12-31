@@ -171,7 +171,7 @@ const Decoder = union(enum) {
             },
             .hevc => {
                 // Coded sizes are whole minimum coding blocks (up to 64) past the shown ones.
-                var d = hevc.Decoder.init(gpa, (@as(u64, w) + 63) * (@as(u64, h) + 63));
+                var d = try hevc.Decoder.init(gpa, (@as(u64, w) + 63) * (@as(u64, h) + 63));
                 // hvcC: its NAL unit lengths and parameter sets, as avcC's.
                 if (config.len > 0) d.configure(config) catch {};
                 return .{ .hevc = d };
@@ -1688,7 +1688,7 @@ test "#989: an HEVC video in MP4 plays: hvcC's sets, B-frames given in time orde
     defer times.deinit(gpa);
     {
         var lines = std.mem.tokenizeScalar(u8, sums_file, '\n');
-        var d = hevc.Decoder.init(gpa, 1 << 20);
+        var d = try hevc.Decoder.init(gpa, 1 << 20);
         defer d.deinit();
         try d.configure(v.tracks[v.video_track].config);
         for (v.packets, 0..) |pk, i| {
