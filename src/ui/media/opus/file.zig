@@ -330,6 +330,8 @@ fn run(gpa: std.mem.Allocator, packets: anytype, track: anytype, head: Head, end
         const g: f32 = @floatCast(std.math.pow(f64, 10, @as(f64, @floatFromInt(head.gain_q8)) / (20.0 * 256.0)));
         for (out.items) |*v| v.* *= g;
     }
+    // Family 1's channels are in Vorbis's order (RFC 7845 §5.1.1.2); a `Pcm`'s WAVE's (review of #1107).
+    if (head.family == 1) wav.toWaveOrder(out.items, ch, &wav.vorbis_order);
     return .{ .rate = 48000, .channels = head.channels, .samples = try out.toOwnedSlice(gpa) };
 }
 
@@ -373,7 +375,10 @@ fn expectFile(comptime file: []const u8, comptime reference: []const u8, channel
     // The end trimmed to within a packet of what libopus decodes.
     try testing.expect(pcm.samples.len + 960 * channels >= n_ref - pre_skip * channels);
     var max: f32 = 0;
-    for (pcm.samples, 0..) |g, i| {
+    // libopus gives family 1 in Vorbis's order: compared as WAVE's.
+    const order = if (channels < wav.vorbis_order.len) wav.vorbis_order[channels] else &[_]u8{};
+    for (pcm.samples, 0..) |g, idx| {
+        const i = if (order.len == channels) idx - idx % channels + order[idx % channels] else idx;
         const w: f32 = if (silk_only)
             @as(f32, @floatFromInt(std.mem.readInt(i16, bytes[(i + pre_skip * channels) * 2 ..][0..2], .little))) / 32768.0
         else

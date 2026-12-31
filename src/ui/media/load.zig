@@ -30,6 +30,10 @@ const qoi = @import("qoi.zig");
 const wav = @import("wav.zig");
 const opus_file = @import("opus/file.zig");
 const ogg = @import("ogg.zig");
+const flac = @import("flac.zig");
+const vorbis_file = @import("vorbis/file.zig");
+const mp3 = @import("mp3/mp3.zig");
+const aac = @import("aac/aac.zig");
 const video = @import("video.zig");
 const test_video = @import("test_video.zig");
 const mkv = @import("mkv.zig");
@@ -91,8 +95,14 @@ pub const Kind = enum {
     jxl,
     /// #815: a WAV sound (`sound`): what `zui.audio` plays.
     wav,
-    /// #990: Ogg, a sound when it holds Opus (`opus/file.zig`; Vorbis, FLAC and Theora `Unsupported`).
+    /// #990: Ogg, a sound when it holds Opus (`opus/file.zig`) or (#1095) FLAC; Vorbis and Theora `Unsupported`.
     ogg,
+    /// #1095: a native FLAC stream (`fLaC`, after an ID3v2 tag too): a sound.
+    flac,
+    /// #1096: MP3 (MPEG Audio Layer III): a sound.
+    mp3,
+    /// #992: an ADTS stream of AAC: a sound.
+    aac,
     /// #982: zui's test video (`test_video.zig`), sniffed in test builds only: the playback core's stand-in until
     /// the real containers come (#983, #984).
     test_video,
@@ -134,6 +144,9 @@ pub const Kind = enum {
             .jxl => "JPEG XL",
             .wav => "WAV",
             .ogg => "Ogg",
+            .flac => "FLAC",
+            .mp3 => "MP3",
+            .aac => "AAC",
             .test_video => "Test video",
             .webm => "WebM",
             .matroska => "Matroska",
@@ -291,6 +304,7 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (wav.isWav(bytes)) return .wav;
     if (ogg.sniff(bytes)) return .ogg;
+    if (flac.isFlac(bytes)) return .flac;
     if (builtin.is_test and test_video.isTestVideo(bytes)) return .test_video;
     if (mkv.sniff(bytes)) |d| return switch (d) {
         .webm => .webm,
@@ -320,6 +334,10 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     // Reserved 0, type 1 (ICO) or 2 (CUR), at least one image.
     if (bytes.len >= 6 and bytes[0] == 0 and bytes[1] == 0 and (bytes[2] == 1 or bytes[2] == 2) and bytes[3] == 0 and (bytes[4] | bytes[5]) != 0) return .ico;
     if (svgRoot(bytes)) return .svg;
+    // MP3 has no signature but its frames' sync: an ID3v2 tag, or a frame header and three more of its stream.
+    if (mp3.isMp3(bytes)) return .mp3;
+    // ADTS neither: a header and the next frame's of the same stream (layer 0: never an MP3 frame).
+    if (aac.isAdts(bytes)) return .aac;
     // By name only after every signature: a TGA's header is loose.
     if (std.ascii.endsWithIgnoreCase(name, ".tga") and tga.headerOk(bytes)) return .tga;
     // Last: the loosest match (readers allow junk before the header).
@@ -410,14 +428,17 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .heif, .avif => .{ .image = try heif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .jxl => .{ .image = try jxl.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .test_video => .{ .video = try video.Video.open(gpa, bytes, .{ .max_pixels = opts.max_pixels, .borrow = opts.borrow }) },
-        // A video, else (#990) a sound when it holds Opus and no video track.
+        // A video, else (#990) a sound when it holds Opus or (#1095) FLAC and no video track.
         .webm, .matroska, .mp4, .quicktime => if (video.Video.open(gpa, bytes, .{ .max_pixels = opts.max_pixels, .borrow = opts.borrow })) |v|
             .{ .video = v }
         else |err| switch (err) {
-            error.Unsupported => .{ .sound = try opus_file.decode(gpa, bytes, .{}) },
+            error.Unsupported => .{ .sound = try containerSound(gpa, bytes) },
             else => |e| return e,
         },
-        .ogg => .{ .sound = try opus_file.decode(gpa, bytes, .{}) },
+        .ogg => .{ .sound = try containerSound(gpa, bytes) },
+        .flac => .{ .sound = try flac.decode(gpa, bytes, .{}) },
+        .mp3 => .{ .sound = try mp3.decode(gpa, bytes, .{}) },
+        .aac => .{ .sound = try aac.decode(gpa, bytes, .{}) },
         .wav => .{ .sound = wav.decode(gpa, bytes, .{}) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.TooLarge,
@@ -840,6 +861,58 @@ fn contains(list: []const []const u8, item: []const u8) bool {
     return false;
 }
 
+/// A container's sound: its Opus, else (#1095) its FLAC, else (#991) its Vorbis, else (#992) its AAC.
+fn containerSound(gpa: std.mem.Allocator, bytes: []const u8) !wav.Pcm {
+    return opus_file.decode(gpa, bytes, .{}) catch |e| switch (e) {
+        error.Unsupported => flac.decodeContainer(gpa, bytes, .{}) catch |f| switch (f) {
+            error.Unsupported => vorbis_file.decode(gpa, bytes, .{}) catch |v| switch (v) {
+                error.Unsupported => aac.decode(gpa, bytes, .{}),
+                else => v,
+            },
+            else => f,
+        },
+        else => e,
+    };
+}
+
+test "#992: ADTS, MP4 and Matroska AAC load as sounds" {
+    try testing.expectEqual(Kind.aac, sniff(@embedFile("testdata/aac/stereo.aac")).?);
+    inline for (.{ "stereo.aac", "stereo.m4a", "stereo.mka" }) |name| {
+        var m = try load(testing.allocator, @embedFile("testdata/aac/" ++ name), .{});
+        defer m.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 44100), m.value.sound.rate);
+        try testing.expectEqual(@as(u8, 2), m.value.sound.channels);
+    }
+}
+
+test "#991: Ogg and WebM Vorbis load as sounds" {
+    inline for (.{ "stereo.ogg", "stereo.webm" }) |name| {
+        var m = try load(testing.allocator, @embedFile("testdata/vorbis/" ++ name), .{});
+        defer m.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 44100), m.value.sound.rate);
+        try testing.expectEqual(@as(u8, 2), m.value.sound.channels);
+    }
+}
+
+test "#1096: MP3 loads as a sound; Layer II isn't one" {
+    try testing.expectEqual(Kind.mp3, sniff(@embedFile("testdata/mp3/vbr.mp3")).?);
+    var m = try load(testing.allocator, @embedFile("testdata/mp3/vbr.mp3"), .{});
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 44100), m.value.sound.rate);
+    try testing.expectEqual(@as(usize, 13230), m.value.sound.frames());
+    try testing.expect(sniff(@embedFile("testdata/mp3/layer2.mp3")) == null);
+}
+
+test "#1095: FLAC, and FLAC in Ogg, Matroska and MP4, load as sounds" {
+    try testing.expectEqual(Kind.flac, sniff(@embedFile("testdata/flac/st_auto.flac")).?);
+    inline for (.{ "st_auto.flac", "st_auto.oga", "st_auto.mka", "st_auto.mp4" }) |name| {
+        var m = try load(testing.allocator, @embedFile("testdata/flac/" ++ name), .{});
+        defer m.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 44100), m.value.sound.rate);
+        try testing.expectEqual(@as(usize, 13230), m.value.sound.frames());
+    }
+}
+
 test "#990: Ogg Opus, and WebM, Matroska and MP4 holding only Opus, load as sounds; a video stays a video" {
     try testing.expectEqual(Kind.ogg, sniff(@embedFile("testdata/opus/silk_st.opus")).?);
     inline for (.{ "silk_st.opus", "file_st.webm", "file_st.mka", "file_st.mp4", "file_51.opus" }) |name| {
@@ -851,8 +924,8 @@ test "#990: Ogg Opus, and WebM, Matroska and MP4 holding only Opus, load as soun
     var v = try load(testing.allocator, @embedFile("testdata/mkv/vp8_opus.webm"), .{});
     defer v.deinit(testing.allocator);
     try testing.expect(v.value == .video);
-    // Ogg without Opus: not a sound zui decodes.
-    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/ogg/vorbis.ogg"), .{}));
+    // An Ogg file holding a video (Theora): not a sound.
+    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/ogg/theora_vorbis.ogg"), .{}));
 }
 
 test "#815: a WAV loads as a sound, its samples kept; its size none" {

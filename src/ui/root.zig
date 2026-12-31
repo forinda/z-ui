@@ -316,6 +316,12 @@ pub const media = struct {
     pub const subtitles = @import("media/subtitles.zig");
     /// #990: the Ogg container: its streams' packets, Opus, Vorbis, FLAC and Theora headers.
     pub const ogg = @import("media/ogg.zig");
+    /// #1095: FLAC decoded to samples (`decode`, `decodeContainer`, `seekOffset`).
+    pub const flac = @import("media/flac.zig");
+    /// #1096: MP3 decoded to samples (`decode`, `probe`, `seekOffset`; `layer3`: the frame decoder).
+    pub const mp3 = @import("media/mp3/mp3.zig");
+    pub const vorbis = @import("media/vorbis/vorbis.zig");
+    pub const aac = @import("media/aac/aac.zig");
     /// #990: Opus: packets (`opus.Decoder`), files as sounds (`opus.file.decode`), framing (`opus.packet`).
     pub const opus = struct {
         pub const Decoder = @import("media/opus/opus.zig").Decoder;
@@ -639,6 +645,11 @@ test {
     _ = @import("media/bmp.zig");
     _ = @import("media/qoi.zig");
     _ = @import("media/wav.zig");
+    _ = @import("media/flac.zig");
+    _ = @import("media/mp3/mp3.zig");
+    _ = @import("media/vorbis/vorbis.zig");
+    _ = @import("media/vorbis/file.zig");
+    _ = @import("media/aac/aac.zig");
     _ = @import("media/hdr.zig");
     _ = @import("media/dds.zig");
     _ = @import("media/psd.zig");
