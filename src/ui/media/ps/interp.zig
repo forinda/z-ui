@@ -3660,7 +3660,11 @@ pub const Interp = struct {
                 // Review of #1112: text alone (a search) makes no outline; charpath's path still needs one.
                 if (!measure and (how.charpath or !it.limits.out.text_only)) {
                     var segs: std.ArrayList(Segment) = .empty;
-                    try f.font.outline(it.a, g, &segs);
+                    // Review of #1112: charpath's outline is the VM's, let go once in the path; a drawn one the page's.
+                    const holder = if (how.charpath) it.vm else it.a;
+                    defer if (how.charpath) segs.deinit(it.vm);
+                    try f.font.outline(holder, g, &segs);
+                    if (how.charpath) try it.charge(segs.items.len * @sizeOf(Segment));
                     const glyph = (Transform{ .a = 1 / f.unit, .d = 1 / f.unit }).then(fm).then(lin).then(.translation(cp.x, cp.y));
                     if (how.charpath) {
                         for (segs.items) |sg| try it.addSeg(mapSeg(sg, glyph));
@@ -4416,4 +4420,15 @@ test "review of #1112: a path put again and again holds no more than the page's 
     var it = try Interp.init(arena.allocator(), arena.allocator(), &out, "0 0 moveto 10000 { 1 1 lineto } repeat { clip initclip } loop", .{});
     try it.runProgram();
     try testing.expect(it.segments <= it.limits.out.max_segments * 4 + 10001);
+}
+
+test "review of #1112: charpath in a loop keeps nothing on the page" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var out: content.Output = .{};
+    var it = try Interp.init(arena.allocator(), arena.allocator(), &out, "/Helvetica findfont 10 scalefont setfont { 0 0 moveto (AAAAAAAA) true charpath newpath } loop", .{ .max_ops = 1 << 18 });
+    try it.runProgram();
+    try testing.expectEqual(@as(usize, 0), out.items.items.len);
+    // Its outlines charged: the VM budget, or the operations, ends the loop.
+    try testing.expect(it.used > it.limits.max_vm or it.ops > it.limits.max_ops);
 }
