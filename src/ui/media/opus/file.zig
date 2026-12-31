@@ -209,6 +209,8 @@ pub const Streams = struct {
 pub const Limits = struct {
     /// The most samples (all channels) a file decodes to: 2^25, about 5 minutes of stereo.
     max_samples: usize = 1 << 25,
+    /// #993: a file holding a video read for its sound too (a video player\'s), not `Unsupported`.
+    with_video: bool = false,
 };
 
 /// Ogg Opus, or WebM, Matroska or MP4 holding an Opus track (the first) and no video, into samples.
@@ -261,7 +263,7 @@ fn decodeMatroska(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Err
         else => error.Malformed,
     };
     defer d.deinit(gpa);
-    for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
+    if (!limits.with_video) for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
     const track = for (d.tracks) |t| {
         if (t.kind == .audio and std.mem.eql(u8, t.codec_id, "A_OPUS") and !t.encoded) break t;
     } else return error.Unsupported;
@@ -283,7 +285,7 @@ fn decodeMp4(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!wa
         else => error.Malformed,
     };
     defer d.deinit(gpa);
-    for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
+    if (!limits.with_video) for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
     const track = for (d.tracks) |t| {
         if (t.kind == .audio and std.mem.eql(u8, &t.format, "Opus")) break t;
     } else return error.Unsupported;

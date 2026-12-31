@@ -87,6 +87,8 @@ fn id3Length(bytes: []const u8) ?usize {
 pub const Limits = struct {
     /// The most samples (all channels) decoded: 2^25, about 6 minutes of stereo at 44.1 kHz.
     max_samples: usize = 1 << 25,
+    /// #993: a file holding a video read for its sound too (a video player\'s), not `Unsupported`.
+    with_video: bool = false,
 };
 
 /// A native FLAC stream decoded whole into samples (-1..1). No frame decoded: `Malformed`.
@@ -525,7 +527,7 @@ pub fn decodeContainer(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits
     if (mkv.sniff(bytes) != null) {
         var d = mkv.parse(gpa, bytes, .{}) catch |e| return mapErr(e);
         defer d.deinit(gpa);
-        for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
+        if (!limits.with_video) for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
         const track = for (d.tracks) |t| {
             if (t.kind == .audio and std.mem.eql(u8, t.codec_id, "A_FLAC") and !t.encoded) break t;
         } else return error.Unsupported;
@@ -537,7 +539,7 @@ pub fn decodeContainer(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits
     if (mp4.sniff(bytes) != null) {
         var d = mp4.parse(gpa, bytes, .{}) catch |e| return mapErr(e);
         defer d.deinit(gpa);
-        for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
+        if (!limits.with_video) for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
         const track = for (d.tracks) |t| {
             if (t.kind == .audio and std.mem.eql(u8, &t.format, "fLaC")) break t;
         } else return error.Unsupported;

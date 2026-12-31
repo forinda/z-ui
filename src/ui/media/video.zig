@@ -25,6 +25,8 @@ const mp4 = @import("mp4.zig");
 const subtitles_ = @import("subtitles.zig");
 const vp8 = @import("vp8.zig");
 const vp9 = @import("vp9/vp9.zig");
+const load = @import("load.zig");
+const wav = @import("wav.zig");
 
 const Image = png.Image;
 const Waker = @import("../core/wake.zig");
@@ -185,6 +187,12 @@ const Decoder = union(enum) {
     }
 };
 
+/// #993: a video's sound and where it starts on the player's clock.
+pub const Sound = struct {
+    pcm: wav.Pcm,
+    start_ns: i64,
+};
+
 /// A video: its tracks, its length, its first frame.
 pub const Video = struct {
     gpa: std.mem.Allocator,
@@ -287,6 +295,21 @@ pub const Video = struct {
             try list.append(gpa, .{ .pts_ns = pk.pts_ns -| origin, .duration_ns = pk.duration_ns, .data = pk.data });
         };
         return subtitles_.fromPackets(gpa, list.items, kind, limits);
+    }
+
+    /// #993: the video's sound, its first audio track zui decodes (Opus, FLAC, Vorbis, AAC) decoded whole, and where
+    /// its first sample falls on the player's clock (which starts at the video's first packet); null when it has no
+    /// sound zui decodes. The samples are the caller's to free. ponytail: decoded whole when asked (`max_samples` as
+    /// a sound's), its first sample taken as the container's time 0 (a track that starts later plays early).
+    pub fn sound(v: *const Video, gpa: std.mem.Allocator) error{ OutOfMemory, TooLarge, Malformed }!?Sound {
+        const pcm = load.soundIn(gpa, v.bytes, true) catch |e| return switch (e) {
+            error.Unsupported => null,
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge => error.TooLarge,
+            else => error.Malformed,
+        };
+        const origin = if (v.packetCount() > 0) v.packet(0).pts_ns else 0;
+        return .{ .pcm = pcm, .start_ns = 0 -| origin };
     }
 
     /// The keyframe a seek to `t_ns` starts decoding from: the last at or before it, else the first.
@@ -466,6 +489,25 @@ pub const Clock = struct {
     pub fn seek(c: *Clock, t_ns: i64, wall_ns: i64) void {
         c.base_ns = @max(0, t_ns);
         c.base_wall_ns = wall_ns;
+    }
+
+    /// #993: past this a master clock's time is taken at once (a seek, a stall); within it the clock is drawn
+    /// toward it.
+    pub const max_drift_ns = 250 * std.time.ns_per_ms;
+
+    /// #993: follows a master clock (the sound's heard time at `wall_ns`): drawn an eighth of the way to it each call,
+    /// so frames are held or dropped a little at a time; past `max_drift_ns` (a seek, or a sound's time that jumps or
+    /// lies) taken at once. Nothing while paused.
+    pub fn steer(c: *Clock, t_ns: i64, wall_ns: i64) void {
+        if (!c.playing) return;
+        const want = @max(0, t_ns);
+        c.rebase(wall_ns);
+        const diff = @as(i128, want) - c.base_ns;
+        if (@abs(diff) > max_drift_ns) {
+            c.base_ns = want;
+        } else {
+            c.base_ns = @max(0, c.base_ns + @as(i64, @intCast(@divTrunc(diff, 8))));
+        }
     }
 
     /// A rate held to `min_rate`..`max_rate` (not finite: 1).
@@ -669,6 +711,20 @@ pub const Player = struct {
         p.seekTo(t);
         p.clock.seek(t, wall_ns);
         if (p.state == .failed) p.clock.pause(wall_ns);
+    }
+
+    /// #993: follows a master clock, the sound's heard time `t_ns` at `wall_ns` (`Clock.steer`): drawn toward it a
+    /// little each call, frames held or dropped to keep within one; past `Clock.max_drift_ns` a seek there. Nothing
+    /// while paused, ended or failed.
+    pub fn steer(p: *Player, t_ns: i64, wall_ns: i64) void {
+        p.lock();
+        defer p.unlock();
+        if (!p.clock.playing or p.state != .ready) return;
+        const t = std.math.clamp(t_ns, 0, p.video.duration_ns);
+        if (@abs(@as(i128, t) - p.clock.at(wall_ns)) > Clock.max_drift_ns) {
+            p.seekTo(t);
+            p.clock.seek(t, wall_ns);
+        } else p.clock.steer(t, wall_ns);
     }
 
     fn seekTo(p: *Player, t_ns: i64) void {
@@ -1684,4 +1740,61 @@ test "#995: a Matroska text track's cues through the video; other tracks Unsuppo
         try testing.expectError(error.Unsupported, v.subtitles(gpa, 99, .{}));
         try testing.expectError(error.TooLarge, v.subtitles(gpa, text_track, .{ .max_cues = 1 }));
     }
+}
+
+test "#993: a video's sound: its Opus decoded beside the picture; a video without one none" {
+    inline for (.{ "mkv/vp8_opus.webm", "mp4/vp9_opus.mp4" }) |name| {
+        var v = try Video.open(testing.allocator, @embedFile("testdata/" ++ name), .{});
+        defer v.deinit();
+        const s = (try v.sound(testing.allocator)).?;
+        defer testing.allocator.free(s.pcm.samples);
+        try testing.expectEqual(@as(u32, 48000), s.pcm.rate);
+        try testing.expect(s.pcm.frames() > 0);
+        try testing.expectEqual(@as(i64, 0) -| v.packet(0).pts_ns, s.start_ns);
+    }
+    const bytes = try test_video.encode(testing.allocator, 4, 3, &.{.{ .pts_ms = 0, .keyframe = true, .data = &.{ 1, 2, 3 } }});
+    defer testing.allocator.free(bytes);
+    var v = try Video.open(testing.allocator, bytes, .{});
+    defer v.deinit();
+    try testing.expectEqual(@as(?Sound, null), try v.sound(testing.allocator));
+}
+
+test "#993: a clock steered by a master: drawn an eighth of the way each call, past 250 ms taken at once, paused not" {
+    var c: Clock = .{};
+    c.play(0);
+    const ms_ = std.time.ns_per_ms;
+    c.steer(1080 * ms_, 1000 * ms_); // the master is 80 ms ahead
+    try testing.expectEqual(@as(i64, 1010 * ms_), c.at(1000 * ms_));
+    c.steer(1000 * ms_ - 200 * ms_, 1000 * ms_); // 210 behind: drawn back
+    try testing.expectEqual(@as(i64, 1010 * ms_ - 210 * ms_ / 8), c.at(1000 * ms_));
+    c.steer(5000 * ms_, 1000 * ms_); // a jump: taken
+    try testing.expectEqual(@as(i64, 5000 * ms_), c.at(1000 * ms_));
+    c.steer(-7, 1000 * ms_); // never before 0
+    try testing.expectEqual(@as(i64, 0), c.at(1000 * ms_));
+    c.pause(1000 * ms_);
+    c.steer(3000 * ms_, 1000 * ms_);
+    try testing.expectEqual(@as(i64, 0), c.at(2000 * ms_));
+    var h: Clock = .{};
+    h.play(0);
+    h.steer(std.math.maxInt(i64), std.math.minInt(i64)); // hostile: no overflow
+}
+
+test "#993: a player steered by the sound: drawn toward it, a jump a seek; paused or ended nothing" {
+    const bytes = try testVideo(testing.allocator, 100, 10); // 4 s
+    defer testing.allocator.free(bytes);
+    var v = try Video.open(testing.allocator, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(testing.allocator, &v, .{});
+    defer p.deinit();
+    const ms_ = std.time.ns_per_ms;
+    p.play(0);
+    _ = p.update(0);
+    p.steer(80 * ms_, 0);
+    try testing.expectEqual(@as(i64, 10 * ms_), p.clock.at(0));
+    p.steer(2000 * ms_, 0); // the sound far on: a seek there
+    try testing.expectEqual(@as(i64, 2000 * ms_), p.clock.at(0));
+    try testing.expectEqual(@as(u8, 50), red(p.update(0).image));
+    p.pause(0);
+    p.steer(3000 * ms_, 0);
+    try testing.expectEqual(@as(i64, 2000 * ms_), p.clock.at(0));
 }
