@@ -248,7 +248,7 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         if (end - x >= ch) {
             var at: f32 = @floatCast(@as(f64, @floatFromInt(now)) / std.time.ns_per_s);
             const total: f32 = @floatCast(@as(f64, @floatFromInt(length)) / std.time.ns_per_s);
-            if (try slider.slider(f, src, .{ .x = x, .y = bar.y, .w = end - x, .h = ch }, "Seek", &at, 0, total, .{ .key = 4, .step = 5 })) {
+            if (try slider.slider(f, src, .{ .x = x, .y = bar.y, .w = end - x, .h = ch }, "Seek", &at, 0, total, .{ .key = 4, .step = 5, .value_text = seekText })) {
                 seekTo(view, @intFromFloat(@as(f64, at) * std.time.ns_per_s), wall);
                 f.redraw = true;
             }
@@ -268,6 +268,12 @@ fn turnInto(pic: Rect, turn: u16) ?path.Transform {
         270 => .{ .a = 0, .b = pic.h, .c = -pic.w, .d = 0, .e = pic.x + pic.w, .f = pic.y },
         else => null,
     };
+}
+
+/// #1094: the seek bar's value said as a time.
+fn seekText(arena: std.mem.Allocator, seconds: f32) error{OutOfMemory}![]const u8 {
+    const ns = @as(f64, seconds) * std.time.ns_per_s;
+    return std.fmt.allocPrint(arena, "{f}", .{preview.Length{ .ns = if (std.math.isFinite(ns)) @intFromFloat(std.math.clamp(ns, 0, 4e18)) else 0 }});
 }
 
 fn contains(r: Rect, x: f32, y: f32) bool {
@@ -479,6 +485,7 @@ test "#994: the controls show while paused, go once a playing video is left alon
     _ = try s.frame(0, .{});
     try testing.expect(has(&s, "Play") and has(&s, "Seek") and has(&s, "Fullscreen"));
     try testing.expect(!has(&s, "Captions")); // no tracks
+    for (s.nodes) |n| if (std.mem.eql(u8, n.label, "Seek")) try testing.expectEqualStrings("0:00", n.value); // #1094
     s.view.started = true;
     s.view.player.play(0);
     s.t.ui.addEvent(.{ .pointer_leave = {} });
