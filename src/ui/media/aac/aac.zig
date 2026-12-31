@@ -11,7 +11,8 @@
 //!
 //! Files: ADTS streams (`.aac`), MP4 and QuickTime `mp4a` (its `esds`' AudioSpecificConfig; the priming the edit
 //! list says dropped, the end at the movie's duration), WebM and Matroska `A_AAC` (CodecPrivate the
-//! AudioSpecificConfig). Channels in the stream's order (5.1: C, L, R, Ls, Rs, LFE).
+//! AudioSpecificConfig). `Decoder` gives channels in the stream's order (5.1: C, L, R, Ls, Rs, LFE), `decode`'s
+//! `Pcm` WAVE's (`wav.toWaveOrder`).
 //!
 //! Specification: ISO/IEC 14496-3:2019 §4 (not free); the tables are the standard's, taken from 3GPP TS 26.410's
 //! reference decoder (`tools/aac/gen_tables.py`). Licensing: AAC's core patents have largely expired, but pools
@@ -310,6 +311,12 @@ pub const Decoder = struct {
 
     /// One raw data block (§4.4.2.1) decoded into `out`: 1024 frames, channels interleaved, -1..1.
     pub fn decode(d: *Decoder, block: []const u8, out: []f32) Error!void {
+        _ = try d.decodeLen(block, out);
+    }
+
+    /// `decode`, and the bytes the block took (it ends at ID_END, byte aligned): where an ADTS frame's next
+    /// block starts.
+    pub fn decodeLen(d: *Decoder, block: []const u8, out: []f32) Error!usize {
         const nch = d.channels();
         std.debug.assert(out.len >= 1024 * nch);
         var r: Bits = .{ .b = block };
@@ -356,6 +363,7 @@ pub const Decoder = struct {
             d.filterbank(c);
             for (0..1024) |i| out[i * nch + c] = clean(d.time[i] / 32768.0);
         }
+        return (r.at + 7) / 8;
     }
 
     pub fn channels(d: *const Decoder) usize {
@@ -401,8 +409,9 @@ pub const Decoder = struct {
                 while (true) {
                     const inc = r.read(sect_bits);
                     len += inc;
+                    // Past the bands left, refused at once: a run of escapes is never read whole (review of #1107).
+                    if (k + len > ics.max_sfb or r.over) return error.Malformed;
                     if (inc != esc) break;
-                    if (r.over) return error.Malformed;
                 }
                 if (len == 0 or k + len > ics.max_sfb) return error.Malformed;
                 @memset(c.cb[g][k..][0..len], cb);
@@ -894,25 +903,36 @@ fn decodeAdts(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!w
         const len = @min(h.len, bytes.len - at);
         const frame = bytes[at..][0..len];
         at += len;
-        // Several blocks in one frame carry CRCs between them when protected; read as one (the common form).
-        if (h.blocks != 0) continue;
-        try decodeInto(gpa, d, frame[@min(h.header, frame.len)..], &out, nch, limits);
+        // Several blocks (§1.A.3.2.1): one after another; protected, the header lists their places and a CRC
+        // follows each. A block that doesn't decode leaves its frame's later ones silence too, so the length stays.
+        const protected = h.header == 9;
+        var pos: usize = if (protected and h.blocks != 0) 7 + 2 * @as(usize, h.blocks) + 2 else h.header;
+        var ok = true;
+        for (0..@as(usize, h.blocks) + 1) |_| {
+            const block = if (ok) frame[@min(pos, frame.len)..] else "";
+            const used = try decodeInto(gpa, d, block, &out, nch, limits);
+            if (used) |u| pos += u + @as(usize, if (protected and h.blocks != 0) 2 else 0) else ok = false;
+        }
     }
+    wav.toWaveOrder(out.items, nch, &wav.aac_order);
     return .{ .rate = first.config.rate, .channels = @intCast(nch), .samples = try out.toOwnedSlice(gpa) };
 }
 
-/// A raw data block appended: silence when it doesn't decode (the overlap then starts again).
-fn decodeInto(gpa: std.mem.Allocator, d: *Decoder, block: []const u8, out: *std.ArrayList(f32), nch: usize, limits: Limits) Error!void {
+/// A raw data block appended: silence when it doesn't decode (the overlap then starts again, null returned);
+/// else the bytes it took.
+fn decodeInto(gpa: std.mem.Allocator, d: *Decoder, block: []const u8, out: *std.ArrayList(f32), nch: usize, limits: Limits) Error!?usize {
     if (out.items.len + 1024 * nch > limits.max_samples) return error.TooLarge;
     const dst = try out.addManyAsSlice(gpa, 1024 * nch);
-    d.decode(block, dst) catch |e| switch (e) {
+    const used = d.decodeLen(block, dst) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => {
+        else => blk: {
             @memset(dst, 0);
             d.reset();
+            break :blk null;
         },
     };
     for (dst) |*x| x.* = std.math.clamp(x.*, -1, 1);
+    return used;
 }
 
 fn run(gpa: std.mem.Allocator, config: Config, packets: anytype, track: u64, skip: u64, end: ?u64, limits: Limits) Error!wav.Pcm {
@@ -923,8 +943,9 @@ fn run(gpa: std.mem.Allocator, config: Config, packets: anytype, track: u64, ski
     errdefer out.deinit(gpa);
     for (packets) |p| {
         if (p.track != track) continue;
-        try decodeInto(gpa, d, p.data, &out, nch, limits);
+        _ = try decodeInto(gpa, d, p.data, &out, nch, limits);
     }
+    wav.toWaveOrder(out.items, nch, &wav.aac_order);
     var frames = out.items.len / nch;
     if (end) |e| frames = @min(frames, std.math.cast(usize, e +| skip) orelse frames);
     const from: usize = @intCast(@min(skip, frames));
@@ -949,6 +970,8 @@ fn compare(comptime name: []const u8, comptime raw: []const u8, max_err: f32) !w
     defer testing.allocator.free(ref);
     @memcpy(std.mem.sliceAsBytes(ref), bytes[0 .. ref.len * 4]);
     const ch: usize = pcm.channels;
+    // The references are in the stream's order (make_fixtures.sh's channelmap), the decode in WAVE's.
+    wav.toWaveOrder(ref, ch, &wav.aac_order);
     const frames = pcm.frames();
     const ref_frames = ref.len / ch;
     var best: f64 = std.math.inf(f64);
@@ -989,6 +1012,44 @@ test "#992: ADTS AAC-LC decoded as ffmpeg decodes it" {
         var p = try compare(f[0], f[1], 1e-4);
         p.deinit(testing.allocator);
     }
+}
+
+/// Test-only: an ADTS header like `like`'s (protection absent) for a frame of `len` bytes holding `blocks` + 1
+/// raw data blocks.
+fn adtsWith(like: []const u8, len: usize, blocks: u2) [7]u8 {
+    var h = like[0..7].*;
+    h[1] |= 1;
+    h[3] = (h[3] & 0xfc) | @as(u8, @intCast(len >> 11));
+    h[4] = @intCast((len >> 3) & 0xff);
+    h[5] = @as(u8, @intCast((len & 7) << 5)) | (h[5] & 0x1f);
+    h[6] = (h[6] & 0xfc) | blocks;
+    return h;
+}
+
+test "review of #1107: an ADTS frame of several raw data blocks decodes each, as frames of one block would" {
+    const gpa = testing.allocator;
+    const bytes = @embedFile("../testdata/aac/stereo.aac");
+    var frames: [3][]const u8 = undefined;
+    var at: usize = 0;
+    for (&frames) |*f| {
+        const h = adtsHeader(bytes[at..]).?;
+        try testing.expectEqual(@as(usize, 7), h.header);
+        f.* = bytes[at..][0..h.len];
+        at += h.len;
+    }
+    const b1 = frames[1][7..];
+    const b2 = frames[2][7..];
+    const len = 7 + b1.len + b2.len;
+    const merged = try std.mem.concat(gpa, u8, &.{ frames[0], &adtsWith(frames[1], len, 1), b1, b2 });
+    defer gpa.free(merged);
+    const plain = try std.mem.concat(gpa, u8, &.{ frames[0], frames[1], frames[2] });
+    defer gpa.free(plain);
+    var a = try decode(gpa, merged, .{});
+    defer a.deinit(gpa);
+    var b = try decode(gpa, plain, .{});
+    defer b.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3 * 1024), a.frames());
+    try testing.expectEqualSlices(f32, b.samples, a.samples);
 }
 
 test "#992: MP4 AAC: its priming dropped, ended at the movie's duration; Matroska's from CodecPrivate" {

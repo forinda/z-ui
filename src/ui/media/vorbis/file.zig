@@ -123,6 +123,8 @@ fn run(gpa: std.mem.Allocator, dec: *vorbis.Decoder, packets: anytype, track: u6
     const samples = out.items[skip * ch .. frames * ch];
     std.mem.copyForwards(f32, out.items[0..samples.len], samples);
     out.shrinkRetainingCapacity(samples.len);
+    // Vorbis's order (§4.3.9) to WAVE's, ffmpeg's too (review of #1107).
+    wav.toWaveOrder(out.items, ch, &wav.vorbis_order);
     return .{ .rate = dec.rate, .channels = dec.channels, .samples = try out.toOwnedSlice(gpa) };
 }
 
@@ -131,8 +133,6 @@ const testing = std.testing;
 /// Our decode against ffmpeg's: ffmpeg trims a one-page stream's ends its own way, so its decode is lined up with
 /// ours by the offset that fits best, then compared over what both hold.
 fn compare(comptime name: []const u8, comptime raw: []const u8, frames: ?usize) !void {
-    // ffmpeg writes 5.1 as L R C LFE RL RR; Vorbis (§4.3.9) as L C R RL RR LFE.
-    const order: []const usize = if (std.mem.startsWith(u8, name, "surround")) &.{ 0, 2, 1, 4, 5, 3 } else &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
     var pcm = try decode(testing.allocator, @embedFile("../testdata/vorbis/" ++ name), .{});
     defer pcm.deinit(testing.allocator);
     if (frames) |n| try testing.expectEqual(n, pcm.frames());
@@ -152,7 +152,7 @@ fn compare(comptime name: []const u8, comptime raw: []const u8, frames: ?usize) 
         while (f < pcm.frames()) : (f += 97) {
             const r = @as(isize, @intCast(f)) + shift;
             if (r < 0 or r >= ref_frames) continue;
-            for (0..ch) |c| err += @abs(pcm.samples[f * ch + c] - ref[@as(usize, @intCast(r)) * ch + order[c]]);
+            for (0..ch) |c| err += @abs(pcm.samples[f * ch + c] - ref[@as(usize, @intCast(r)) * ch + c]);
             count += 1;
         }
         if (count > pcm.frames() / 200 and err / @as(f64, @floatFromInt(count)) < best) {
@@ -167,7 +167,7 @@ fn compare(comptime name: []const u8, comptime raw: []const u8, frames: ?usize) 
         const r = @as(isize, @intCast(f)) + best_shift;
         if (r < 0 or r >= ref_frames) continue;
         for (0..ch) |c| {
-            const e = @abs(pcm.samples[f * ch + c] - ref[@as(usize, @intCast(r)) * ch + order[c]]);
+            const e = @abs(pcm.samples[f * ch + c] - ref[@as(usize, @intCast(r)) * ch + c]);
             max = @max(max, e);
             sq += e * e;
             count += 1;

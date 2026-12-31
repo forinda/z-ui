@@ -516,6 +516,8 @@ pub const Player = struct {
     seeking: ?i64 = null,
     /// Whether that seek has decoded a picture yet.
     seek_got: bool = false,
+    /// Review of #1107: a seek the task finished, its time, for the next `update` to put the clock at.
+    seek_done: ?i64 = null,
     /// Moved by every seek and jump: a packet decoded for an older one is thrown away.
     gen: u64 = 0,
     /// The decoder starts over before its next packet (a seek, a jump): done by whoever decodes.
@@ -681,6 +683,7 @@ pub const Player = struct {
         const v = p.video;
         p.next = v.keyframeBefore(v.packet(0).pts_ns +| t_ns);
         p.seeking = t_ns;
+        p.seek_done = null;
         p.seek_got = false;
         if (p.sync == null) {
             var budget = p.opts.max_decodes;
@@ -777,8 +780,13 @@ pub const Player = struct {
             sy.lock();
             var budget: u32 = std.math.maxInt(u32);
             // A player going stops it now, not once its queue is full.
+            const seeking_before = p.seeking;
             const job = if (sy.stopping) null else p.plan(&budget);
+            if (seeking_before != null and p.seeking == null) p.seek_done = seeking_before;
             if (job == null) {
+                // Review of #1107: what `update` must see though no picture landed asks a frame too: a seek
+                // `plan` finished, a failure, the last packet.
+                if (p.seek_done != null or p.failing or p.state == .failed or p.next >= p.video.packetCount()) landed = true;
                 // Read before the unlock: from then on the player may reap, switch or free `sy`.
                 const waker = sy.waker;
                 sy.running = false;
@@ -790,9 +798,11 @@ pub const Player = struct {
             const pic = p.decodeJob(job.?);
             sy.lock();
             const was = p.ahead;
-            const seeking = p.seeking != null;
+            const seeking_was = p.seeking;
+            const seeking = seeking_was != null;
             p.commit(job.?, pic);
-            const news = p.ahead != was or (seeking and p.seeking == null) or p.state == .failed;
+            if (seeking and p.seeking == null) p.seek_done = seeking_was;
+            const news = p.ahead != was or (seeking and p.seeking == null) or p.state == .failed or p.failing;
             sy.unlock();
             if (news) {
                 landed = true;
@@ -854,16 +864,25 @@ pub const Player = struct {
         const v = p.video;
         const first = v.packet(0).pts_ns;
         var budget = p.opts.max_decodes;
-        const off = if (p.sync) |sy| p.kick(sy) else false;
+        var off = if (p.sync) |sy| p.kick(sy) else false;
         // Review of #1083: a seek still decoding goes on (within the budget here), the clock held at its time, a
-        // frame asked at once till it's done (with a task, its waker's).
-        if (p.seeking) |t| {
-            if (!off) p.work(&budget);
+        // frame asked at once till it's done (with a task, its waker's). Review of #1107: one the task finished
+        // since puts the clock there now, not where it ran on to meanwhile.
+        if (p.seeking orelse p.seek_done) |t| {
+            if (!off and p.seeking != null) p.work(&budget);
             p.clock.seek(t, wall_ns);
             if (p.state == .failed) p.clock.pause(wall_ns);
             if (p.seeking != null) return .{ .image = &p.shown, .next_wall_ns = if (off) null else wall_ns };
+            p.seek_done = null;
         }
         const now = p.clock.at(wall_ns);
+        // Review of #1107: a picture already decoded and due is shown before a catch-up drops the queue.
+        var took = false;
+        {
+            const was = p.ahead;
+            p.take(now, false);
+            took = p.ahead != was;
+        }
         // Review of #1083: behind all that's queued, a keyframe at or before now past the next packet starts it
         // again from there, the packets between never decoded.
         const queued_end = if (p.ahead > 0) p.pts[(p.head + p.ahead - 1) % p.slots.len] else p.shown_pts;
@@ -877,11 +896,12 @@ pub const Player = struct {
                 p.next = k;
             }
         }
-        var took = false;
         if (off) {
-            p.take(now, false);
-            if (p.sync) |sy| _ = p.kick(sy);
-        } else {
+            p.take(now, took);
+            // Review of #1107: a task that can't start now decodes here, this very call.
+            if (p.sync) |sy| off = p.kick(sy);
+        }
+        if (!off) {
             // Frames due taken, the queue filled again while the ones it held were all due (a stall), within the
             // budget.
             while (true) {
@@ -1140,6 +1160,48 @@ test "#982: the task: a seek while it decodes throws its packet away; a player l
         p.deinit();
     }
     try testing.expect(!w.busy());
+}
+
+test "review of #1107: a seek the task finished puts the clock at its time, not where it ran on to" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 40, 8);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(gpa, &v, .{ .max_frames = 3 });
+    defer p.deinit();
+    p.play(0);
+    _ = p.update(0);
+    // As the task leaves it: the seek's picture queued, its time kept for `update`; the clock ran on meanwhile.
+    p.seek_done = 400 * ms;
+    _ = p.update(900 * ms);
+    try testing.expectEqual(@as(?i64, null), p.seek_done);
+    try testing.expectEqual(@as(i64, 400 * ms), p.clock.at(900 * ms));
+    // A failed one pauses it there.
+    p.state = .failed;
+    p.seek_done = 200 * ms;
+    _ = p.update(1000 * ms);
+    try testing.expectEqual(@as(i64, 200 * ms), p.clock.at(5000 * ms));
+}
+
+test "review of #1107: a task whose seek fills the only slot asks a frame, and the seek's picture is shown" {
+    const gpa = testing.allocator;
+    const bytes = try testVideo(gpa, 40, 8);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var w: Waker = .init();
+    defer w.deinit();
+    var p = try Player.init(gpa, &v, .{ .max_frames = 1 });
+    defer p.deinit();
+    p.useIo(testing.io, &w);
+    p.pause(0);
+    _ = settled(&p, &w, 0);
+    p.seek(20 * 40 * ms, 0);
+    _ = p.update(0);
+    w.settle(testing.io);
+    try testing.expect(w.take());
+    try testing.expectEqual(@as(u8, 20), red(settled(&p, &w, 0).image));
 }
 
 test "#982: a packet decoded for an older seek is thrown away, the next packet the new seek's" {
