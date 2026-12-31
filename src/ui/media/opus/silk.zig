@@ -518,7 +518,7 @@ const Indices = struct {
     seed: i8 = 0,
 };
 
-const Control = struct {
+const Params = struct {
     pitch_l: [max_nb_subfr]i32 = @splat(0),
     gains_q16: [max_nb_subfr]i32 = @splat(0),
     pred_coef_q12: [2][max_lpc_order]i16 = @splat(@splat(0)),
@@ -582,6 +582,8 @@ const Channel = struct {
     loss_cnt: u32 = 0,
     prev_signal_type: SignalType = .inactive,
     plc: Plc = .{},
+    api_hz: u32 = 0,
+    resampler: Resampler = .{},
 
     fn init() Channel {
         var c: Channel = .{};
@@ -590,9 +592,13 @@ const Channel = struct {
         return c;
     }
 
-    fn setFs(c: *Channel, fs_khz: u32) void {
+    fn setFs(c: *Channel, fs_khz: u32, api_hz: u32) void {
         c.subfr_length = sub_frame_ms * fs_khz;
         const frame_length = c.nb_subfr * c.subfr_length;
+        if (c.fs_khz != fs_khz or c.api_hz != api_hz) {
+            c.resampler = Resampler.init(fs_khz, api_hz);
+            c.api_hz = api_hz;
+        }
         if (c.fs_khz != fs_khz or frame_length != c.frame_length) {
             c.pitch_contour_icdf = if (fs_khz == 8)
                 (if (c.nb_subfr == max_nb_subfr) &t.pitch_contour_NB_iCDF else &t.pitch_contour_10_ms_NB_iCDF)
@@ -680,7 +686,7 @@ const Channel = struct {
         ind.seed = @intCast(rd.icdf(&t.uniform4_iCDF, 8));
     }
 
-    fn decodeParameters(c: *Channel, ctrl: *Control, cond: Cond) void {
+    fn decodeParameters(c: *Channel, ctrl: *Params, cond: Cond) void {
         // Gains (§4.2.7.4).
         var prev = c.last_gain_index;
         for (0..c.nb_subfr) |k| {
@@ -751,7 +757,7 @@ const Channel = struct {
     }
 
     /// §4.2.7.8: the excitation, long- and short-term synthesis, into `xq`.
-    fn decodeCore(c: *Channel, ctrl: *Control, xq: []i16, pulses: []const i32) void {
+    fn decodeCore(c: *Channel, ctrl: *Params, xq: []i16, pulses: []const i32) void {
         const offset_q10: i32 = t.Quantization_Offsets_Q10[@backingInt(c.indices.signal_type) >> 1][c.indices.quant_offset];
         const nlsf_interpolation = c.indices.nlsf_interp_q2 < 4;
         var seed: i32 = c.indices.seed;
@@ -841,7 +847,7 @@ const Channel = struct {
         c.plc.nb_subfr = 2;
     }
 
-    fn plcUpdate(c: *Channel, ctrl: *const Control) void {
+    fn plcUpdate(c: *Channel, ctrl: *const Params) void {
         var plc = &c.plc;
         c.prev_signal_type = c.indices.signal_type;
         var ltp_gain_q14: i32 = 0;
@@ -878,7 +884,7 @@ const Channel = struct {
     }
 
     /// §4.4: a lost frame, from what came before.
-    fn plcConceal(c: *Channel, ctrl: *Control, frame: []i16) void {
+    fn plcConceal(c: *Channel, ctrl: *Params, frame: []i16) void {
         var plc = &c.plc;
         const prev_gain_q10 = [2]i32{ plc.prev_gain_q16[0] >> 6, plc.prev_gain_q16[1] >> 6 };
         if (c.first_frame_after_reset) @memset(&plc.prev_lpc_q12, 0);
@@ -1005,7 +1011,7 @@ const Channel = struct {
     }
 
     /// §4.2.7.9's comfort noise: kept up to date on inactive frames, added on lost ones.
-    fn comfortNoise(c: *Channel, ctrl: *const Control, frame: []i16) void {
+    fn comfortNoise(c: *Channel, ctrl: *const Params, frame: []i16) void {
         var s = &c.cng;
         if (c.fs_khz != s.fs_khz) {
             c.cngReset();
@@ -1053,7 +1059,7 @@ const Channel = struct {
 
     /// `silk_decode_frame`: one 10 or 20 ms frame into `out`, its length returned.
     fn decodeFrame(c: *Channel, rd: *range.Decoder, out: []i16, lost: bool, cond: Cond) usize {
-        var ctrl: Control = .{};
+        var ctrl: Params = .{};
         var l = c.frame_length;
         if (!lost) {
             c.decodeIndices(rd, c.frames_decoded, false, cond);
@@ -1223,26 +1229,48 @@ fn stereoMsToLr(st: *Stereo, x1: []i16, x2: []i16, pred: [2]i32, fs_khz: u32, fr
 /// A packet's SILK frame lengths (§4.2.2): the duration of an Opus frame in milliseconds.
 pub const FrameMs = enum(u8) { ms10 = 10, ms20 = 20, ms40 = 40, ms60 = 60 };
 
+/// What an Opus frame says of its SILK frames, and what the caller wants out (`silk_DecControlStruct`).
+pub const Control = struct {
+    ms: FrameMs,
+    /// The rate SILK codes at: 8, 12 or 16 kHz.
+    fs_khz: u32,
+    /// Channels coded (1, 2) and channels out (1, 2).
+    channels: usize,
+    api_channels: usize,
+    /// The rate out: SILK's own (no resampling, the reference's copy, a few samples late) or 24 or 48 kHz.
+    api_hz: u32,
+};
+
+/// The most samples a channel `decode` writes: 20 ms at 48 kHz.
+pub const max_out = 960;
+
 /// The SILK decoder (`silk_decoder`): up to two channels coded as mid and side.
 pub const Decoder = struct {
     channels: [2]Channel = .{ Channel.init(), Channel.init() },
     stereo: Stereo = .{},
     n_channels: usize = 1,
+    n_api_channels: usize = 1,
     prev_decode_only_middle: bool = false,
 
     pub fn init() Decoder {
         return .{};
     }
 
-    /// One internal frame (10 or 20 ms) of an Opus frame `ms` long at `fs_khz` (8, 12, 16), `channels` (1, 2)
-    /// coded; `first` for the first in its Opus frame. Writes `channels` × the frame's samples, interleaved,
-    /// into `out` (delayed a sample, as the reference's output buffer is) and returns the samples a channel.
-    pub fn decode(d: *Decoder, rd: *range.Decoder, ms: FrameMs, fs_khz: u32, channels: usize, first: bool, lost: bool, out: []i16) usize {
+    /// One internal frame (10 or 20 ms) of an Opus frame (`silk_Decode`); `first` for the first in its Opus
+    /// frame. Writes `ctl.api_channels` × its samples at `ctl.api_hz`, interleaved, into `out` and returns the
+    /// samples a channel.
+    pub fn decode(d: *Decoder, rd: *range.Decoder, ctl: Control, first: bool, lost: bool, out: []i16) usize {
+        const ms = ctl.ms;
+        const fs_khz = ctl.fs_khz;
+        const channels = ctl.channels;
         var cs = &d.channels;
         if (first) for (cs[0..channels]) |*c| {
             c.frames_decoded = 0;
         };
         if (channels > d.n_channels) cs[1] = Channel.init();
+        // The side channel's resampler for one frame more, as the reference; only if it was made for this rate out
+        // (an output rate is a decoder's for good in libopus; here a caller could change it).
+        const stereo_to_mono = channels == 1 and d.n_channels == 2 and fs_khz == cs[0].fs_khz and cs[1].api_hz == ctl.api_hz;
         if (cs[0].frames_decoded == 0) for (cs[0..channels]) |*c| {
             c.frames_per_packet = switch (ms) {
                 .ms10, .ms20 => 1,
@@ -1250,13 +1278,15 @@ pub const Decoder = struct {
                 .ms60 => 3,
             };
             c.nb_subfr = if (ms == .ms10) 2 else 4;
-            c.setFs(fs_khz);
+            c.setFs(fs_khz, ctl.api_hz);
         };
-        if (channels == 2 and d.n_channels == 1) {
+        if (ctl.api_channels == 2 and channels == 2 and (d.n_api_channels == 1 or d.n_channels == 1)) {
             d.stereo.pred_prev_q13 = @splat(0);
             d.stereo.s_side = @splat(0);
+            cs[1].resampler = cs[0].resampler;
         }
         d.n_channels = channels;
+        d.n_api_channels = ctl.api_channels;
         var decode_only_middle = false;
         if (!lost and cs[0].frames_decoded == 0) {
             for (cs[0..channels]) |*c| {
@@ -1333,17 +1363,151 @@ pub const Decoder = struct {
             @memcpy(tmp[0][0..2], &d.stereo.s_mid);
             @memcpy(&d.stereo.s_mid, tmp[0][n_out..][0..2]);
         }
-        for (0..n_out) |i| for (0..channels) |n| {
-            out[i * channels + n] = tmp[n][1 + i];
-        };
+        const api = ctl.api_channels;
+        const n_api = n_out * ctl.api_hz / (cs[0].fs_khz * 1000);
+        var res: [max_out]i16 = undefined;
+        for (0..@min(api, channels)) |n| {
+            cs[n].resampler.run(res[0..n_api], tmp[n][1..][0..n_out]);
+            for (0..n_api) |i| out[i * api + n] = res[i];
+        }
+        if (api == 2 and channels == 1) {
+            if (stereo_to_mono) {
+                cs[1].resampler.run(res[0..n_api], tmp[0][1..][0..n_out]);
+                for (0..n_api) |i| out[i * 2 + 1] = res[i];
+            } else {
+                for (0..n_api) |i| out[i * 2 + 1] = out[i * 2];
+            }
+        }
         if (lost) {
             for (cs[0..d.n_channels]) |*c| c.last_gain_index = 10;
         } else {
             d.prev_decode_only_middle = decode_only_middle;
         }
-        return n_out;
+        return n_api;
     }
 };
+
+/// SILK's resampler to the rate out (`silk/resampler.c`), as the decoder uses it: a copy at the same rate,
+/// twice the rate by `up2_HQ`, else `up2_HQ` then a 12-phase FIR (`IIR_FIR`). Each holds back the input
+/// delay the decoder's table gives, so every rate's output lines up.
+const Resampler = struct {
+    kind: enum { copy, up2, iir_fir } = .copy,
+    fs_in_khz: u32 = 8,
+    fs_out_khz: u32 = 8,
+    input_delay: usize = 0,
+    batch: usize = 80,
+    inv_ratio_q16: i32 = 0,
+    iir: [6]i32 = @splat(0),
+    fir: [8]i16 = @splat(0),
+    delay_buf: [48]i16 = @splat(0),
+
+    const delay_dec = [3][5]u8{ .{ 4, 0, 2, 0, 0 }, .{ 0, 9, 4, 7, 4 }, .{ 0, 3, 12, 7, 7 } };
+
+    fn rateId(khz: u32) usize {
+        return switch (khz) {
+            8 => 0,
+            12 => 1,
+            16 => 2,
+            24 => 3,
+            else => 4,
+        };
+    }
+
+    /// From SILK's rate (8, 12, 16 kHz) to `out_hz`, at least it (the decoder never resamples down).
+    fn init(fs_in_khz: u32, out_hz: u32) Resampler {
+        const out_khz = out_hz / 1000;
+        var r: Resampler = .{ .fs_in_khz = fs_in_khz, .fs_out_khz = out_khz, .batch = fs_in_khz * 10 };
+        r.input_delay = delay_dec[rateId(fs_in_khz)][rateId(out_khz)];
+        var up2x: u5 = 0;
+        if (out_khz > fs_in_khz) {
+            if (out_khz == 2 * fs_in_khz) {
+                r.kind = .up2;
+            } else {
+                r.kind = .iir_fir;
+                up2x = 1;
+            }
+        }
+        const in_hz: i32 = @intCast(fs_in_khz * 1000);
+        const o_hz: i32 = @intCast(out_hz);
+        r.inv_ratio_q16 = lshift(@divTrunc(lshift(in_hz, 14 + up2x), o_hz), 2);
+        while (smulww(r.inv_ratio_q16, o_hz) < lshift(in_hz, up2x)) r.inv_ratio_q16 += 1;
+        return r;
+    }
+
+    /// `silk_resampler`: `in` (at least a millisecond) into `out`, `in.len` × out/in samples.
+    fn run(r: *Resampler, out: []i16, in: []const i16) void {
+        const n_samples = r.fs_in_khz - r.input_delay;
+        @memcpy(r.delay_buf[r.input_delay..][0..n_samples], in[0..n_samples]);
+        r.apply(out[0..r.fs_out_khz], r.delay_buf[0..r.fs_in_khz]);
+        r.apply(out[r.fs_out_khz..], in[n_samples..][0 .. in.len - r.fs_in_khz]);
+        @memcpy(r.delay_buf[0..r.input_delay], in[in.len - r.input_delay ..]);
+    }
+
+    fn apply(r: *Resampler, out: []i16, in: []const i16) void {
+        switch (r.kind) {
+            .copy => @memcpy(out[0..in.len], in),
+            .up2 => up2Hq(&r.iir, out, in),
+            .iir_fir => {
+                var buf: [2 * 160 + 8]i16 = undefined;
+                @memcpy(buf[0..8], &r.fir);
+                var rest = in;
+                var o: usize = 0;
+                var n: usize = 0;
+                while (true) {
+                    n = @min(rest.len, r.batch);
+                    up2Hq(&r.iir, buf[8..][0 .. 2 * n], rest[0..n]);
+                    const max_index_q16: i32 = @intCast(n << 17);
+                    var index_q16: i32 = 0;
+                    while (index_q16 < max_index_q16) : (index_q16 += r.inv_ratio_q16) {
+                        const ti: usize = @intCast(smulwb(index_q16 & 0xffff, 12));
+                        const b = buf[@intCast(index_q16 >> 16)..];
+                        const fir = &t.resampler_frac_FIR_12;
+                        var acc = smulbb(b[0], fir[ti][0]);
+                        acc = smlabb(acc, b[1], fir[ti][1]);
+                        acc = smlabb(acc, b[2], fir[ti][2]);
+                        acc = smlabb(acc, b[3], fir[ti][3]);
+                        acc = smlabb(acc, b[4], fir[11 - ti][3]);
+                        acc = smlabb(acc, b[5], fir[11 - ti][2]);
+                        acc = smlabb(acc, b[6], fir[11 - ti][1]);
+                        acc = smlabb(acc, b[7], fir[11 - ti][0]);
+                        out[o] = @intCast(sat16(rshiftRound(acc, 15)));
+                        o += 1;
+                    }
+                    rest = rest[n..];
+                    if (rest.len == 0) break;
+                    std.mem.copyForwards(i16, buf[0..8], buf[2 * n ..][0..8]);
+                }
+                @memcpy(&r.fir, buf[2 * n ..][0..8]);
+            },
+        }
+    }
+};
+
+/// `silk_resampler_private_up2_HQ`: twice the rate through two allpass chains, three sections each.
+fn up2Hq(s: *[6]i32, out: []i16, in: []const i16) void {
+    const h0 = &t.resampler_up2_hq_0;
+    const h1 = &t.resampler_up2_hq_1;
+    for (in, 0..) |v, k| {
+        const in32 = lshift(v, 10);
+        inline for (.{ .{ 0, h0 }, .{ 3, h1 } }, 0..) |phase, ph| {
+            const o = phase[0];
+            const h = phase[1];
+            var y = in32 -% s[o];
+            var x = smulwb(y, h[0]);
+            var out1 = s[o] +% x;
+            s[o] = in32 +% x;
+            y = out1 -% s[o + 1];
+            x = smulwb(y, h[1]);
+            const out2 = s[o + 1] +% x;
+            s[o + 1] = out1 +% x;
+            y = out2 -% s[o + 2];
+            x = smlawb(y, y, h[2]);
+            out1 = s[o + 2] +% x;
+            s[o + 2] = out2 +% x;
+            out[2 * k + ph] = @intCast(sat16(rshiftRound(out1, 10)));
+        }
+    }
+}
 
 const testing = std.testing;
 
@@ -1368,25 +1532,18 @@ test "#990: fixed-point helpers as the reference's macros: rounding shifts, inve
 const packet = @import("packet.zig");
 const ogg = @import("../ogg.zig");
 
-/// Decodes an Ogg Opus file of SILK packets at the rate they're coded, as libopus's `opus_decode` gives it
-/// at that rate: its resampler's copy mode holds `delay` samples back (`silk/resampler.c`'s
-/// `delay_matrix_dec`), so ours are shifted by as much before they're compared.
+/// Decodes an Ogg Opus file of SILK packets out at `api_hz`, as libopus's `opus_decode` does: at SILK's own
+/// rate its resampler copies, a few samples late (`delay_matrix_dec`), at 48 kHz it resamples.
 /// With `lose`, every `lose`th packet is taken as lost, as `reference.py --lose` does.
-fn expectFixture(comptime name: []const u8, comptime rate: u32, channels: usize, comptime lose: usize) !void {
+fn expectFixture(comptime name: []const u8, comptime rate: u32, channels: usize, comptime lose: usize, comptime api_hz: u32) !void {
     const gpa = testing.allocator;
     const bytes = @embedFile("../testdata/opus/" ++ name ++ ".opus");
     const suffix = if (lose == 0) "" else std.fmt.comptimePrint(".lose{d}", .{lose});
-    const want_bytes = @embedFile(std.fmt.comptimePrint("../testdata/opus/{s}{s}.{d}.s16", .{ name, suffix, rate }));
+    const want_bytes = @embedFile(std.fmt.comptimePrint("../testdata/opus/{s}{s}.{d}.s16", .{ name, suffix, api_hz }));
     var demuxed = try ogg.parse(gpa, bytes, .{});
     defer demuxed.deinit();
     var got: std.ArrayList(i16) = .empty;
     defer got.deinit(gpa);
-    const delay: usize = switch (rate) {
-        8000 => 4,
-        12000 => 9,
-        else => 12,
-    };
-    try got.appendNTimes(gpa, 0, delay * channels);
     var d = Decoder.init();
     var first_lost: ?usize = null;
     for (demuxed.packets, 1..) |p, index| {
@@ -1404,14 +1561,15 @@ fn expectFixture(comptime name: []const u8, comptime rate: u32, channels: usize,
         for (pk.slice()) |frame| {
             var rd = range.Decoder.init(if (lost) &.{} else frame);
             for (0..internal) |i| {
-                var out: [2 * max_frame_length]i16 = undefined;
-                const n = d.decode(&rd, ms, rate / 1000, channels, i == 0, lost, &out);
+                var out: [2 * max_out]i16 = undefined;
+                const ctl: Control = .{ .ms = ms, .fs_khz = rate / 1000, .channels = channels, .api_channels = channels, .api_hz = api_hz };
+                const n = d.decode(&rd, ctl, i == 0, lost, &out);
                 try got.appendSlice(gpa, out[0 .. n * channels]);
             }
         }
     }
     const want = std.mem.bytesAsSlice(i16, want_bytes);
-    try testing.expectEqual(want.len + delay * channels, got.items.len);
+    try testing.expectEqual(want.len, got.items.len);
     // Concealment is the decoder's own (RFC 6716 §4.4: non-normative), and this is the RFC's; libopus's
     // has moved on (its comfort noise during loss). So with loss, the samples are libopus's up to the
     // first lost packet, and close to them from there.
@@ -1430,37 +1588,44 @@ fn expectFixture(comptime name: []const u8, comptime rate: u32, channels: usize,
     }
     for (want[0..exact], got.items[0..exact], 0..) |w, g, i| {
         if (w != g) {
-            std.debug.print("{s}: sample {d} (frame {d}): want {d}, got {d}\n", .{ name, i, i / channels / (rate / 50), w, g });
+            std.debug.print("{s}: sample {d} (frame {d}): want {d}, got {d}\n", .{ name, i, i / channels / (api_hz / 50), w, g });
             return error.TestExpectedEqual;
         }
     }
 }
 
 test "#990: SILK narrowband is libopus's, sample for sample" {
-    try expectFixture("silk_nb", 8000, 1, 0);
+    try expectFixture("silk_nb", 8000, 1, 0, 8000);
 }
 test "#990: SILK mediumband is libopus's, sample for sample" {
-    try expectFixture("silk_mb", 12000, 1, 0);
+    try expectFixture("silk_mb", 12000, 1, 0, 12000);
 }
 test "#990: SILK wideband in 20, 10 and 60 ms frames is libopus's, sample for sample" {
-    try expectFixture("silk_wb", 16000, 1, 0);
-    try expectFixture("silk_wb10", 16000, 1, 0);
-    try expectFixture("silk_wb60", 16000, 1, 0);
+    try expectFixture("silk_wb", 16000, 1, 0, 16000);
+    try expectFixture("silk_wb10", 16000, 1, 0, 16000);
+    try expectFixture("silk_wb60", 16000, 1, 0, 16000);
 }
 test "#990: SILK stereo is libopus's, sample for sample" {
-    try expectFixture("silk_st", 16000, 2, 0);
+    try expectFixture("silk_st", 16000, 2, 0, 16000);
+}
+test "#990: SILK resampled to 48 kHz is libopus's, sample for sample: every rate, mono and stereo" {
+    try expectFixture("silk_nb", 8000, 1, 0, 48000);
+    try expectFixture("silk_mb", 12000, 1, 0, 48000);
+    try expectFixture("silk_wb", 16000, 1, 0, 48000);
+    try expectFixture("silk_wb60", 16000, 1, 0, 48000);
+    try expectFixture("silk_st", 16000, 2, 0, 48000);
 }
 test "#990: SILK's concealment of lost packets is libopus's, sample for sample" {
-    try expectFixture("silk_wb", 16000, 1, 7);
-    try expectFixture("silk_wb60", 16000, 1, 3);
-    try expectFixture("silk_st", 16000, 2, 5);
+    try expectFixture("silk_wb", 16000, 1, 7, 16000);
+    try expectFixture("silk_wb60", 16000, 1, 3, 16000);
+    try expectFixture("silk_st", 16000, 2, 5, 16000);
 }
 
 test "#990: SILK never panics on hostile frames: random bytes and flipped fixtures, rates, lengths and channels switching" {
     var prng: std.Random.DefaultPrng = .init(990);
     const r = prng.random();
     var d = Decoder.init();
-    var out: [2 * max_frame_length]i16 = undefined;
+    var out: [2 * max_out]i16 = undefined;
     var buf: [packet.max_frame_bytes]u8 = undefined;
     const fixture = @embedFile("../testdata/opus/silk_st.opus");
     for (0..20_000) |_| {
@@ -1478,6 +1643,8 @@ test "#990: SILK never panics on hostile frames: random bytes and flipped fixtur
         const ms = r.enumValue(FrameMs);
         const rate: u32 = ([3]u32{ 8, 12, 16 })[r.uintLessThan(usize, 3)];
         const channels: usize = if (r.uintLessThan(u8, 4) == 0) 2 else 1;
+        const api_channels: usize = if (r.uintLessThan(u8, 8) == 0) 3 - channels else channels;
+        const api_hz: u32 = if (r.boolean()) 48000 else rate * 1000;
         const internal: usize = switch (ms) {
             .ms10, .ms20 => 1,
             .ms40 => 2,
@@ -1486,8 +1653,9 @@ test "#990: SILK never panics on hostile frames: random bytes and flipped fixtur
         const lost = r.uintLessThan(u8, 8) == 0;
         var rd = range.Decoder.init(buf[0..len]);
         for (0..internal) |i| {
-            const n = d.decode(&rd, ms, rate, channels, i == 0, lost, &out);
-            try testing.expect(n == rate * if (ms == .ms10) @as(usize, 10) else 20);
+            const ctl: Control = .{ .ms = ms, .fs_khz = rate, .channels = channels, .api_channels = api_channels, .api_hz = api_hz };
+            const n = d.decode(&rd, ctl, i == 0, lost, &out);
+            try testing.expect(n == api_hz / 1000 * if (ms == .ms10) @as(usize, 10) else 20);
         }
     }
 }

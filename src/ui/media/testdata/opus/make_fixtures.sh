@@ -25,6 +25,8 @@ enc silk_wb 1 16k 8000 20 1 voip;     dec silk_wb 16000
 enc silk_wb10 1 16k 8000 10 1 voip;   dec silk_wb10 16000
 enc silk_wb60 1 16k 8000 60 1 voip;   dec silk_wb60 16000
 enc silk_st 1 24k 8000 20 2 voip;     dec silk_st 16000
+# SILK resampled: the same files at 48 kHz.
+for x in silk_nb silk_mb silk_wb silk_wb60 silk_st; do dec $x 48000; done
 # Packet loss: every 7th packet concealed (SILK's PLC, its comfort noise and the glue after it).
 lost silk_wb 16000 7; lost silk_wb60 16000 3; lost silk_st 16000 5
 # CELT: libopus's float decode at 48 kHz (raw f32 little-endian); zui's is within rounding of it.
