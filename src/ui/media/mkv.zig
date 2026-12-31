@@ -67,6 +67,9 @@ pub const Packet = struct {
     data: []const u8,
     /// #995: how long it lasts, ns, when its BlockGroup says (BlockDuration): a subtitle's.
     duration_ns: ?i64 = null,
+    /// #990: padding at its end to drop, ns, when its BlockGroup says (DiscardPadding): an audio track's last
+    /// frame cut to the stream's length.
+    discard_ns: i64 = 0,
 };
 
 /// A file's tracks and packets; `deinit` frees them.
@@ -120,6 +123,7 @@ const id = struct {
     const block = 0xA1;
     const reference_block = 0xFB;
     const block_duration = 0x9B;
+    const discard_padding = 0x75A2;
     const cues = 0x1C53BB6B;
     const seek_head = 0x114D9B74;
     const chapters = 0x1043A770;
@@ -202,6 +206,16 @@ fn uint(b: []const u8) Error!u64 {
     var v: u64 = 0;
     for (b) |x| v = v << 8 | x;
     return v;
+}
+
+/// A signed integer element: big-endian two's complement, at most 8 bytes, none 0.
+fn sint(b: []const u8) Error!i64 {
+    if (b.len == 0) return 0;
+    const v = try uint(b);
+    const bits: u7 = @intCast(b.len * 8);
+    if (bits == 64) return @bitCast(v);
+    const sign = @as(u64, 1) << @intCast(bits - 1);
+    return @as(i64, @intCast(v ^ sign)) - @as(i64, @intCast(sign));
 }
 
 fn float(b: []const u8) Error!f64 {
@@ -395,12 +409,14 @@ const Parser = struct {
         var body: ?[]const u8 = null;
         var referenced = false;
         var ticks: ?u64 = null;
+        var discard: i64 = 0;
         while (r.at < e.end) {
             const c = try r.element(e.end);
             switch (c.id) {
                 id.block => body = p.bytes[c.start..c.end],
                 id.reference_block => referenced = true,
                 id.block_duration => ticks = try uint(p.bytes[c.start..c.end]),
+                id.discard_padding => discard = try sint(p.bytes[c.start..c.end]),
                 else => {},
             }
             r.at = c.end;
@@ -409,6 +425,8 @@ const Parser = struct {
         // A Block's keyframe: no ReferenceBlock in its group.
         try p.block(body orelse return error.Malformed, ts, !referenced);
         // Its duration (in the scale), past an i64 of ns none.
+        // Its padding: the block's last frame's.
+        if (discard != 0 and p.packets.items.len > first) p.packets.items[p.packets.items.len - 1].discard_ns = discard;
         if (ticks) |d| {
             const ns = std.math.cast(i64, std.math.mul(u128, d, p.scale) catch return) orelse return;
             for (p.packets.items[first..]) |*pk| pk.duration_ns = ns;
@@ -490,6 +508,16 @@ const Parser = struct {
 };
 
 const testing = std.testing;
+
+test "#990: signed integer elements: two's complement of any width" {
+    try testing.expectEqual(@as(i64, 0), try sint(""));
+    try testing.expectEqual(@as(i64, -1), try sint("\xff"));
+    try testing.expectEqual(@as(i64, 127), try sint("\x7f"));
+    try testing.expectEqual(@as(i64, -32768), try sint("\x80\x00"));
+    try testing.expectEqual(@as(i64, 6_500_000), try sint("\x63\x2e\xa0"));
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), try sint("\x80\x00\x00\x00\x00\x00\x00\x00"));
+    try testing.expectError(error.Malformed, sint("\x00\x00\x00\x00\x00\x00\x00\x00\x00"));
+}
 
 /// The fixture's packets as ffprobe listed them (`testdata/mkv/packets.txt`), for `name`'s.
 fn expectLikeFfprobe(d: *const Demuxed, name: []const u8) !void {

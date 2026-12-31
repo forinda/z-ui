@@ -28,26 +28,34 @@ def main():
     assert head[:8] == b"OpusHead"
     channels = head[9]
     lib = ctypes.CDLL(ctypes.util.find_library("opus"))
-    lib.opus_decoder_create.restype = ctypes.c_void_p
     err = ctypes.c_int()
-    dec = lib.opus_decoder_create(rate, channels, ctypes.byref(err))
+    if head[18] == 0:
+        lib.opus_decoder_create.restype = ctypes.c_void_p
+        dec = lib.opus_decoder_create(rate, channels, ctypes.byref(err))
+        decode, decode_float = lib.opus_decode, lib.opus_decode_float
+    else:
+        # Channel mapping family 1 (RFC 7845 §5.1.1): libopus's multistream decoder, the header's table.
+        lib.opus_multistream_decoder_create.restype = ctypes.c_void_p
+        mapping = (ctypes.c_ubyte * channels)(*head[21:21 + channels])
+        dec = lib.opus_multistream_decoder_create(rate, channels, head[19], head[20], mapping, ctypes.byref(err))
+        decode, decode_float = lib.opus_multistream_decode, lib.opus_multistream_decode_float
     assert err.value == 0
     frame = 5760 * rate // 48000
     res = bytearray()
     for i, p in enumerate(pk[2:]):
         if lose and (i + 1) % lose == 0:
-            n = lib.opus_packet_get_nb_samples(p, len(p), rate)
+            n = lib.opus_packet_get_nb_samples(p, len(p), rate)  # a multistream packet's first stream: its length
             p = None
         else:
             n = frame
         if flt:
             buf = (ctypes.c_float * (frame * channels))()
-            n = lib.opus_decode_float(ctypes.c_void_p(dec), p, len(p) if p else 0, buf, n, 0)
+            n = decode_float(ctypes.c_void_p(dec), p, len(p) if p else 0, buf, n, 0)
             assert n > 0
             res += struct.pack("<%df" % (n * channels), *buf[:n * channels])
         else:
             buf = (ctypes.c_short * (frame * channels))()
-            n = lib.opus_decode(ctypes.c_void_p(dec), p, len(p) if p else 0, buf, n, 0)
+            n = decode(ctypes.c_void_p(dec), p, len(p) if p else 0, buf, n, 0)
             assert n > 0
             res += struct.pack("<%dh" % (n * channels), *buf[:n * channels])
     open(out, "wb").write(res)

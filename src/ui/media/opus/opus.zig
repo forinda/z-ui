@@ -51,7 +51,11 @@ pub const Decoder = struct {
     /// A packet's frames into `out` (interleaved, at least `max_packet_samples` × channels long); the samples a
     /// channel. A packet that doesn't parse is `Malformed` and changes nothing.
     pub fn decode(d: *Decoder, data: []const u8, out: []f32) Error!usize {
-        const pk = try packet.parse(data);
+        return d.decodePacket(try packet.parse(data), out);
+    }
+
+    /// `decode` of a packet already parsed (a multistream packet's, `packet.parseFramed`).
+    pub fn decodePacket(d: *Decoder, pk: packet.Packet, out: []f32) usize {
         d.mode = pk.toc.mode();
         d.bandwidth = pk.toc.bandwidth();
         d.frame_size = pk.toc.frameSamples();

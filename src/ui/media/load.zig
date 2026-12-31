@@ -28,6 +28,8 @@ const heif = @import("heif.zig");
 const xps = @import("xps/xps.zig");
 const qoi = @import("qoi.zig");
 const wav = @import("wav.zig");
+const opus_file = @import("opus/file.zig");
+const ogg = @import("ogg.zig");
 const video = @import("video.zig");
 const test_video = @import("test_video.zig");
 const mkv = @import("mkv.zig");
@@ -89,6 +91,8 @@ pub const Kind = enum {
     jxl,
     /// #815: a WAV sound (`sound`): what `zui.audio` plays.
     wav,
+    /// #990: Ogg, a sound when it holds Opus (`opus/file.zig`; Vorbis, FLAC and Theora `Unsupported`).
+    ogg,
     /// #982: zui's test video (`test_video.zig`), sniffed in test builds only: the playback core's stand-in until
     /// the real containers come (#983, #984).
     test_video,
@@ -129,6 +133,7 @@ pub const Kind = enum {
             .xps => "XPS",
             .jxl => "JPEG XL",
             .wav => "WAV",
+            .ogg => "Ogg",
             .test_video => "Test video",
             .webm => "WebM",
             .matroska => "Matroska",
@@ -285,6 +290,7 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (starts(u8, bytes, "GIF87a") or starts(u8, bytes, "GIF89a")) return .gif;
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (wav.isWav(bytes)) return .wav;
+    if (ogg.sniff(bytes)) return .ogg;
     if (builtin.is_test and test_video.isTestVideo(bytes)) return .test_video;
     if (mkv.sniff(bytes)) |d| return switch (d) {
         .webm => .webm,
@@ -403,7 +409,15 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         // ponytail: HEVC items (HEIC) Unsupported: no HEVC decoder yet.
         .heif, .avif => .{ .image = try heif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .jxl => .{ .image = try jxl.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
-        .test_video, .webm, .matroska, .mp4, .quicktime => .{ .video = try video.Video.open(gpa, bytes, .{ .max_pixels = opts.max_pixels, .borrow = opts.borrow }) },
+        .test_video => .{ .video = try video.Video.open(gpa, bytes, .{ .max_pixels = opts.max_pixels, .borrow = opts.borrow }) },
+        // A video, else (#990) a sound when it holds Opus and no video track.
+        .webm, .matroska, .mp4, .quicktime => if (video.Video.open(gpa, bytes, .{ .max_pixels = opts.max_pixels, .borrow = opts.borrow })) |v|
+            .{ .video = v }
+        else |err| switch (err) {
+            error.Unsupported => .{ .sound = try opus_file.decode(gpa, bytes, .{}) },
+            else => |e| return e,
+        },
+        .ogg => .{ .sound = try opus_file.decode(gpa, bytes, .{}) },
         .wav => .{ .sound = wav.decode(gpa, bytes, .{}) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.TooLarge,
@@ -824,6 +838,21 @@ test "#800 review: a JPEG 2000 file's memory is held to what its pixels need, no
 fn contains(list: []const []const u8, item: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, item)) return true;
     return false;
+}
+
+test "#990: Ogg Opus, and WebM, Matroska and MP4 holding only Opus, load as sounds; a video stays a video" {
+    try testing.expectEqual(Kind.ogg, sniff(@embedFile("testdata/opus/silk_st.opus")).?);
+    inline for (.{ "silk_st.opus", "file_st.webm", "file_st.mka", "file_st.mp4", "file_51.opus" }) |name| {
+        var m = try load(testing.allocator, @embedFile("testdata/opus/" ++ name), .{});
+        defer m.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 48000), m.value.sound.rate);
+        try testing.expect(m.value.sound.frames() > 14000); // 5.1: 0.3 s
+    }
+    var v = try load(testing.allocator, @embedFile("testdata/mkv/vp8_opus.webm"), .{});
+    defer v.deinit(testing.allocator);
+    try testing.expect(v.value == .video);
+    // Ogg without Opus: not a sound zui decodes.
+    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/ogg/vorbis.ogg"), .{}));
 }
 
 test "#815: a WAV loads as a sound, its samples kept; its size none" {

@@ -45,3 +45,8 @@ ffmpeg -v error -y -f lavfi -i "anoisesrc=d=0.4:c=pink:r=48000:a=0.3" -f lavfi -
 python3 -I splice.py splice_mono.opus 1 4 80 silk_nb.opus hyb_fb.opus celt_fb20.opus silk_mb.opus celt_fb5.opus silk_wb10.opus celt_wb20.opus silk_wb.opus
 python3 -I splice.py splice_stereo.opus 2 3 48 silk_st.opus celt_st10.opus hyb_st.opus celt_st2_5.opus silk_wb.opus celt_fb20.opus celt_swb20.opus
 for x in hyb_fb hyb_st switch splice_mono splice_stereo; do fdec $x; done
+# Files: the stereo SILK stream copied into WebM, Matroska and MP4 (the same packets), and 5.1 in Ogg
+# (channel mapping family 1: four streams, two of them coupled).
+for c in webm mka mp4; do ffmpeg -v error -y -i silk_st.opus -c copy "file_st.$c"; done
+ffmpeg -v error -y -f lavfi -i "anoisesrc=d=0.3:c=pink:r=48000:a=0.2" -filter_complex "[0]aformat=channel_layouts=5.1" -c:a libopus -b:a 96k -mapping_family 1 file_51.opus
+fdec file_51
