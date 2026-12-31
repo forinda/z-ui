@@ -409,6 +409,9 @@ fn textWords(arena: std.mem.Allocator, b: []const u8) Error![]Word {
     const len = std.mem.readInt(u24, b[0..3], .big);
     if (len > b.len - 3) return error.Malformed;
     const text = b[3..][0..len];
+    // Checked once: a layer not UTF-8 gives no words (spans and search take UTF-8), and each word
+    // only needs its ends on characters, whatever zones overlap.
+    if (!std.unicode.utf8ValidateSlice(text)) return &.{};
     var r: Reader = .{ .b = b, .at = 3 + @as(usize, len), .text = text };
     if (r.at >= b.len) return &.{};
     r.at += 1; // version
@@ -428,6 +431,7 @@ const Reader = struct {
     at: usize,
     text: []const u8,
     count: usize = 0,
+    used: usize = 0,
 
     fn int(r: *Reader, comptime I: type) Error!I {
         const n = @divExact(@typeInfo(I).int.bits, 8);
@@ -477,10 +481,15 @@ const Reader = struct {
         for (0..kids) |_| last = try r.one(arena, out, z, last, depth + 1);
         if (kids == 0 and len > 0) {
             if (z.start < 0 or z.start + len > r.text.len) return error.Malformed;
-            const t = std.mem.trim(u8, r.text[@intCast(z.start)..@intCast(z.start + len)], " \t\r\n\x0b\x1d\x1e\x1f\x00");
+            // Zones' text read at most a few times the text's length in all (trimming walks it).
+            r.used += @intCast(len);
+            if (r.used > 4 * r.text.len + 4096) return error.TooLarge;
+            const start: usize = @intCast(z.start);
+            const end: usize = @intCast(z.start + len);
+            const on_chars = r.text[start] & 0xc0 != 0x80 and (end == r.text.len or r.text[end] & 0xc0 != 0x80);
+            const t = std.mem.trim(u8, r.text[start..end], " \t\r\n\x0b\x1d\x1e\x1f\x00");
             // Each step at most 2^16 from the last, at most `max_zones` of them: within an i64, held to an i32.
-            // Text not UTF-8 left out: spans and search take UTF-8.
-            if (t.len > 0 and std.unicode.utf8ValidateSlice(t)) try out.append(arena, .{ .text = t, .x0 = clampI32(z.x0), .y0 = clampI32(z.y0), .x1 = clampI32(z.x1), .y1 = clampI32(z.y1) });
+            if (t.len > 0 and on_chars) try out.append(arena, .{ .text = t, .x0 = clampI32(z.x0), .y0 = clampI32(z.y0), .x1 = clampI32(z.x1), .y1 = clampI32(z.y1) });
         }
         return z;
     }
@@ -685,9 +694,9 @@ test "djvu: a text layer's words not UTF-8 left out (security review of #980)" {
     try b.appendSlice(gpa, text);
     try b.append(gpa, 1);
     const zone = struct {
-        fn put(l: *std.ArrayList(u8), g: std.mem.Allocator, kind: u8, start: u16, len: u24, kids: u24) !void {
+        fn put(l: *std.ArrayList(u8), g: std.mem.Allocator, kind: u8, start: i32, len: u24, kids: u24) !void {
             try l.append(g, kind);
-            for ([_]u16{ 0x8000, 0x8000, 0x8000 + 10, 0x8000 + 10, 0x8000 + start }) |v| try l.appendSlice(g, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
+            for ([_]u16{ 0x8000, 0x8000, 0x8000 + 10, 0x8000 + 10, @intCast(0x8000 + start) }) |v| try l.appendSlice(g, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
             for ([_]u24{ len, kids }) |v| try l.appendSlice(g, &std.mem.toBytes(std.mem.nativeToBig(u24, v))[0..3].*);
         }
     }.put;
@@ -695,4 +704,34 @@ test "djvu: a text layer's words not UTF-8 left out (security review of #980)" {
     try zone(&b, gpa, 6, 0, text.len, 0);
     const ws = try textWords(arena.allocator(), b.items);
     try std.testing.expectEqual(@as(usize, 0), ws.len);
+}
+
+test "djvu: overlapping word zones read the text a bounded number of times; a word cutting a character left out (security review of #980)" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const zone = struct {
+        fn put(l: *std.ArrayList(u8), g: std.mem.Allocator, kind: u8, start: i32, len: u24, kids: u24) !void {
+            try l.append(g, kind);
+            for ([_]u16{ 0x8000, 0x8000, 0x8000 + 10, 0x8000 + 10, @intCast(0x8000 + start) }) |v| try l.appendSlice(g, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
+            for ([_]u24{ len, kids }) |v| try l.appendSlice(g, &std.mem.toBytes(std.mem.nativeToBig(u24, v))[0..3].*);
+        }
+    }.put;
+    // 4000 bytes of text, 2000 words each over all of it: refused once their reads pass the bound.
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    try b.appendSlice(gpa, &.{ 0, 0x0f, 0xa0 });
+    try b.appendNTimes(gpa, 'a', 4000);
+    try b.append(gpa, 1);
+    try zone(&b, gpa, 1, 0, 4000, 2000);
+    for (0..2000) |k| try zone(&b, gpa, 6, if (k == 0) 0 else -4000, 4000, 0);
+    try std.testing.expectError(error.TooLarge, textWords(arena.allocator(), b.items));
+    // "é" split: a word of its second byte left out, one of the whole kept.
+    b.clearRetainingCapacity();
+    try b.appendSlice(gpa, &.{ 0, 0, 3, 'x', 0xc3, 0xa9, 1 });
+    try zone(&b, gpa, 1, 0, 3, 2);
+    try zone(&b, gpa, 6, 2, 1, 0); // its second byte
+    try zone(&b, gpa, 6, -2, 2, 0); // the whole of it, from the end of the one before
+    const ws = try textWords(arena.allocator(), b.items);
+    try std.testing.expectEqual(@as(usize, 1), ws.len);
 }
