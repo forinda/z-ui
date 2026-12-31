@@ -192,7 +192,8 @@ const Coder = struct {
         if (w < 0 or h < 0) return error.Malformed;
         const n = @as(u64, @intCast(w)) * @as(u64, @intCast(h));
         if (n > max_symbol_pixels) return error.TooLarge;
-        try c.charge(n);
+        // Its rows and columns too: an empty symbol still reads its size.
+        try c.charge(n + @as(u64, @intCast(w)) + @as(u64, @intCast(h)) + 1);
         const px = try c.gpa.alloc(u8, @intCast(n));
         @memset(px, 0);
         return .{ .w = @intCast(w), .h = @intCast(h), .px = px };
@@ -326,6 +327,8 @@ fn run(gpa: std.mem.Allocator, data: []const u8, shared: ?*const Library, lib: *
     // Symbols the shared library gives: indexes below `inherited` are its.
     var inherited: usize = 0;
     while (true) {
+        // Every record costs a unit of work, so one decision coded in a few bits can't repeat forever.
+        try c.charge(1);
         const t = try c.num(&c.roots.record, 0, 11);
         if (!started and t != 0 and t != 9 and t != 10) return error.Malformed;
         switch (t) {
@@ -353,6 +356,7 @@ fn run(gpa: std.mem.Allocator, data: []const u8, shared: ?*const Library, lib: *
             } else c.reset(),
             10 => {
                 const n = try c.num(&c.roots.comment_length, 0, big);
+                try c.charge(@intCast(n));
                 for (0..@intCast(n)) |_| _ = try c.num(&c.roots.comment_byte, 0, 255);
             },
             11 => return,
@@ -634,4 +638,21 @@ test "jb2: blank symbols, each a near-free run of decisions, stop at the work ca
     try std.testing.expectError(error.TooLarge, decodePage(gpa, data, null, 1 << 20, null));
     const img = try decodePage(gpa, data, null, 1 << 22, null); // decoded and placed: 12 million
     img.deinit(gpa);
+}
+
+test "jb2: comments count as work: a page of long comments stops at the work cap (security review of #980)" {
+    const gpa = std.testing.allocator;
+    var j = try T.Jb2.init(gpa);
+    defer j.deinit();
+    try j.start(8, 8);
+    // Five comments of 60000 bytes: 300000 units past 4 × 2^16 (the least budget).
+    for (0..5) |_| {
+        try j.record(10);
+        try j.num(.comment_length, 0, 262142, 60000);
+        for (0..60000) |_| try j.num(.comment_byte, 0, 255, 0);
+    }
+    try j.record(11);
+    const data = try j.finish();
+    defer gpa.free(data);
+    try std.testing.expectError(error.TooLarge, decodePage(gpa, data, null, 64, null));
 }

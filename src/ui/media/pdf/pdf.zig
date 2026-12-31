@@ -278,7 +278,17 @@ pub const Document = struct {
         const box = p.shown.box;
         const info = doc.info(i) catch |e| return djvuError(e);
         const k = box[2] / @as(f32, @floatFromInt(info.width));
-        const words = doc.words(a, i) catch |e| return djvuError(e);
+        const all = doc.words(a, i) catch |e| return djvuError(e);
+        // The page's text held to what a PDF page's may keep: spans, then bytes (each a caret).
+        var words = all[0..@min(all.len, d.opts.limits.max_spans)];
+        var bytes: usize = 0;
+        for (words, 0..) |w, cut| {
+            bytes += w.text.len;
+            if (bytes > d.opts.limits.max_text) {
+                words = words[0..cut];
+                break;
+            }
+        }
         const spans = try a.alloc(content.Span, words.len);
         for (spans, words) |*sp, w| {
             const x0 = @as(f32, @floatFromInt(w.x0)) * k;
@@ -289,7 +299,8 @@ pub const Document = struct {
             var seen: usize = 0;
             for (w.text, 0..) |c, b| {
                 if (c & 0xc0 != 0x80) seen += 1;
-                carets[b] = width * @as(f32, @floatFromInt(seen - 1)) / @as(f32, @floatFromInt(@max(chars, 1)));
+                // A character's later bytes at its start (the text is UTF-8: a word starts on a character).
+                carets[b] = width * @as(f32, @floatFromInt(seen -| 1)) / @as(f32, @floatFromInt(@max(chars, 1)));
             }
             carets[w.text.len] = width;
             sp.* = .{ .text = w.text, .x = x0, .y = @as(f32, @floatFromInt(w.y0)) * k, .size = @as(f32, @floatFromInt(@max(w.y1 - w.y0, 1))) * k, .width = width, .carets = carets };

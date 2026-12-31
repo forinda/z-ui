@@ -504,7 +504,7 @@ fn openXps(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.D
 fn openDjvu(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.Document {
     const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
     errdefer if (!opts.borrow) gpa.free(kept);
-    var doc = pdf.Document.openDjvu(gpa, kept, .{}) catch |e| return switch (e) {
+    var doc = pdf.Document.openDjvu(gpa, kept, .{ .limits = .{ .image = .{ .max_pixels = opts.max_pixels } } }) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.Unsupported => error.Unsupported,
@@ -532,6 +532,10 @@ test "load (#980): a DjVu page or bundle a document, its pages a PDF's; sniffed 
     defer gpa.free(ind);
     ind[std.mem.indexOf(u8, ind, "DIRM").? + 8] &= 0x7f;
     try testing.expectError(error.Unsupported, load(gpa, ind, .{}));
+    // Past the caller's pixel cap: a page asked for is TooLarge.
+    var small = try load(gpa, file, .{ .max_pixels = 96 * 64 - 1 });
+    defer small.deinit(gpa);
+    try testing.expectError(error.TooLarge, small.value.document.page(gpa, 1));
 }
 
 test "load (#979): an XPS package a document, its pages a PDF's; a plain ZIP not one" {

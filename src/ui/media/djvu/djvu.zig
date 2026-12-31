@@ -479,7 +479,8 @@ const Reader = struct {
             if (z.start < 0 or z.start + len > r.text.len) return error.Malformed;
             const t = std.mem.trim(u8, r.text[@intCast(z.start)..@intCast(z.start + len)], " \t\r\n\x0b\x1d\x1e\x1f\x00");
             // Each step at most 2^16 from the last, at most `max_zones` of them: within an i64, held to an i32.
-            if (t.len > 0) try out.append(arena, .{ .text = t, .x0 = clampI32(z.x0), .y0 = clampI32(z.y0), .x1 = clampI32(z.x1), .y1 = clampI32(z.y1) });
+            // Text not UTF-8 left out: spans and search take UTF-8.
+            if (t.len > 0 and std.unicode.utf8ValidateSlice(t)) try out.append(arena, .{ .text = t, .x0 = clampI32(z.x0), .y0 = clampI32(z.y0), .x1 = clampI32(z.x1), .y1 = clampI32(z.y1) });
         }
         return z;
     }
@@ -670,4 +671,28 @@ test "djvu: every prefix and flipped bytes of documents never panic; out of memo
 test "djvu: a bundle whose directory names titles for its pages: each title read past, the pages where they were" {
     const c = try renderRef(@embedFile("../testdata/djvu/titled.djvu"), 1, @embedFile("../testdata/djvu/photo.ref.ppm"));
     try std.testing.expectEqual(@as(usize, 0), c.differ);
+}
+
+test "djvu: a text layer's words not UTF-8 left out (security review of #980)" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // TXTa: the text "\x80AB", version 1, a page zone holding one word zone over all of it.
+    const text = "\x80AB";
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    try b.appendSlice(gpa, &.{ 0, 0, text.len });
+    try b.appendSlice(gpa, text);
+    try b.append(gpa, 1);
+    const zone = struct {
+        fn put(l: *std.ArrayList(u8), g: std.mem.Allocator, kind: u8, start: u16, len: u24, kids: u24) !void {
+            try l.append(g, kind);
+            for ([_]u16{ 0x8000, 0x8000, 0x8000 + 10, 0x8000 + 10, 0x8000 + start }) |v| try l.appendSlice(g, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
+            for ([_]u24{ len, kids }) |v| try l.appendSlice(g, &std.mem.toBytes(std.mem.nativeToBig(u24, v))[0..3].*);
+        }
+    }.put;
+    try zone(&b, gpa, 1, 0, text.len, 1);
+    try zone(&b, gpa, 6, 0, text.len, 0);
+    const ws = try textWords(arena.allocator(), b.items);
+    try std.testing.expectEqual(@as(usize, 0), ws.len);
 }
