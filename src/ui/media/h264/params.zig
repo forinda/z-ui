@@ -238,10 +238,11 @@ pub fn parseSps(rbsp: []const u8, max_mbs: u64) Error!Sps {
     if (!try r.flag()) return error.Unsupported; // frame_mbs_only_flag: fields and MBAFF
     s.direct_8x8_inference = try r.flag();
     if (try r.flag()) { // frame_cropping_flag
-        s.crop_left = try r.ue() * 2;
-        s.crop_right = try r.ue() * 2;
-        s.crop_top = try r.ue() * 2;
-        s.crop_bottom = try r.ue() * 2;
+        // Each bounded before it's doubled (security review of #988), the sums checked after.
+        s.crop_left = try r.ueMax(s.width() / 2) * 2;
+        s.crop_right = try r.ueMax(s.width() / 2) * 2;
+        s.crop_top = try r.ueMax(s.height() / 2) * 2;
+        s.crop_bottom = try r.ueMax(s.height() / 2) * 2;
         if (@as(u64, s.crop_left) + s.crop_right >= s.width() or @as(u64, s.crop_top) + s.crop_bottom >= s.height()) return error.Malformed;
     }
     if (try r.flag()) vui(&r, &s) catch |e| switch (e) {
@@ -316,4 +317,51 @@ test "#988: a scaling list's default chosen by its first delta; one not sent fal
     try std.testing.expectEqualSlices(u8, &default_4x4_intra, &s.m4[1]);
     try std.testing.expectEqualSlices(u8, &default_4x4_inter, &s.m4[3]);
     try std.testing.expectEqualSlices(u8, &default_8x8_inter, &s.m8[1]);
+}
+
+/// Test-only: bits written most significant first, Exp-Golomb codes too.
+const TestBits = struct {
+    buf: [64]u8 = @splat(0),
+    at: usize = 0,
+    fn bits(w: *TestBits, v: u64, n: u6) void {
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            if ((v >> i) & 1 == 1) w.buf[w.at / 8] |= @as(u8, 0x80) >> @intCast(w.at % 8);
+            w.at += 1;
+        }
+    }
+    fn ue(w: *TestBits, v: u64) void {
+        const x = v + 1;
+        const len: u6 = @intCast(64 - @clz(x));
+        w.bits(0, len - 1);
+        w.bits(x, len);
+    }
+    fn done(w: *TestBits) []const u8 {
+        w.bits(1, 1);
+        return w.buf[0 .. (w.at + 7) / 8];
+    }
+};
+
+test "security review of #988: crop offsets near 2^32 refused, not doubled past a u32" {
+    var w: TestBits = .{};
+    w.bits(66, 8);
+    w.bits(0, 8);
+    w.bits(30, 8);
+    w.ue(0); // sps id
+    w.ue(0); // log2_max_frame_num - 4
+    w.ue(2); // poc type
+    w.ue(1); // references
+    w.bits(0, 1); // gaps
+    w.ue(3); // width in macroblocks - 1
+    w.ue(2); // height - 1
+    w.bits(1, 1); // frames only
+    w.bits(1, 1); // direct 8×8
+    w.bits(1, 1); // cropping
+    w.ue((1 << 31) + 7);
+    w.ue(0);
+    w.ue(0);
+    w.ue(0);
+    w.bits(0, 1); // no VUI
+    try std.testing.expectError(error.Malformed, parseSps(w.done(), 1 << 20));
 }

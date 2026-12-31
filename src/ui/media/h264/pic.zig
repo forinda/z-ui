@@ -91,6 +91,11 @@ pub const Picture = struct {
     output: bool = false,
     /// The packet's time it came with.
     pts: i64 = 0,
+    /// Its SPS's cropping (left, right, top, bottom, in luma samples) and colour (VUI's range and matrix), kept
+    /// with it: a later SPS may say otherwise (security review of #988).
+    crop: [4]u32 = .{ 0, 0, 0, 0 },
+    full_range: bool = false,
+    matrix: u8 = 2,
     /// Used by the decoder (in the DPB, or as the current picture).
     used: bool = false,
 

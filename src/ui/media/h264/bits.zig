@@ -24,7 +24,7 @@ pub fn unescape(nal: []const u8, out: []u8) []u8 {
         }
         out[n] = b;
         n += 1;
-        zeros = if (b == 0) zeros + 1 else 0;
+        zeros = if (b == 0) @min(zeros + 1, 2) else 0;
     }
     return out[0..n];
 }
@@ -127,6 +127,12 @@ test "#988: Exp-Golomb codes as §9.1 lists them" {
     for ([_]i32{ 0, 1, -1, 2, -2 }) |want| try std.testing.expectEqual(want, try r.se());
     var z: Reader = .{ .b = &.{ 0, 0, 0, 0, 0 } };
     try std.testing.expectError(error.Malformed, z.ue());
+}
+
+test "security review of #988: a long run of zero bytes unescaped without its count overflowing" {
+    const zeros: [600]u8 = @splat(0);
+    var out: [600]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 600), unescape(&zeros, &out).len);
 }
 
 test "#988: emulation prevention bytes removed; more_rbsp_data stops at the stop bit" {

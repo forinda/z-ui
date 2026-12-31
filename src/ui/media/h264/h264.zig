@@ -222,16 +222,14 @@ pub const Decoder = struct {
         const p = d.ready.orderedRemove(0);
         p.output = false;
         d.held = p;
-        if (d.spss[d.cur_sps] == null) return null;
-        const sps = &d.spss[d.cur_sps].?;
         d.shown = .{
             .picture = p,
-            .left = sps.crop_left,
-            .top = sps.crop_top,
-            .width = p.width - sps.crop_left - sps.crop_right,
-            .height = p.height - sps.crop_top - sps.crop_bottom,
-            .full_range = sps.full_range,
-            .matrix = sps.matrix,
+            .left = p.crop[0],
+            .top = p.crop[2],
+            .width = p.width - p.crop[0] - p.crop[1],
+            .height = p.height - p.crop[2] - p.crop[3],
+            .full_range = p.full_range,
+            .matrix = p.matrix,
             .pts = p.pts,
         };
         return &d.shown;
@@ -323,6 +321,9 @@ pub const Decoder = struct {
         }
         d.cur_sps = sps_id;
         d.cur_pps = pps_id;
+        // Security review of #988: references of another size (a new SPS without an IDR picture) are never
+        // used: their motion and macroblock state are another grid's.
+        for (d.pictures) |pp| if (pp) |x| if (x.width != sps.width() or x.height != sps.height()) d.unref(x);
         const p = try d.freePicture();
         const n = sps.width_mbs * sps.height_mbs;
         if (d.mbs.len != n) {
@@ -339,6 +340,9 @@ pub const Decoder = struct {
         d.next_id +%= 1;
         p.frame_num = h.frame_num;
         p.pts = d.pts;
+        p.crop = .{ sps.crop_left, sps.crop_right, sps.crop_top, sps.crop_bottom };
+        p.full_range = sps.full_range;
+        p.matrix = sps.matrix;
         d.cur = p;
         d.first = h.*;
         d.failed = false;
@@ -724,8 +728,8 @@ pub const Decoder = struct {
 };
 
 fn implicitWeights(cur_poc: i32, r0: mb.Ref, r1: mb.Ref) [2]i16 {
-    const tb = std.math.clamp(cur_poc - r0.poc, -128, 127);
-    const td = std.math.clamp(r1.poc - r0.poc, -128, 127);
+    const tb = mb.pocDiff(cur_poc, r0.poc);
+    const td = mb.pocDiff(r1.poc, r0.poc);
     if (td == 0 or r0.long or r1.long) return .{ 32, 32 };
     const tx = @divTrunc(16384 + @as(i32, @intCast(@abs(@divTrunc(td, 2)))), td);
     const dsf = std.math.clamp((tb * tx + 32) >> 6, -1024, 1023);
@@ -911,4 +915,58 @@ test "#988: reference lists: P by frame number, B by order count, list 1 the sam
     // One naming no picture refused.
     h.mods[0][0] = .{ .idc = 0, .value = 6 };
     try std.testing.expectError(error.Malformed, d.refList(sps, &h, 0, &out));
+}
+
+/// Test-only: the NAL units of an Annex B stream.
+fn nalUnits(bytes: []const u8, out: [][]const u8) [][]const u8 {
+    var n: usize = 0;
+    var start = nextStart(bytes, 0);
+    while (start) |st| : (start = nextStart(bytes, st)) {
+        const nx = nextStart(bytes, st);
+        var e = if (nx) |x| x - 3 else bytes.len;
+        while (e > st and bytes[e - 1] == 0) e -= 1;
+        if (n < out.len) {
+            out[n] = bytes[st..e];
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
+test "security review of #988: order counts far apart weigh without overflowing" {
+    const a: mb.Ref = .{ .pic = undefined, .poc = std.math.minInt(i32), .long = false };
+    const b: mb.Ref = .{ .pic = undefined, .poc = std.math.maxInt(i32), .long = false };
+    _ = implicitWeights(std.math.maxInt(i32), a, b);
+    _ = implicitWeights(std.math.minInt(i32), b, a);
+    try std.testing.expectEqual(@as(i32, 127), mb.pocDiff(std.math.maxInt(i32), std.math.minInt(i32)));
+    try std.testing.expectEqual(@as(i32, -128), mb.pocDiff(std.math.minInt(i32), std.math.maxInt(i32)));
+}
+
+test "security review of #988: a frame keeps its own cropping; references of another size never used" {
+    const gpa = std.testing.allocator;
+    var d = try Decoder.init(gpa, 1 << 16);
+    defer d.deinit();
+    // main.264's pictures (64×48, references and B-frames), then crop.264's sets (80×48 coded, 70×46 shown) and
+    // its slices that aren't IDR: their references would be main's.
+    try d.decode(@embedFile("../testdata/h264/main.264"), 0);
+    try d.endPicture();
+    var buf: [64][]const u8 = undefined;
+    for (nalUnits(@embedFile("../testdata/h264/crop.264"), &buf)) |u| {
+        const ty = u[0] & 31;
+        if (ty == 7 or ty == 8 or ty == 1) {
+            var annexb: [4096]u8 = undefined;
+            @memcpy(annexb[0..3], &[_]u8{ 0, 0, 1 });
+            @memcpy(annexb[3..][0..u.len], u);
+            d.decode(annexb[0 .. 3 + u.len], 1) catch {};
+        }
+    }
+    d.flush() catch {};
+    var n: usize = 0;
+    while (d.next()) |f| : (n += 1) {
+        if (f.pts == 0) {
+            try std.testing.expectEqual(@as(usize, 64), f.width);
+            try std.testing.expectEqual(@as(usize, 48), f.height);
+        }
+    }
+    try std.testing.expect(n >= 8);
 }

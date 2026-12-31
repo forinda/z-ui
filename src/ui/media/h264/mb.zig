@@ -940,6 +940,11 @@ fn skipMb(c: *Ctx, a: usize) Error!void {
     try predictInter(c, &cur);
 }
 
+/// The difference of two order counts held to −128..127 (tb and td, 8-198 to 8-202).
+pub fn pocDiff(a: i32, b: i32) i32 {
+    return @intCast(std.math.clamp(@as(i64, a) - b, -128, 127));
+}
+
 fn minPositive(x: i8, y: i8) i8 {
     return if (x >= 0 and y >= 0) @min(x, y) else @max(x, y);
 }
@@ -1001,8 +1006,8 @@ fn direct(c: *Ctx, cur: *Cur, q0: usize, nq: usize) Error!void {
         }
         const p0 = c.refs[0][@intCast(r0)];
         const p1 = c.refs[1][0];
-        const tb = std.math.clamp(c.cur.poc - p0.poc, -128, 127);
-        const td = std.math.clamp(p1.poc - p0.poc, -128, 127);
+        const tb = pocDiff(c.cur.poc, p0.poc);
+        const td = pocDiff(p1.poc, p0.poc);
         var mv0 = col.mv;
         var mv1: Mv = .{ 0, 0 };
         if (!(p0.long or td == 0)) {

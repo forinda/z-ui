@@ -110,18 +110,23 @@ pub const Engine = struct {
     fn expGolomb(e: *Engine, k_in: u5) Error!u32 {
         var k = k_in;
         var v: u64 = 0;
+        // Security review of #988: no level or vector difference needs more than 2^25 (8-bit levels stay
+        // under 2^16, vector differences under 2^15), so a suffix past it is refused, the sums it's added to
+        // never past an i32.
         while (e.bypass() == 1) {
             v += @as(u64, 1) << k;
             k += 1;
-            if (k > 30) return error.Malformed;
+            if (k > 24) return error.Malformed;
         }
         while (k > 0) {
             k -= 1;
             v += @as(u64, e.bypass()) << k;
         }
-        if (v > std.math.maxInt(u31)) return error.Malformed;
+        if (v > max_suffix) return error.Malformed;
         return @intCast(v);
     }
+
+    const max_suffix = 1 << 25;
 
     /// A motion vector difference component (UEG3, signed, uCoff 9): `base` ctxIdxOffset (40 or 47) and the
     /// first bin's ctxIdxInc from the neighbours' sum.
@@ -218,4 +223,28 @@ test "#988: a context initialized as §9.3.1.1 says, both ways round" {
     try std.testing.expectEqual(Ctx{ .state = 46, .mps = 0 }, e.ctx[0]);
     // ctxIdx 6 (m -28, n 127) at 26: pre = (-728 >> 4) + 127 = 81: state 17, MPS 1.
     try std.testing.expectEqual(Ctx{ .state = 17, .mps = 1 }, e.ctx[6]);
+}
+
+/// Test-only: bytes whose bypass bins, read from a fresh engine, are `bins` (most significant first). With
+/// the range at 510 throughout, the bins are the binary digits of the stream's value × 512 / 510 (§9.3.3.2.3).
+fn bypassStream(buf: []u8, bins: u64, n: u7) []const u8 {
+    const x: u256 = (@as(u256, bins) << 1) | 1; // the middle of the bins' interval
+    const t: u256 = x * 510; // n + 10 bits
+    const total: usize = @as(usize, n) + 10;
+    @memset(buf, 0);
+    for (0..total) |i| {
+        if ((t >> @intCast(total - 1 - i)) & 1 == 1) buf[i / 8] |= @as(u8, 0x80) >> @intCast(i % 8);
+    }
+    return buf[0 .. (total + 7) / 8 + 1];
+}
+
+test "security review of #988: an Exp-Golomb suffix past a level's range refused, never past an i32" {
+    var buf: [16]u8 = undefined;
+    // 30 ones, a zero, then 30 ones: 2^31 - 2, which 15 more would carry past an i32.
+    const bins: u64 = ((@as(u64, 1) << 30) - 1) << 31 | ((@as(u64, 1) << 30) - 1);
+    var e = Engine.init(bypassStream(&buf, bins, 61), 0, 26, 0);
+    try std.testing.expectError(error.Malformed, e.expGolomb(0));
+    // A small one still reads: 1, 1, 0, then 2 bits 10: 3 + 2 = 5.
+    var f = Engine.init(bypassStream(&buf, 0b11010, 5), 0, 26, 0);
+    try std.testing.expectEqual(@as(u32, 5), try f.expGolomb(0));
 }
