@@ -108,6 +108,8 @@ const Slot = struct {
     pos: f64 = 0,
     /// Seconds mixed since it started, was moved or went on after a pause (#1094): what of the latency is its own.
     mixed: f64 = 0,
+    /// #993: how fast it's read (its pitch with it), 1/16..16.
+    speed: f32 = 1,
     loop: bool,
     volume: f32,
     paused: bool,
@@ -227,8 +229,15 @@ pub const Mixer = struct {
     pub fn heard(m: *Mixer, v: Voice, latency_s: f64) ?f64 {
         const at = m.position(v) orelse return null;
         const s = m.get(v).?;
-        const lag = if (std.math.isFinite(latency_s)) std.math.clamp(latency_s, 0, s.mixed) else 0;
+        // The queue's time is the mix's: in the sound's, times its speed.
+        const lag = if (std.math.isFinite(latency_s)) std.math.clamp(latency_s * s.speed, 0, s.mixed) else 0;
         return @max(0, at - lag);
+    }
+
+    /// #993: reads a voice `speed` times as fast, its pitch moving with it (held to 1/16..16, NaN 1): a video
+    /// played faster or slower. ponytail: no time stretch keeping the pitch.
+    pub fn setSpeed(m: *Mixer, v: Voice, speed: f32) void {
+        if (m.get(v)) |s| s.speed = if (std.math.isNan(speed)) 1 else std.math.clamp(speed, 1.0 / 16.0, 16);
     }
 
     /// Whether a voice was paused or stopped since the last call.
@@ -259,7 +268,7 @@ pub const Mixer = struct {
                 .sound => |i| if (m.sounds[i]) |*p| mixPcm(s, p, out, gain) else true,
                 .stream => |cb| m.mixStream(cb, out, gain),
             };
-            if (ended) entry.* = null else s.mixed += @as(f64, @floatFromInt(out.len / channels)) / rate;
+            if (ended) entry.* = null else s.mixed += @as(f64, @floatFromInt(out.len / channels)) / rate * s.speed;
         }
         for (out) |*x| x.* = std.math.clamp(x.*, -1, 1);
     }
@@ -268,7 +277,7 @@ pub const Mixer = struct {
     fn mixPcm(s: *Slot, p: *const Pcm, out: []f32, gain: f32) bool {
         const n = p.frames();
         if (n == 0 or p.channels == 0) return true;
-        const step = @as(f64, @floatFromInt(p.rate)) / rate;
+        const step = @as(f64, @floatFromInt(p.rate)) / rate * s.speed;
         const len: f64 = @floatFromInt(n);
         var i: usize = 0;
         while (i < out.len) : (i += channels) {
@@ -497,6 +506,13 @@ pub const Audio = struct {
         a.mixer.seek(v, seconds);
     }
 
+    /// #993: a voice read `speed` times as fast (`Mixer.setSpeed`).
+    pub fn setSpeed(a: *Audio, v: Voice, speed: f32) void {
+        a.hold();
+        defer a.release();
+        a.mixer.setSpeed(v, speed);
+    }
+
     /// How far ahead of what's heard the mix runs: the server's queue; the manual backend's 0.
     pub fn latencyNs(a: *const Audio) u64 {
         return if (a.opts.backend == .manual) 0 else @as(u64, a.opts.latency_ms) * std.time.ns_per_ms;
@@ -710,6 +726,23 @@ test "#1094: what's heard lags the mix by the latency, but never before where it
     m.pause(v, true);
     m.pause(v, false); // a resume starts the lag again
     try testing.expectApproxEqAbs(@as(f64, 0.65), m.heard(v, 0.1).?, 1e-9);
+}
+
+test "#993: a voice's speed: read faster or slower (its pitch with it), held to 1/16..16; what's heard lags in its time" {
+    var m: Mixer = .{};
+    var samples: [rate * 4]f32 = @splat(0);
+    const v = try m.play(try m.adopt(testPcm(rate, 1, &samples)), .{});
+    m.setSpeed(v, 2);
+    var out: [rate / 10 * channels]f32 = undefined; // 100 ms of the mix: 200 ms of the sound
+    m.mix(&out);
+    try testing.expectApproxEqAbs(@as(f64, 0.2), m.position(v).?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.1), m.heard(v, 0.05).?, 1e-9);
+    m.setSpeed(v, 1000);
+    m.mix(&out); // held to 16: 1.6 s on
+    try testing.expectApproxEqAbs(@as(f64, 1.8), m.position(v).?, 1e-9);
+    m.setSpeed(v, std.math.nan(f32));
+    m.mix(&out);
+    try testing.expectApproxEqAbs(@as(f64, 1.9), m.position(v).?, 1e-9);
 }
 
 test "#1094: a sound's samples that aren't finite mix as silence" {

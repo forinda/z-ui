@@ -863,10 +863,16 @@ fn contains(list: []const []const u8, item: []const u8) bool {
 
 /// A container's sound: its Opus, else (#1095) its FLAC, else (#991) its Vorbis, else (#992) its AAC.
 fn containerSound(gpa: std.mem.Allocator, bytes: []const u8) !wav.Pcm {
-    return opus_file.decode(gpa, bytes, .{}) catch |e| switch (e) {
-        error.Unsupported => flac.decodeContainer(gpa, bytes, .{}) catch |f| switch (f) {
-            error.Unsupported => vorbis_file.decode(gpa, bytes, .{}) catch |v| switch (v) {
-                error.Unsupported => aac.decode(gpa, bytes, .{}),
+    return soundIn(gpa, bytes, false);
+}
+
+/// #993: the first audio track zui decodes of an Ogg, WebM, Matroska or MP4 file (Opus, FLAC, Vorbis, then AAC),
+/// decoded whole; `with_video` reads one beside a video too. `Unsupported` when none decodes.
+pub fn soundIn(gpa: std.mem.Allocator, bytes: []const u8, with_video: bool) !wav.Pcm {
+    return opus_file.decode(gpa, bytes, .{ .with_video = with_video }) catch |e| switch (e) {
+        error.Unsupported => flac.decodeContainer(gpa, bytes, .{ .with_video = with_video }) catch |f| switch (f) {
+            error.Unsupported => vorbis_file.decode(gpa, bytes, .{ .with_video = with_video }) catch |v| switch (v) {
+                error.Unsupported => aac.decode(gpa, bytes, .{ .with_video = with_video }),
                 else => v,
             },
             else => f,
