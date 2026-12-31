@@ -316,6 +316,8 @@ pub const media = struct {
     pub const subtitles = @import("media/subtitles.zig");
     /// #990: the Ogg container: its streams' packets, Opus, Vorbis, FLAC and Theora headers.
     pub const ogg = @import("media/ogg.zig");
+    /// #1095: FLAC decoded to samples (`decode`, `decodeContainer`, `seekOffset`).
+    pub const flac = @import("media/flac.zig");
     /// #1096: MP3 decoded to samples (`decode`, `probe`, `seekOffset`; `layer3`: the frame decoder).
     pub const mp3 = @import("media/mp3/mp3.zig");
     /// #990: Opus: packets (`opus.Decoder`), files as sounds (`opus.file.decode`), framing (`opus.packet`).
