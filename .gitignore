@@ -6,3 +6,4 @@ docs/superpowers/
 *.actual.png
 *.diff.png
 .claude/settings.local.json
+__pycache__/
