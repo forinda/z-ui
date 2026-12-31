@@ -5,9 +5,9 @@
 //! predicted and reconstructed into the frame. The loop filter, CDEF and
 //! loop restoration (filter.zig) then run over the whole frame.
 //!
-//! Only key and intra-only frames are read (obu.zig refuses others); a
-//! frame that allows intra block copy is `Unsupported` (`ponytail:`: its
-//! motion vector prediction is inter coding's). A tile's data that runs
+//! Inter frames' blocks take their mode info from inter.zig and their
+//! prediction from mc.zig, given a `Context` of the references; intra
+//! block copy predicts from the frame itself. A tile's data that runs
 //! out reads as zeros, as the symbol decoder pads it: the frame still
 //! decodes, its last blocks wrong.
 
@@ -17,6 +17,8 @@ const obu = @import("obu.zig");
 const symbol = @import("symbol.zig");
 const predict = @import("predict.zig");
 const transform = @import("transform.zig");
+const inter = @import("inter.zig");
+const mc = @import("mc.zig");
 
 pub const Error = obu.Error || error{ OutOfMemory, TooLarge };
 
@@ -32,7 +34,26 @@ pub const Mi = struct {
     seg: u3 = 0,
     pal: [2]u4 = .{ 0, 0 },
     delta_lf: [4]i8 = .{ 0, 0, 0, 0 },
+    // #987: inter coding.
+    /// Whether this frame's block here has been decoded yet (RefFrames written).
+    written: bool = false,
+    is_inter: bool = false,
+    skip_mode: bool = false,
+    /// RefFrames: INTRA_FRAME (0), LAST_FRAME..ALTREF_FRAME, NONE (-1).
+    ref_frame: [2]i8 = .{ t.INTRA_FRAME, NONE },
+    mv: [2]Mv = .{ .{ 0, 0 }, .{ 0, 0 } },
+    interp: [2]u8 = .{ 0, 0 },
+    comp_group: u1 = 0,
+    compound_idx: u1 = 0,
+    /// InterTxSizes: the transform size at this 4×4 (a tree's leaf for inter blocks).
+    inter_tx: u8 = 0,
 };
+
+/// A motion vector, row then column, in eighths of a luma sample.
+pub const Mv = [2]i32;
+
+/// RefFrame's "none": no second reference.
+pub const NONE: i8 = -1;
 
 /// A loop restoration unit's parameters (§5.11.58).
 pub const LrUnit = struct {
@@ -67,8 +88,18 @@ pub const Frame = struct {
     /// The tile the next tile group must start with: each tile is
     /// decoded once, in order.
     next_tile: u32 = 0,
+    /// #987: the frame's CDFs as its tiles start (made new, or loaded from
+    /// its primary reference by the caller), and the update tile's as it
+    /// ends (`saved_cdf`, frame_end_update_cdf's source).
+    cdf: *Cdfs,
+    saved_cdf: *Cdfs,
+    saved: bool = false,
+    /// What an inter frame predicts from; null for an intra frame.
+    ctx: ?*const Context = null,
 
     pub fn deinit(f: *Frame) void {
+        f.gpa.destroy(f.cdf);
+        f.gpa.destroy(f.saved_cdf);
         for (f.planes) |p| f.gpa.free(p.data);
         f.gpa.free(f.mi);
         f.gpa.free(f.tx_types);
@@ -83,10 +114,32 @@ pub const Frame = struct {
         return &f.mi[row * f.h.mi_cols + col];
     }
 
-    fn sub(f: *const Frame, plane: usize) [2]u1 {
+    pub fn sub(f: *const Frame, plane: usize) [2]u1 {
         if (plane == 0) return .{ 0, 0 };
         return .{ f.seq.color.subsampling_x, f.seq.color.subsampling_y };
     }
+};
+
+/// A reference picture an inter frame predicts from (#987): the frame as
+/// the reference update process kept it (LrFrame, upscaled_width ×
+/// frame_height).
+pub const Ref = struct {
+    planes: [3][]const u16,
+    stride: [3]usize,
+    upscaled_width: u32,
+    frame_width: u32,
+    frame_height: u32,
+};
+
+/// What an inter frame reads from the frames before it (#987).
+pub const Context = struct {
+    /// Per reference frame LAST_FRAME..ALTREF_FRAME (index ref - LAST_FRAME).
+    refs: [t.REFS_PER_FRAME]Ref,
+    /// MotionFieldMvs per reference frame (index ref - LAST_FRAME),
+    /// (mi_rows >> 1) × (mi_cols >> 1); empty when use_ref_frame_mvs is 0.
+    motion_field: [t.REFS_PER_FRAME][]const Mv = @splat(&.{}),
+    /// PrevSegmentIds, mi_rows × mi_cols; empty: all 0.
+    prev_segment_ids: []const u8 = &.{},
 };
 
 fn countUnits(unit: usize, size: usize) usize {
@@ -96,13 +149,16 @@ fn countUnits(unit: usize, size: usize) usize {
 /// Makes the frame's buffers: planes at the frame's size rounded up to
 /// whole superblocks, and its mode info. `max_pixels` bounds them first.
 pub fn initFrame(gpa: std.mem.Allocator, seq: *const obu.Sequence, h: *const obu.Frame, max_pixels: u64) Error!Frame {
-    if (h.allow_intrabc) return error.Unsupported;
     const sb: usize = if (seq.use_128x128_superblock) 128 else 64;
     const mi_cols: usize = h.mi_cols;
     const mi_rows: usize = h.mi_rows;
     const w = std.mem.alignForward(usize, mi_cols * 4, sb);
     const hh = std.mem.alignForward(usize, mi_rows * 4, sb);
-    if (@as(u64, w) * hh > max_pixels or @as(u64, h.upscaled_width) * h.frame_height > max_pixels) return error.TooLarge;
+    // The frame as shown within the limit; its planes (whole superblocks) at most a superblock's strip more
+    // along each side, so a 64 × 48 video fits a limit of 64 × 48.
+    const vis: u64 = @as(u64, h.upscaled_width) * h.frame_height;
+    const strips: u64 = @as(u64, sb) * (@as(u64, h.upscaled_width) + h.frame_height + sb);
+    if (vis > max_pixels or @as(u64, mi_cols) * 4 * mi_rows * 4 > max_pixels + strips or @as(u64, w) * hh > max_pixels + strips) return error.TooLarge;
     var f: Frame = .{
         .gpa = gpa,
         .seq = seq,
@@ -119,7 +175,14 @@ pub fn initFrame(gpa: std.mem.Allocator, seq: *const obu.Sequence, h: *const obu
         .lr = .{ &.{}, &.{}, &.{} },
         .lr_cols = .{ 0, 0, 0 },
         .lr_rows = .{ 0, 0, 0 },
+        .cdf = try gpa.create(Cdfs),
+        .saved_cdf = undefined,
     };
+    f.saved_cdf = gpa.create(Cdfs) catch |e| {
+        gpa.destroy(f.cdf);
+        return e;
+    };
+    f.cdf.* = .init(h.quant.base_q_idx);
     for (&f.planes) |*p| p.* = .{ .data = &.{}, .stride = 0 };
     errdefer f.deinit();
     const planes: usize = seq.color.num_planes;
@@ -159,8 +222,54 @@ fn TypeOfDefault(comptime name: []const u8) type {
     return @TypeOf(@field(t, name));
 }
 
-/// The CDFs a tile adapts as it reads (§8.2's Tile* copies).
-const Cdfs = struct {
+fn MvCdfs(comptime name: []const u8) type {
+    return [t.MV_CONTEXTS][2]TypeOfDefault(name);
+}
+
+/// The CDFs a tile adapts as it reads (§8.2's Tile* copies), a frame's
+/// (loaded from its primary reference or made new) and a reference's.
+pub const Cdfs = struct {
+    // #987: inter frames' own.
+    y_mode: TypeOfDefault("Default_Y_Mode_Cdf") = t.Default_Y_Mode_Cdf,
+    intrabc: TypeOfDefault("Default_Intrabc_Cdf") = t.Default_Intrabc_Cdf,
+    txfm_split: TypeOfDefault("Default_Txfm_Split_Cdf") = t.Default_Txfm_Split_Cdf,
+    segment_id_predicted: TypeOfDefault("Default_Segment_Id_Predicted_Cdf") = t.Default_Segment_Id_Predicted_Cdf,
+    new_mv: TypeOfDefault("Default_New_Mv_Cdf") = t.Default_New_Mv_Cdf,
+    zero_mv: TypeOfDefault("Default_Zero_Mv_Cdf") = t.Default_Zero_Mv_Cdf,
+    ref_mv: TypeOfDefault("Default_Ref_Mv_Cdf") = t.Default_Ref_Mv_Cdf,
+    drl_mode: TypeOfDefault("Default_Drl_Mode_Cdf") = t.Default_Drl_Mode_Cdf,
+    is_inter: TypeOfDefault("Default_Is_Inter_Cdf") = t.Default_Is_Inter_Cdf,
+    comp_mode: TypeOfDefault("Default_Comp_Mode_Cdf") = t.Default_Comp_Mode_Cdf,
+    skip_mode: TypeOfDefault("Default_Skip_Mode_Cdf") = t.Default_Skip_Mode_Cdf,
+    comp_ref: TypeOfDefault("Default_Comp_Ref_Cdf") = t.Default_Comp_Ref_Cdf,
+    comp_bwd_ref: TypeOfDefault("Default_Comp_Bwd_Ref_Cdf") = t.Default_Comp_Bwd_Ref_Cdf,
+    single_ref: TypeOfDefault("Default_Single_Ref_Cdf") = t.Default_Single_Ref_Cdf,
+    compound_mode: TypeOfDefault("Default_Compound_Mode_Cdf") = t.Default_Compound_Mode_Cdf,
+    interp_filter: TypeOfDefault("Default_Interp_Filter_Cdf") = t.Default_Interp_Filter_Cdf,
+    motion_mode: TypeOfDefault("Default_Motion_Mode_Cdf") = t.Default_Motion_Mode_Cdf,
+    mv_joint: [t.MV_CONTEXTS]TypeOfDefault("Default_Mv_Joint_Cdf") = @splat(t.Default_Mv_Joint_Cdf),
+    mv_class: [t.MV_CONTEXTS]TypeOfDefault("Default_Mv_Class_Cdf") = @splat(t.Default_Mv_Class_Cdf),
+    mv_class0_bit: MvCdfs("Default_Mv_Class0_Bit_Cdf") = @splat(@splat(t.Default_Mv_Class0_Bit_Cdf)),
+    mv_fr: [t.MV_CONTEXTS]TypeOfDefault("Default_Mv_Fr_Cdf") = @splat(t.Default_Mv_Fr_Cdf),
+    mv_class0_fr: [t.MV_CONTEXTS]TypeOfDefault("Default_Mv_Class0_Fr_Cdf") = @splat(t.Default_Mv_Class0_Fr_Cdf),
+    mv_class0_hp: MvCdfs("Default_Mv_Class0_Hp_Cdf") = @splat(@splat(t.Default_Mv_Class0_Hp_Cdf)),
+    mv_sign: MvCdfs("Default_Mv_Sign_Cdf") = @splat(@splat(t.Default_Mv_Sign_Cdf)),
+    mv_bit: MvCdfs("Default_Mv_Bit_Cdf") = @splat(@splat(t.Default_Mv_Bit_Cdf)),
+    mv_hp: MvCdfs("Default_Mv_Hp_Cdf") = @splat(@splat(t.Default_Mv_Hp_Cdf)),
+    inter_tx_set1: TypeOfDefault("Default_Inter_Tx_Type_Set1_Cdf") = t.Default_Inter_Tx_Type_Set1_Cdf,
+    inter_tx_set2: TypeOfDefault("Default_Inter_Tx_Type_Set2_Cdf") = t.Default_Inter_Tx_Type_Set2_Cdf,
+    inter_tx_set3: TypeOfDefault("Default_Inter_Tx_Type_Set3_Cdf") = t.Default_Inter_Tx_Type_Set3_Cdf,
+    use_obmc: TypeOfDefault("Default_Use_Obmc_Cdf") = t.Default_Use_Obmc_Cdf,
+    inter_intra: TypeOfDefault("Default_Inter_Intra_Cdf") = t.Default_Inter_Intra_Cdf,
+    comp_ref_type: TypeOfDefault("Default_Comp_Ref_Type_Cdf") = t.Default_Comp_Ref_Type_Cdf,
+    uni_comp_ref: TypeOfDefault("Default_Uni_Comp_Ref_Cdf") = t.Default_Uni_Comp_Ref_Cdf,
+    wedge_inter_intra: TypeOfDefault("Default_Wedge_Inter_Intra_Cdf") = t.Default_Wedge_Inter_Intra_Cdf,
+    comp_group_idx: TypeOfDefault("Default_Comp_Group_Idx_Cdf") = t.Default_Comp_Group_Idx_Cdf,
+    compound_idx: TypeOfDefault("Default_Compound_Idx_Cdf") = t.Default_Compound_Idx_Cdf,
+    compound_type: TypeOfDefault("Default_Compound_Type_Cdf") = t.Default_Compound_Type_Cdf,
+    inter_intra_mode: TypeOfDefault("Default_Inter_Intra_Mode_Cdf") = t.Default_Inter_Intra_Mode_Cdf,
+    wedge_index: TypeOfDefault("Default_Wedge_Index_Cdf") = t.Default_Wedge_Index_Cdf,
+
     intra_frame_y_mode: TypeOfDefault("Default_Intra_Frame_Y_Mode_Cdf") = t.Default_Intra_Frame_Y_Mode_Cdf,
     uv_cfl_no: TypeOfDefault("Default_Uv_Mode_Cfl_Not_Allowed_Cdf") = t.Default_Uv_Mode_Cfl_Not_Allowed_Cdf,
     uv_cfl: TypeOfDefault("Default_Uv_Mode_Cfl_Allowed_Cdf") = t.Default_Uv_Mode_Cfl_Allowed_Cdf,
@@ -220,7 +329,21 @@ const Cdfs = struct {
     coeff_base: @TypeOf(t.Default_Coeff_Base_Cdf[0]),
     coeff_br: @TypeOf(t.Default_Coeff_Br_Cdf[0]),
 
-    fn init(base_q_idx: u8) Cdfs {
+    /// load_cdfs: each CDF's symbol count set back to 0.
+    pub fn zeroCounters(c: *Cdfs) void {
+        inline for (@typeInfo(Cdfs).@"struct".field_names) |name| zeroIn(&@field(c, name));
+    }
+
+    fn zeroIn(x: anytype) void {
+        const T = @typeInfo(@TypeOf(x)).pointer.child;
+        if (@typeInfo(T).array.child == u16) {
+            x[x.len - 1] = 0;
+        } else {
+            for (x) |*e| zeroIn(e);
+        }
+    }
+
+    pub fn init(base_q_idx: u8) Cdfs {
         const i: usize = if (base_q_idx <= 20) 0 else if (base_q_idx <= 60) 1 else if (base_q_idx <= 120) 2 else 3;
         return .{
             .txb_skip = t.Default_Txb_Skip_Cdf[i],
@@ -248,7 +371,7 @@ fn blockH(b: usize) usize {
     return @as(usize, t.Num_4x4_Blocks_High[b]) * 4;
 }
 
-fn planeSize(bsize: usize, sx: u1, sy: u1) usize {
+pub fn planeSize(bsize: usize, sx: u1, sy: u1) usize {
     return t.Subsampled_Size[bsize][sx][sy];
 }
 
@@ -342,12 +465,22 @@ fn txSet(tx: usize, reduced: bool) u8 {
     return t.TX_SET_INTRA_1;
 }
 
+/// get_tx_set (§5.11.48), for an inter block or an intra one.
+fn txSetFor(tx: usize, reduced: bool, is_inter: bool) u8 {
+    if (!is_inter) return txSet(tx, reduced);
+    const up = t.Tx_Size_Sqr_Up[tx];
+    if (up > t.TX_32X32) return t.TX_SET_DCTONLY;
+    if (reduced or up == t.TX_32X32) return t.TX_SET_INTER_3;
+    if (t.Tx_Size_Sqr[tx] == t.TX_16X16) return t.TX_SET_INTER_2;
+    return t.TX_SET_INTER_1;
+}
+
 fn findTx(w: usize, h: usize) usize {
     for (0..t.TX_SIZES_ALL) |i| if (t.Tx_Width[i] == w and t.Tx_Height[i] == h) return i;
     return t.TX_4X4;
 }
 
-const Tile = struct {
+pub const Tile = struct {
     f: *Frame,
     sd: symbol.Decoder,
     cdf: Cdfs,
@@ -400,41 +533,87 @@ const Tile = struct {
     max_luma_h: usize = 0,
     quant: [1024]i32 = undefined,
 
-    fn h(tl: *const Tile) *const obu.Frame {
+    // #987: inter blocks (inter.zig reads their syntax, mc.zig predicts them).
+    above_seg_pred: []u8,
+    left_seg_pred: [32]u8 = @splat(0),
+    is_inter: bool = false,
+    use_intrabc: bool = false,
+    skip_mode: bool = false,
+    ref_frame: [2]i8 = .{ t.INTRA_FRAME, NONE },
+    mv: [2]Mv = .{ .{ 0, 0 }, .{ 0, 0 } },
+    interp: [2]u8 = .{ 0, 0 },
+    motion_mode: u8 = t.SIMPLE,
+    interintra: bool = false,
+    interintra_mode: u8 = 0,
+    wedge_interintra: bool = false,
+    wedge_index: u8 = 0,
+    wedge_sign: u1 = 0,
+    mask_type: u1 = 0,
+    comp_group: u1 = 0,
+    compound_idx: u1 = 1,
+    compound_type: u8 = t.COMPOUND_AVERAGE,
+    ref_mv_idx: usize = 0,
+    /// find_mv_stack's results.
+    stack: [t.MAX_REF_MV_STACK_SIZE][2]Mv = undefined,
+    weights: [t.MAX_REF_MV_STACK_SIZE]u32 = undefined,
+    num_mv_found: usize = 0,
+    new_mv_count: usize = 0,
+    global_mvs: [2]Mv = .{ .{ 0, 0 }, .{ 0, 0 } },
+    drl_ctx: [t.MAX_REF_MV_STACK_SIZE]u8 = undefined,
+    new_mv_ctx: usize = 0,
+    ref_mv_ctx: usize = 0,
+    zero_mv_ctx: usize = 0,
+    found_match: bool = false,
+    close_matches: usize = 0,
+    total_matches: usize = 0,
+    /// find_warp_samples's results, and the local warp they make.
+    num_samples: usize = 0,
+    num_samples_scanned: usize = 0,
+    cand_list: [t.LEAST_SQUARES_SAMPLES_MAX][4]i32 = undefined,
+    local_warp: [6]i32 = undefined,
+    local_valid: bool = false,
+    /// Prediction scratch: two references' samples before rounding, a
+    /// mask, a neighbour's overlapped prediction.
+    preds: [2][128 * 128]i32 = undefined,
+    mask: [128 * 128]u8 = undefined,
+    mc_tmp: [mc.mc_rows * 128]i32 = undefined,
+
+    pub fn h(tl: *const Tile) *const obu.Frame {
         return tl.f.h;
     }
 
-    fn sym(tl: *Tile, cdf: []u16) u32 {
+    pub fn sym(tl: *Tile, cdf: []u16) u32 {
         return tl.sd.symbol(cdf);
     }
 
-    fn lit(tl: *Tile, n: u5) u32 {
+    pub fn lit(tl: *Tile, n: u5) u32 {
         return tl.sd.literal(n);
     }
 
-    fn inside(tl: *const Tile, r: isize, c: isize) bool {
+    pub fn inside(tl: *const Tile, r: isize, c: isize) bool {
         return c >= @as(isize, @intCast(tl.col_start)) and c < @as(isize, @intCast(tl.col_end)) and
             r >= @as(isize, @intCast(tl.row_start)) and r < @as(isize, @intCast(tl.row_end));
     }
 
-    fn mi(tl: *const Tile, r: usize, c: usize) *Mi {
+    pub fn mi(tl: *const Tile, r: usize, c: usize) *Mi {
         return tl.f.miAt(r, c);
     }
 
-    fn sbSize(tl: *const Tile) u8 {
+    pub fn sbSize(tl: *const Tile) u8 {
         return if (tl.f.seq.use_128x128_superblock) t.BLOCK_128X128 else t.BLOCK_64X64;
     }
 
-    fn bd(tl: *const Tile) u5 {
+    pub fn bd(tl: *const Tile) u5 {
         return @intCast(tl.f.seq.color.bit_depth);
     }
 
-    fn segActive(tl: *const Tile, feature: usize) bool {
+    pub fn segActive(tl: *const Tile, feature: usize) bool {
         return tl.h().seg.enabled and tl.h().seg.feature_enabled[tl.seg][feature];
     }
 
     fn decodeTile(tl: *Tile) void {
         const nplanes: usize = tl.f.seq.color.num_planes;
+        @memset(tl.above_seg_pred, 0);
         for (0..nplanes) |p| {
             @memset(tl.above_level[p], 0);
             @memset(tl.above_dc[p], 0);
@@ -451,6 +630,7 @@ const Tile = struct {
                 @memset(tl.left_level[p], 0);
                 @memset(tl.left_dc[p], 0);
             }
+            @memset(&tl.left_seg_pred, 0);
             var c = tl.col_start;
             while (c < tl.col_end) : (c += sb4) {
                 tl.read_deltas = tl.h().delta_q_present;
@@ -488,7 +668,7 @@ const Tile = struct {
         }
     }
 
-    fn isDecoded(tl: *const Tile, p: usize, y: isize, x: isize) bool {
+    pub fn isDecoded(tl: *const Tile, p: usize, y: isize, x: isize) bool {
         if (y < -1 or x < -1 or y > 32 or x > 32) return false;
         return tl.decoded[p][@intCast(y + 1)][@intCast(x + 1)];
     }
@@ -631,20 +811,34 @@ const Tile = struct {
             tl.broken = true;
             return;
         }
-        tl.modeInfo();
+        if (f.h.frame_is_intra) tl.modeInfo() else inter.frameModeInfo(tl);
+        if (tl.broken) return;
         tl.paletteTokens();
-        tl.readTxSize();
+        tl.readBlockTxSize();
         if (tl.skip) tl.resetContext(bw4, bh4);
         const rows = @min(bh4, f.h.mi_rows - r);
         const cols = @min(bw4, f.h.mi_cols - c);
+        const compound = tl.ref_frame[1] > t.INTRA_FRAME;
         for (0..rows) |y| for (0..cols) |x| {
             const m = tl.mi(r + y, c + x);
             m.y_mode = tl.y_mode;
-            if (tl.has_chroma) m.uv_mode = tl.uv_mode;
+            if (tl.ref_frame[0] == t.INTRA_FRAME and tl.has_chroma) m.uv_mode = tl.uv_mode;
+            m.ref_frame = tl.ref_frame;
+            m.written = true;
+            if (tl.is_inter) {
+                m.comp_group = tl.comp_group;
+                m.compound_idx = tl.compound_idx;
+                m.interp = tl.interp;
+                m.mv[0] = tl.mv[0];
+                if (compound) m.mv[1] = tl.mv[1];
+            }
         };
+        if (tl.is_inter) mc.computePrediction(tl);
         tl.residual();
         for (0..rows) |y| for (0..cols) |x| {
             const m = tl.mi(r + y, c + x);
+            m.is_inter = tl.is_inter;
+            m.skip_mode = tl.skip_mode;
             m.skip = tl.skip;
             m.tx_size = tl.tx_size;
             m.size = bsize;
@@ -675,6 +869,13 @@ const Tile = struct {
     fn modeInfo(tl: *Tile) void {
         const h_ = tl.h();
         tl.skip = false;
+        tl.is_inter = false;
+        tl.use_intrabc = false;
+        tl.skip_mode = false;
+        tl.ref_frame = .{ t.INTRA_FRAME, NONE };
+        tl.motion_mode = t.SIMPLE;
+        tl.interintra = false;
+        tl.compound_type = t.COMPOUND_AVERAGE;
         if (h_.seg.seg_id_pre_skip) tl.segmentId();
         tl.readSkip();
         if (!h_.seg.seg_id_pre_skip) tl.segmentId();
@@ -682,9 +883,29 @@ const Tile = struct {
         tl.readDeltaQ();
         tl.readDeltaLf();
         tl.read_deltas = false;
+        if (h_.allow_intrabc and tl.sym(&tl.cdf.intrabc) == 1) {
+            tl.use_intrabc = true;
+            tl.is_inter = true;
+            tl.y_mode = t.DC_PRED;
+            tl.uv_mode = t.DC_PRED;
+            tl.pal_y = 0;
+            tl.pal_uv = 0;
+            tl.filter_mode = null;
+            tl.angle_y = 0;
+            tl.angle_uv = 0;
+            tl.interp = .{ t.BILINEAR, t.BILINEAR };
+            inter.intraBlockCopy(tl);
+            return;
+        }
         const above_mode: u8 = if (tl.avail_u) tl.mi(tl.row - 1, tl.col).y_mode else t.DC_PRED;
         const left_mode: u8 = if (tl.avail_l) tl.mi(tl.row, tl.col - 1).y_mode else t.DC_PRED;
         tl.y_mode = @intCast(tl.sym(&tl.cdf.intra_frame_y_mode[t.Intra_Mode_Context[above_mode]][t.Intra_Mode_Context[left_mode]]));
+        tl.intraInfo();
+    }
+
+    /// The rest of intra_frame_mode_info and intra_block_mode_info, after y_mode.
+    pub fn intraInfo(tl: *Tile) void {
+        const h_ = tl.h();
         tl.angle_y = tl.angleInfo(tl.y_mode);
         tl.uv_mode = t.DC_PRED;
         tl.angle_uv = 0;
@@ -728,11 +949,20 @@ const Tile = struct {
         }
     }
 
-    fn segmentId(tl: *Tile) void {
+    pub fn segmentId(tl: *Tile) void {
         const h_ = tl.h();
         if (!h_.seg.enabled) {
             tl.seg = 0;
         } else {
+            tl.readSegmentId();
+        }
+        tl.lossless = h_.lossless[tl.seg];
+    }
+
+    /// read_segment_id (§5.11.9).
+    pub fn readSegmentId(tl: *Tile) void {
+        const h_ = tl.h();
+        {
             const prev_ul: i32 = if (tl.avail_u and tl.avail_l) tl.mi(tl.row - 1, tl.col - 1).seg else -1;
             const prev_u: i32 = if (tl.avail_u) tl.mi(tl.row - 1, tl.col).seg else -1;
             const prev_l: i32 = if (tl.avail_l) tl.mi(tl.row, tl.col - 1).seg else -1;
@@ -746,10 +976,9 @@ const Tile = struct {
                 tl.seg = @intCast(std.math.clamp(v, 0, 7));
             }
         }
-        tl.lossless = h_.lossless[tl.seg];
     }
 
-    fn readSkip(tl: *Tile) void {
+    pub fn readSkip(tl: *Tile) void {
         if (tl.h().seg.seg_id_pre_skip and tl.segActive(t.SEG_LVL_SKIP)) {
             tl.skip = true;
             return;
@@ -760,7 +989,7 @@ const Tile = struct {
         tl.skip = tl.sym(&tl.cdf.skip[ctx]) == 1;
     }
 
-    fn readCdef(tl: *Tile) void {
+    pub fn readCdef(tl: *Tile) void {
         const h_ = tl.h();
         if (tl.skip or h_.coded_lossless or !tl.f.seq.enable_cdef or h_.allow_intrabc) return;
         const f = tl.f;
@@ -778,7 +1007,7 @@ const Tile = struct {
         }
     }
 
-    fn readDeltaQ(tl: *Tile) void {
+    pub fn readDeltaQ(tl: *Tile) void {
         const h_ = tl.h();
         if (tl.size == tl.sbSize() and tl.skip) return;
         if (!tl.read_deltas) return;
@@ -794,7 +1023,7 @@ const Tile = struct {
         }
     }
 
-    fn readDeltaLf(tl: *Tile) void {
+    pub fn readDeltaLf(tl: *Tile) void {
         const h_ = tl.h();
         if (tl.size == tl.sbSize() and tl.skip) return;
         if (!tl.read_deltas or !h_.delta_lf_present) return;
@@ -814,7 +1043,79 @@ const Tile = struct {
         }
     }
 
-    fn readTxSize(tl: *Tile) void {
+    /// read_block_tx_size (§5.11.16): InterTxSizes written as it goes.
+    fn readBlockTxSize(tl: *Tile) void {
+        const f = tl.f;
+        const bw4: usize = t.Num_4x4_Blocks_Wide[tl.size];
+        const bh4: usize = t.Num_4x4_Blocks_High[tl.size];
+        if (tl.h().tx_mode == t.TX_MODE_SELECT and tl.size > t.BLOCK_4X4 and tl.is_inter and !tl.skip and !tl.lossless) {
+            const max_tx: u8 = t.Max_Tx_Size_Rect[tl.size];
+            const tw4: usize = t.Tx_Width[max_tx] / 4;
+            const th4: usize = t.Tx_Height[max_tx] / 4;
+            var row = tl.row;
+            while (row < tl.row + bh4) : (row += th4) {
+                var col = tl.col;
+                while (col < tl.col + bw4) : (col += tw4) tl.readVarTxSize(row, col, max_tx, 0);
+            }
+        } else {
+            tl.readTxSize(!tl.skip or !tl.is_inter);
+            for (tl.row..@min(tl.row + bh4, f.h.mi_rows)) |row| for (tl.col..@min(tl.col + bw4, f.h.mi_cols)) |col| {
+                tl.mi(row, col).inter_tx = tl.tx_size;
+            };
+        }
+    }
+
+    fn readVarTxSize(tl: *Tile, row: usize, col: usize, tx: u8, depth: usize) void {
+        const f = tl.f;
+        if (row >= f.h.mi_rows or col >= f.h.mi_cols) return;
+        var split = false;
+        if (tx != t.TX_4X4 and depth != t.MAX_VARTX_DEPTH) {
+            const above = tl.aboveTxWidth(row, col) < t.Tx_Width[tx];
+            const left = tl.leftTxHeight(row, col) < t.Tx_Height[tx];
+            const size = @min(64, @max(blockW(tl.size), blockH(tl.size)));
+            const max_tx = findTx(size, size);
+            const sqr_up: usize = t.Tx_Size_Sqr_Up[tx];
+            const ctx = @as(usize, @intFromBool(sqr_up != max_tx)) * 3 + (t.TX_SIZES - 1 - max_tx) * 6 + @intFromBool(above) + @intFromBool(left);
+            split = tl.sym(&tl.cdf.txfm_split[@min(ctx, t.TXFM_PARTITION_CONTEXTS - 1)]) == 1;
+        }
+        const w4: usize = t.Tx_Width[tx] / 4;
+        const h4: usize = t.Tx_Height[tx] / 4;
+        if (split) {
+            const sub: u8 = t.Split_Tx_Size[tx];
+            const sw: usize = t.Tx_Width[sub] / 4;
+            const sh: usize = t.Tx_Height[sub] / 4;
+            var i: usize = 0;
+            while (i < h4) : (i += sh) {
+                var j: usize = 0;
+                while (j < w4) : (j += sw) tl.readVarTxSize(row + i, col + j, sub, depth + 1);
+            }
+        } else {
+            for (row..@min(row + h4, f.h.mi_rows)) |r| for (col..@min(col + w4, f.h.mi_cols)) |c| {
+                tl.mi(r, c).inter_tx = tx;
+            };
+            tl.tx_size = tx;
+        }
+    }
+
+    fn aboveTxWidth(tl: *const Tile, row: usize, col: usize) usize {
+        if (row == tl.row) {
+            if (!tl.avail_u) return 64;
+            const m = tl.mi(row - 1, col);
+            if (m.skip and m.is_inter) return blockW(m.size);
+        }
+        return t.Tx_Width[tl.mi(row - 1, col).inter_tx];
+    }
+
+    fn leftTxHeight(tl: *const Tile, row: usize, col: usize) usize {
+        if (col == tl.col) {
+            if (!tl.avail_l) return 64;
+            const m = tl.mi(row, col - 1);
+            if (m.skip and m.is_inter) return blockH(m.size);
+        }
+        return t.Tx_Height[tl.mi(row, col - 1).inter_tx];
+    }
+
+    fn readTxSize(tl: *Tile, allow_select: bool) void {
         if (tl.lossless) {
             tl.tx_size = t.TX_4X4;
             return;
@@ -822,9 +1123,9 @@ const Tile = struct {
         const max_rect: u8 = t.Max_Tx_Size_Rect[tl.size];
         const max_depth: usize = t.Max_Tx_Depth[tl.size];
         tl.tx_size = max_rect;
-        if (tl.size > t.BLOCK_4X4 and tl.h().tx_mode == t.TX_MODE_SELECT) {
-            const above_w: usize = if (tl.avail_u) t.Tx_Width[tl.mi(tl.row - 1, tl.col).tx_size] else 0;
-            const left_h: usize = if (tl.avail_l) t.Tx_Height[tl.mi(tl.row, tl.col - 1).tx_size] else 0;
+        if (tl.size > t.BLOCK_4X4 and allow_select and tl.h().tx_mode == t.TX_MODE_SELECT) {
+            const above_w: usize = if (!tl.avail_u) 0 else if (tl.mi(tl.row - 1, tl.col).is_inter) blockW(tl.mi(tl.row - 1, tl.col).size) else tl.aboveTxWidth(tl.row, tl.col);
+            const left_h: usize = if (!tl.avail_l) 0 else if (tl.mi(tl.row, tl.col - 1).is_inter) blockH(tl.mi(tl.row, tl.col - 1).size) else tl.leftTxHeight(tl.row, tl.col);
             const ctx: usize = @as(usize, @intFromBool(above_w >= t.Tx_Width[max_rect])) + @intFromBool(left_h >= t.Tx_Height[max_rect]);
             const depth = switch (max_depth) {
                 4 => tl.sym(&tl.cdf.tx_64x64[ctx]),
@@ -875,7 +1176,7 @@ const Tile = struct {
         return n;
     }
 
-    fn clip1(tl: *const Tile, v: i64) u16 {
+    pub fn clip1(tl: *const Tile, v: i64) u16 {
         return @intCast(std.math.clamp(v, 0, (@as(i64, 1) << tl.bd()) - 1));
     }
 
@@ -987,7 +1288,7 @@ const Tile = struct {
         };
     }
 
-    fn ns(tl: *Tile, n: u32) u32 {
+    pub fn ns(tl: *Tile, n: u32) u32 {
         const w: u5 = @intCast(std.math.log2_int(u32, n) + 1);
         const m = (@as(u32, 1) << w) - n;
         const v = tl.lit(w - 1);
@@ -1050,6 +1351,10 @@ const Tile = struct {
                 const n4h: usize = t.Num_4x4_Blocks_High[psz];
                 const base_x = (tl.col >> s[0]) * 4;
                 const base_y = (tl.row >> s[1]) * 4;
+                if (tl.is_inter and !tl.lossless and p == 0) {
+                    tl.transformTree((tl.col + (cx << 4)) * 4, (tl.row + (cy << 4)) * 4, n4w * 4, n4h * 4);
+                    continue;
+                }
                 var y: usize = 0;
                 while (y < n4h) : (y += step_y) {
                     var x: usize = 0;
@@ -1060,13 +1365,33 @@ const Tile = struct {
         };
     }
 
+    fn transformTree(tl: *Tile, x: usize, y: usize, w: usize, hh: usize) void {
+        const f = tl.f;
+        if (x >= f.h.mi_cols * 4 or y >= f.h.mi_rows * 4) return;
+        const luma: u8 = tl.mi(y >> 2, x >> 2).inter_tx;
+        if (w <= t.Tx_Width[luma] and hh <= t.Tx_Height[luma]) {
+            tl.transformBlock(0, x, y, @intCast(findTx(w, hh)), 0, 0);
+        } else if (w > hh) {
+            tl.transformTree(x, y, w / 2, hh);
+            tl.transformTree(x + w / 2, y, w / 2, hh);
+        } else if (w < hh) {
+            tl.transformTree(x, y, w, hh / 2);
+            tl.transformTree(x, y + hh / 2, w, hh / 2);
+        } else {
+            tl.transformTree(x, y, w / 2, hh / 2);
+            tl.transformTree(x + w / 2, y, w / 2, hh / 2);
+            tl.transformTree(x, y + hh / 2, w / 2, hh / 2);
+            tl.transformTree(x + w / 2, y + hh / 2, w / 2, hh / 2);
+        }
+    }
+
     fn smoothAt(tl: *const Tile, r: usize, c: usize, plane: usize) bool {
         const m = tl.mi(r, c);
         const mode = if (plane == 0) m.y_mode else m.uv_mode;
         return mode == t.SMOOTH_PRED or mode == t.SMOOTH_V_PRED or mode == t.SMOOTH_H_PRED;
     }
 
-    fn filterType(tl: *const Tile, plane: usize) bool {
+    pub fn filterType(tl: *const Tile, plane: usize) bool {
         const sx = tl.f.seq.color.subsampling_x;
         const sy = tl.f.seq.color.subsampling_y;
         var above = false;
@@ -1109,7 +1434,9 @@ const Tile = struct {
         if (start_x >= max_x or start_y >= max_y) return;
         const pl = f.planes[plane];
         const pal = if (plane == 0) tl.pal_y else tl.pal_uv;
-        if (pal > 0) {
+        if (tl.is_inter) {
+            // Predicted already (mc.computePrediction).
+        } else if (pal > 0) {
             const w: usize = t.Tx_Width[tx];
             const hh: usize = t.Tx_Height[tx];
             const map = if (plane == 0) &tl.map_y else &tl.map_uv;
@@ -1141,7 +1468,7 @@ const Tile = struct {
                 predict.cfl(pl, f.planes[0], start_x, start_y, log2w, log2h, s[0], s[1], tl.max_luma_w, tl.max_luma_h, if (plane == 1) tl.cfl_u else tl.cfl_v, tl.bd());
             }
         }
-        if (plane == 0) {
+        if (plane == 0 and !tl.is_inter) {
             tl.max_luma_w = start_x + step_x * 4;
             tl.max_luma_h = start_y + step_y * 4;
         }
@@ -1162,8 +1489,16 @@ const Tile = struct {
 
     fn txTypeOf(tl: *const Tile, plane: usize, tx: u8, x4: usize, y4: usize) u8 {
         if (tl.lossless or t.Tx_Size_Sqr_Up[tx] > t.TX_32X32) return t.DCT_DCT;
-        const set = txSet(tx, tl.h().reduced_tx_set);
+        const set = txSetFor(tx, tl.h().reduced_tx_set, tl.is_inter);
         if (plane == 0) return tl.f.tx_types[y4 * (tl.f.width[0] / 4) + x4];
+        if (tl.is_inter) {
+            const s = tl.f.sub(plane);
+            const lx = @max(tl.col, x4 << s[0]);
+            const ly = @max(tl.row, y4 << s[1]);
+            const ty = tl.f.tx_types[ly * (tl.f.width[0] / 4) + lx];
+            if (t.Tx_Type_In_Set_Inter[set][ty] == 0) return t.DCT_DCT;
+            return ty;
+        }
         const ty: u8 = t.Mode_To_Txfm[tl.uv_mode];
         if (t.Tx_Type_In_Set_Intra[set][ty] == 0) return t.DCT_DCT;
         return ty;
@@ -1171,10 +1506,17 @@ const Tile = struct {
 
     fn readTxType(tl: *Tile, x4: usize, y4: usize, tx: u8) void {
         const h_ = tl.h();
-        const set = txSet(tx, h_.reduced_tx_set);
+        const set = txSetFor(tx, h_.reduced_tx_set, tl.is_inter);
         var ty: u8 = t.DCT_DCT;
         const q = if (h_.seg.enabled) obu.qindex(h_, true, tl.seg, tl.current_q) else h_.quant.base_q_idx;
-        if (set > 0 and q > 0) {
+        if (set > 0 and q > 0 and tl.is_inter) {
+            const sqr = t.Tx_Size_Sqr[tx];
+            ty = switch (set) {
+                t.TX_SET_INTER_1 => t.Tx_Type_Inter_Inv_Set1[tl.sym(&tl.cdf.inter_tx_set1[@min(sqr, 1)])],
+                t.TX_SET_INTER_2 => t.Tx_Type_Inter_Inv_Set2[tl.sym(&tl.cdf.inter_tx_set2)],
+                else => t.Tx_Type_Inter_Inv_Set3[tl.sym(&tl.cdf.inter_tx_set3[@min(sqr, 3)])],
+            };
+        } else if (set > 0 and q > 0) {
             const dir: u8 = if (tl.filter_mode) |fm| t.Filter_Intra_Mode_To_Intra_Dir[fm] else tl.y_mode;
             const sqr = t.Tx_Size_Sqr[tx];
             if (set == t.TX_SET_INTRA_1) {
@@ -1626,6 +1968,8 @@ pub fn tileGroup(f: *Frame, data: []const u8) Error!void {
     try r.alignByte();
     var at = r.bytePos();
     const gpa = f.gpa;
+    const seg_pred = try gpa.alloc(u8, f.width[0] / 4 + 32);
+    defer gpa.free(seg_pred);
     var ctx: [4][3][]u8 = undefined;
     for (0..4) |i| for (0..3) |p| {
         ctx[i][p] = &.{};
@@ -1660,7 +2004,7 @@ pub fn tileGroup(f: *Frame, data: []const u8) Error!void {
         tile.* = .{
             .f = f,
             .sd = .init(data[at..][0..size], h.disable_cdf_update),
-            .cdf = .init(h.quant.base_q_idx),
+            .cdf = f.cdf.*,
             .row_start = h.tile.mi_row_starts[row],
             .row_end = @min(h.tile.mi_row_starts[row + 1], h.mi_rows),
             .col_start = h.tile.mi_col_starts[col],
@@ -1670,9 +2014,14 @@ pub fn tileGroup(f: *Frame, data: []const u8) Error!void {
             .above_dc = .{ ctx[1][0], ctx[1][1], ctx[1][2] },
             .left_level = .{ ctx[2][0], ctx[2][1], ctx[2][2] },
             .left_dc = .{ ctx[3][0], ctx[3][1], ctx[3][2] },
+            .above_seg_pred = seg_pred,
         };
         tile.decodeTile();
         if (tile.broken) return error.Malformed;
+        if (n == h.tile.context_update_tile_id) {
+            f.saved_cdf.* = tile.cdf;
+            f.saved = true;
+        }
         at += size;
     }
     f.next_tile = end + 1;
