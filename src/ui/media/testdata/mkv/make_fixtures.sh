@@ -16,6 +16,9 @@ ffmpeg -v error -y -f lavfi -i testsrc=size=64x48:rate=10:duration=1 \
 # The same cues and video, every packet 5 s later: captions timed from the video's first frame.
 ffmpeg -v error -y -f lavfi -i testsrc=size=64x48:rate=10:duration=1 -i "$T/s.vtt" -output_ts_offset 5 \
   -c:v libvpx -g 4 -b:v 100k -c:s webvtt -fflags +bitexact -map_metadata -1 vtt_offset.webm
+# Review of #1109: the sound's blocks starting half a second after the picture's.
+ffmpeg -v error -y -f lavfi -i testsrc=size=64x48:rate=10:duration=1 -itsoffset 0.5 -f lavfi -i sine=frequency=440:duration=0.5 \
+  -c:v libvpx -g 4 -b:v 100k -c:a libopus -b:a 16k -fflags +bitexact -map_metadata -1 late_sound.webm
 # Each probe checked before its lines are written (a pipe's status is its last command's), the listing
 # replaced only once every probe has worked.
 : > "$T/packets.txt"

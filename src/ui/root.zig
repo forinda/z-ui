@@ -627,6 +627,7 @@ test {
     _ = @import("widgets/drop_zone.zig");
     _ = @import("widgets/captions.zig");
     _ = @import("widgets/video_player.zig");
+    _ = @import("widgets/audio_player.zig");
     _ = @import("core/Task.zig");
     _ = @import("media/thumbnail.zig");
     _ = @import("icons/icons.zig");
@@ -665,6 +666,7 @@ test {
     _ = @import("media/zip.zig");
     _ = @import("media/xps/xps.zig");
     _ = @import("media/av1/av1.zig");
+    _ = @import("media/h264/h264.zig");
     _ = @import("media/jxl/jxl.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");

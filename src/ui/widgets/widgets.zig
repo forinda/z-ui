@@ -193,6 +193,12 @@ pub const VideoOptions = @import("video_player.zig").Options;
 pub const VideoResult = @import("video_player.zig").Result;
 /// A caption track a player offers: its menu label and cues.
 pub const VideoCaptionTrack = @import("video_player.zig").CaptionTrack;
+/// #1094: a sound played through `zui.audio` in a rect: play, the time, a seek bar over its levels, volume.
+pub const audioPlayer = @import("audio_player.zig").audioPlayer;
+/// #1094: an audio player's state: its sound loaded into an `Audio`, its voice, place and volume.
+pub const AudioView = @import("audio_player.zig").AudioView;
+/// `audioPlayer`'s options.
+pub const AudioOptions = @import("audio_player.zig").Options;
 pub const focusEdge = @import("common.zig").focusEdge;
 pub const focusOutline = @import("common.zig").focusOutline;
 pub const focusEdgeWith = @import("common.zig").focusEdgeWith;

@@ -863,10 +863,16 @@ fn contains(list: []const []const u8, item: []const u8) bool {
 
 /// A container's sound: its Opus, else (#1095) its FLAC, else (#991) its Vorbis, else (#992) its AAC.
 fn containerSound(gpa: std.mem.Allocator, bytes: []const u8) !wav.Pcm {
-    return opus_file.decode(gpa, bytes, .{}) catch |e| switch (e) {
-        error.Unsupported => flac.decodeContainer(gpa, bytes, .{}) catch |f| switch (f) {
-            error.Unsupported => vorbis_file.decode(gpa, bytes, .{}) catch |v| switch (v) {
-                error.Unsupported => aac.decode(gpa, bytes, .{}),
+    return soundIn(gpa, bytes, false);
+}
+
+/// #993: the first audio track zui decodes of an Ogg, WebM, Matroska or MP4 file (Opus, FLAC, Vorbis, then AAC),
+/// decoded whole; `with_video` reads one beside a video too. `Unsupported` when none decodes.
+pub fn soundIn(gpa: std.mem.Allocator, bytes: []const u8, with_video: bool) !wav.Pcm {
+    return opus_file.decode(gpa, bytes, .{ .with_video = with_video }) catch |e| switch (e) {
+        error.Unsupported => flac.decodeContainer(gpa, bytes, .{ .with_video = with_video }) catch |f| switch (f) {
+            error.Unsupported => vorbis_file.decode(gpa, bytes, .{ .with_video = with_video }) catch |v| switch (v) {
+                error.Unsupported => aac.decode(gpa, bytes, .{ .with_video = with_video }),
                 else => v,
             },
             else => f,
@@ -961,10 +967,19 @@ test "#984: WebM and Matroska known by their DocType; #985: a WebM's VP8 loaded 
     try testing.expectEqual(Media.Size{ .w = 64, .h = 48 }, m.size());
 }
 
-test "#983: MP4 and QuickTime known by their brands, HEIF's left to HEIF; H.264 not decoded yet" {
+test "#983: MP4 and QuickTime known by their brands, HEIF's left to HEIF" {
     try testing.expectEqual(Kind.mp4, sniff(@embedFile("testdata/mp4/h264_aac.mp4")).?);
     try testing.expectEqual(Kind.mp4, sniff(@embedFile("testdata/mp4/frag.mp4")).?);
     try testing.expectEqual(Kind.quicktime, sniff(@embedFile("testdata/mp4/rot.mov")).?);
     try testing.expectEqual(Kind.avif, sniff(@embedFile("testdata/heif/basic.avif")).?);
-    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/mp4/av1.mp4"), .{}));
+    // #988: H.264 plays.
+    {
+        var h = try load(testing.allocator, @embedFile("testdata/mp4/h264_aac.mp4"), .{});
+        defer h.deinit(testing.allocator);
+        try testing.expect(h.value == .video);
+    }
+    // #987: AV1 plays.
+    var m = try load(testing.allocator, @embedFile("testdata/mp4/av1.mp4"), .{});
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(Media.Size{ .w = 64, .h = 48 }, m.size());
 }
