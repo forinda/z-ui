@@ -102,8 +102,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!w
     const d = try gpa.create(Decoder);
     defer gpa.destroy(d);
     d.* = .{ .info = meta.info };
-    const budget = workBudget(frames.len);
-    while (frames.len >= 2 and d.spent <= budget) {
+    while (frames.len >= 2 and d.withinBudget()) {
         if (d.frame(gpa, frames, &out)) |used| {
             frames = frames[used..];
         } else |e| switch (e) {
@@ -177,12 +176,6 @@ fn nextSync(b: []const u8, from: usize) usize {
         if (b[i] == 0xff and b[i + 1] & 0xfe == 0xf8) return i;
     }
     return b.len;
-}
-
-/// The bits frames may read in all for `len` bytes of them: each bit eight times over (resyncing past a bad frame
-/// reads its bytes again), and a frame's worth more.
-fn workBudget(len: usize) u64 {
-    return @as(u64, len) * 64 + max_block * max_channels * 33;
 }
 
 /// Decoded samples gathered as f32, within the budget.
@@ -279,14 +272,24 @@ fn crc16(b: []const u8) u16 {
 pub const Decoder = struct {
     info: Info,
     block: [max_channels][max_block]i64 = undefined,
-    /// Bits read by every frame tried, good or not: what a stream of frames that don't check out costs is held
-    /// to `workBudget`.
-    spent: u64 = 0,
+    /// Work done (bits read, and samples times their predictor's order plus one) by frames that decoded, and by
+    /// those that didn't: a stream of frames that don't check out is held to `withinBudget`.
+    good: u64 = 0,
+    bad: u64 = 0,
+
+    /// What a frame can cost at worst: every sample of the largest block, each channel, through order 32.
+    const worst_frame: u64 = @as(u64, max_block) * max_channels * 33;
+
+    /// Failed frames may cost what the good ones did, and four worst frames more.
+    fn withinBudget(d: *const Decoder) bool {
+        return d.bad <= d.good +| 4 * worst_frame;
+    }
 
     /// A frame at the start of `b` decoded and its samples appended to `out`: how many bytes it took.
     fn frame(d: *Decoder, gpa: std.mem.Allocator, b: []const u8, out: *Output) Error!usize {
         var r: Bits = .{ .b = b };
-        defer d.spent +|= r.at;
+        var work: u64 = 0;
+        errdefer d.bad +|= work +| r.at;
         // Sync code 0b111111111111100 and the blocking bit (§9.1).
         if (try r.uint(15) != 0x7ffc) return error.Malformed;
         _ = try r.bit();
@@ -349,11 +352,12 @@ pub const Decoder = struct {
         if (try r.uint(8) != crc8(b[0..head_len])) return error.Malformed;
         // RFC 9639 §9: a stream whose properties change may be refused; buffers are sized by STREAMINFO.
         if (rate != d.info.rate or channels != d.info.channels or bits != d.info.bits or block > d.info.max_block) return error.Malformed;
+        if (out.samples.items.len + block * channels > out.max) return error.TooLarge;
 
         for (0..channels) |c| {
             // The side channel takes one more bit (§4.2).
             const side = (ch_code == 8 and c == 1) or (ch_code == 9 and c == 0) or (ch_code == 10 and c == 1);
-            try subframe(&r, d.block[c][0..block], @as(u8, bits) + @intFromBool(side));
+            try subframe(&r, d.block[c][0..block], @as(u8, bits) + @intFromBool(side), &work);
         }
         r.alignByte();
         const end = r.at / 8;
@@ -380,7 +384,6 @@ pub const Decoder = struct {
         // The samples within the stream's depth, scaled to -1..1, interleaved.
         const lim = @as(i64, 1) << @intCast(bits - 1);
         const add = block * channels;
-        if (out.samples.items.len + add > out.max) return error.TooLarge;
         const scale: f32 = 1.0 / @as(f32, @floatFromInt(lim));
         const at = out.samples.items.len;
         for (0..block) |i| for (0..channels) |c| {
@@ -394,12 +397,13 @@ pub const Decoder = struct {
             dst[i * channels + c] = @as(f32, @floatFromInt(d.block[c][i])) * scale;
         };
         out.frames += 1;
+        d.good +|= work +| r.at;
         return end + 2;
     }
 };
 
 /// A subframe's `out.len` samples at `bits` a sample (§9.2).
-fn subframe(r: *Bits, out: []i64, bits_in: u8) Error!void {
+fn subframe(r: *Bits, out: []i64, bits_in: u8, work: *u64) Error!void {
     if (try r.bit()) return error.Malformed; // a zero bit first
     const kind = try r.uint(6);
     var wasted: u8 = 0;
@@ -409,6 +413,13 @@ fn subframe(r: *Bits, out: []i64, bits_in: u8) Error!void {
         wasted = @intCast(k);
     }
     const bits: u7 = @intCast(bits_in - wasted);
+    // Charged before the work is done: samples times the predictor's order plus one.
+    const order: u64 = switch (kind) {
+        8...12 => kind - 8,
+        32...63 => kind - 31,
+        else => 0,
+    };
+    work.* +|= out.len * (order + 1);
     switch (kind) {
         0 => {
             const v = try r.sint(bits);
@@ -553,11 +564,8 @@ fn run(gpa: std.mem.Allocator, info: Info, packets: anytype, track: anytype, lim
     const d = try gpa.create(Decoder);
     defer gpa.destroy(d);
     d.* = .{ .info = info };
-    var bytes: usize = 0;
-    for (packets) |p| bytes += p.data.len;
-    const budget = workBudget(bytes);
     for (packets) |p| {
-        if (d.spent > budget) break;
+        if (!d.withinBudget()) break;
         if (p.track != track) continue;
         if (p.data.len < 2 or p.data[0] != 0xff) continue;
         _ = d.frame(gpa, p.data, &out) catch |e| switch (e) {
@@ -863,4 +871,46 @@ test "#1095: a frame whose CRC-16 fails passed over, the frame after it decoded"
         const j = i + first;
         try testing.expectEqual(@as(f32, @floatFromInt(std.mem.readInt(i16, raw[j * 2 ..][0..2], .little))) / 32768, v);
     }
+}
+
+test "#1095: frames that fail cost no more than four worst frames past the good ones" {
+    // An order-32 predictor over 4096 samples whose CRC-16 fails, again and again: each costs 33 a sample.
+    var w: TestBits = .{};
+    testHeader(&w, 7, &.{ 0x0f, 0xff }, &.{0}); // block 4096
+    w.put(0, 1);
+    w.put(63, 6); // LPC, order 32
+    w.put(0, 1);
+    for (0..32) |_| w.put(0, 16); // warm-up samples
+    w.put(0, 4); // precision 1
+    w.put(0, 5); // shift 0
+    w.put(0, 32); // coefficients
+    w.put(0, 2);
+    w.put(0, 4);
+    w.put(15, 4);
+    w.put(0, 5); // residuals of no bits
+    const one = w.end();
+    const gpa = testing.allocator;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try bytes.appendSlice(gpa, "fLaC\x80\x00\x00\x22\x10\x00\x10\x00\x00\x00\x00\x00\x00\x00\x0a\xc4\x40\xf0\x00\x00\x00\x00");
+    try bytes.appendNTimes(gpa, 0, 16); // the MD5
+    for (0..4000) |_| {
+        try bytes.appendSlice(gpa, one[0 .. one.len - 1]);
+        try bytes.append(gpa, one[one.len - 1] ^ 1);
+    }
+    const d = try gpa.create(Decoder);
+    defer gpa.destroy(d);
+    try testing.expectError(error.Malformed, decode(gpa, bytes.items, .{}));
+    // What `decode` tried, counted: stopped once past the allowance, not after all 4000.
+    d.* = .{ .info = test_info };
+    var out: Output = .init(test_info, .{});
+    defer out.deinit(gpa);
+    var tried: usize = 0;
+    var at: usize = 42;
+    while (at < bytes.items.len and d.withinBudget()) : (at += one.len) {
+        _ = d.frame(gpa, bytes.items[at..], &out) catch {};
+        tried += 1;
+    }
+    try testing.expect(tried < 4000);
+    try testing.expect(tried > 100);
 }
