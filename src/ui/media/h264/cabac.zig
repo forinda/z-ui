@@ -100,10 +100,12 @@ pub const Engine = struct {
     }
 
     /// The byte the I_PCM samples start at after its terminating bin (§9.3.1.2, §9.3.4.5): the encoder's
-    /// flush ends one bit past the decoder's 9-bit window, then aligns.
-    // ponytail: no encoder at hand writes I_PCM in CABAC; worked from the flush, unchecked against one.
+    /// flush (§9.3.4.6) ends where the decoder's 9-bit window does, then pcm_alignment_zero_bits pad to a
+    /// byte; a window ending on a byte boundary starts the samples at that byte (review of #1109: an
+    /// encoder replay ending both at bit 32 puts PCM at byte 4).
+    // ponytail: no encoder at hand writes I_PCM in CABAC; checked against that replay, not a stream.
     pub fn pcmStart(e: *const Engine) usize {
-        return (e.at + 1 + 7) / 8;
+        return (e.at + 7) / 8;
     }
 
     /// k-th order Exp-Golomb, bypass coded (§9.3.2.3).
@@ -247,4 +249,11 @@ test "security review of #988: an Exp-Golomb suffix past a level's range refused
     // A small one still reads: 1, 1, 0, then 2 bits 10: 3 + 2 = 5.
     var f = Engine.init(bypassStream(&buf, 0b11010, 5), 0, 26, 0);
     try std.testing.expectEqual(@as(u32, 5), try f.expGolomb(0));
+}
+
+test "review of #1109: I_PCM's samples start at the byte the decoder's window ends on, or the next" {
+    var e: Engine = .{ .b = &.{}, .at = 32, .range = 510, .offset = 0, .ctx = undefined };
+    try std.testing.expectEqual(@as(usize, 4), e.pcmStart());
+    e.at = 35;
+    try std.testing.expectEqual(@as(usize, 5), e.pcmStart());
 }
