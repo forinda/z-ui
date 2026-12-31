@@ -33,6 +33,7 @@ const ogg = @import("ogg.zig");
 const flac = @import("flac.zig");
 const vorbis_file = @import("vorbis/file.zig");
 const mp3 = @import("mp3/mp3.zig");
+const aac = @import("aac/aac.zig");
 const video = @import("video.zig");
 const test_video = @import("test_video.zig");
 const mkv = @import("mkv.zig");
@@ -100,6 +101,8 @@ pub const Kind = enum {
     flac,
     /// #1096: MP3 (MPEG Audio Layer III): a sound.
     mp3,
+    /// #992: an ADTS stream of AAC: a sound.
+    aac,
     /// #982: zui's test video (`test_video.zig`), sniffed in test builds only: the playback core's stand-in until
     /// the real containers come (#983, #984).
     test_video,
@@ -143,6 +146,7 @@ pub const Kind = enum {
             .ogg => "Ogg",
             .flac => "FLAC",
             .mp3 => "MP3",
+            .aac => "AAC",
             .test_video => "Test video",
             .webm => "WebM",
             .matroska => "Matroska",
@@ -332,6 +336,8 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (svgRoot(bytes)) return .svg;
     // MP3 has no signature but its frames' sync: an ID3v2 tag, or a frame header and three more of its stream.
     if (mp3.isMp3(bytes)) return .mp3;
+    // ADTS neither: a header and the next frame's of the same stream (layer 0: never an MP3 frame).
+    if (aac.isAdts(bytes)) return .aac;
     // By name only after every signature: a TGA's header is loose.
     if (std.ascii.endsWithIgnoreCase(name, ".tga") and tga.headerOk(bytes)) return .tga;
     // Last: the loosest match (readers allow junk before the header).
@@ -432,6 +438,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .ogg => .{ .sound = try containerSound(gpa, bytes) },
         .flac => .{ .sound = try flac.decode(gpa, bytes, .{}) },
         .mp3 => .{ .sound = try mp3.decode(gpa, bytes, .{}) },
+        .aac => .{ .sound = try aac.decode(gpa, bytes, .{}) },
         .wav => .{ .sound = wav.decode(gpa, bytes, .{}) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.TooLarge,
@@ -854,15 +861,28 @@ fn contains(list: []const []const u8, item: []const u8) bool {
     return false;
 }
 
-/// A container's sound: its Opus, else (#1095) its FLAC, else (#991) its Vorbis.
+/// A container's sound: its Opus, else (#1095) its FLAC, else (#991) its Vorbis, else (#992) its AAC.
 fn containerSound(gpa: std.mem.Allocator, bytes: []const u8) !wav.Pcm {
     return opus_file.decode(gpa, bytes, .{}) catch |e| switch (e) {
         error.Unsupported => flac.decodeContainer(gpa, bytes, .{}) catch |f| switch (f) {
-            error.Unsupported => vorbis_file.decode(gpa, bytes, .{}),
+            error.Unsupported => vorbis_file.decode(gpa, bytes, .{}) catch |v| switch (v) {
+                error.Unsupported => aac.decode(gpa, bytes, .{}),
+                else => v,
+            },
             else => f,
         },
         else => e,
     };
+}
+
+test "#992: ADTS, MP4 and Matroska AAC load as sounds" {
+    try testing.expectEqual(Kind.aac, sniff(@embedFile("testdata/aac/stereo.aac")).?);
+    inline for (.{ "stereo.aac", "stereo.m4a", "stereo.mka" }) |name| {
+        var m = try load(testing.allocator, @embedFile("testdata/aac/" ++ name), .{});
+        defer m.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 44100), m.value.sound.rate);
+        try testing.expectEqual(@as(u8, 2), m.value.sound.channels);
+    }
 }
 
 test "#991: Ogg and WebM Vorbis load as sounds" {

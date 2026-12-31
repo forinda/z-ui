@@ -886,7 +886,7 @@ fn slope(i: usize, len: usize) f32 {
 
 /// The inverse MDCT of a block of `n` (its n/2 coefficients) through a DCT-IV of n/2, itself through an n/4-point
 /// complex FFT: v[k] = (x[2k] + i·x[m−1−2k])·e^(−iπ(4k+1)/4m), V = FFT(v)·e^(−iπk/m), u[2k] = Re V, u[m−1−2k] = −Im V.
-const Fft = struct {
+pub const Fft = struct {
     n: usize = 0,
     /// The n/4-point FFT's twiddles, the DCT-IV's pre- and post-rotation, the bit reversal.
     tw: []f32 = &.{},
@@ -894,7 +894,7 @@ const Fft = struct {
     post: []f32 = &.{},
     rev: []u16 = &.{},
 
-    fn init(gpa: std.mem.Allocator, n: usize) Error!Fft {
+    pub fn init(gpa: std.mem.Allocator, n: usize) Error!Fft {
         const m = n / 2;
         const p = m / 2;
         var f: Fft = .{ .n = n };
@@ -923,7 +923,7 @@ const Fft = struct {
         return f;
     }
 
-    fn deinit(f: *Fft, gpa: std.mem.Allocator) void {
+    pub fn deinit(f: *Fft, gpa: std.mem.Allocator) void {
         gpa.free(f.tw);
         gpa.free(f.rot);
         gpa.free(f.post);
@@ -931,7 +931,7 @@ const Fft = struct {
     }
 
     /// `x` (n/2 coefficients) to `y` (n samples): y[i] = Σ x[k] cos(2π/n (i + 1/2 + n/4)(k + 1/2)).
-    fn imdct(f: *const Fft, x: []const f32, y: []f32, scratch: []f32) void {
+    pub fn imdct(f: *const Fft, x: []const f32, y: []f32, scratch: []f32) void {
         const m = f.n / 2;
         const p = m / 2;
         const z = scratch[0 .. 2 * p];
