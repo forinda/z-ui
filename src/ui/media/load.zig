@@ -32,6 +32,7 @@ const qoi = @import("qoi.zig");
 const wav = @import("wav.zig");
 const opus_file = @import("opus/file.zig");
 const ogg = @import("ogg.zig");
+const source = @import("source.zig");
 const flac = @import("flac.zig");
 const vorbis_file = @import("vorbis/file.zig");
 const mp3 = @import("mp3/mp3.zig");
@@ -402,6 +403,20 @@ fn svgRoot(bytes: []const u8) bool {
             return std.mem.eql(u8, name, "svg") or (std.mem.endsWith(u8, name, ":svg") and name.len > 4);
         }
     }
+}
+
+/// #1099: `load` over a `Source`: its slice as it is (memory, a mapped file), else read whole when it fits
+/// `max_bytes`, else `TooLarge` (readers that stream come with #1100). A read that fails: its error.
+pub fn loadSource(gpa: std.mem.Allocator, src: source.Source, opts: Options) (Error || source.ReadError)!Media {
+    if (src.bytes()) |b| return load(gpa, b, opts);
+    const n = src.len() orelse return error.Unsupported;
+    if (n > opts.max_bytes) return error.TooLarge;
+    const buf = try gpa.alloc(u8, @intCast(n));
+    defer gpa.free(buf);
+    if (try src.read(0, buf) != buf.len) return error.Changed;
+    var o = opts;
+    o.borrow = false; // the bytes go when this returns
+    return load(gpa, buf, o);
 }
 
 /// Decodes `bytes` as the format `sniff` says. Nothing is borrowed after
@@ -1022,6 +1037,23 @@ test "#990: Ogg Opus, and WebM, Matroska and MP4 holding only Opus, load as soun
     try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/ogg/theora_vorbis.ogg"), .{}));
     // Nor beside FLAC (review of #1108).
     try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/flac/theora_flac.ogg"), .{}));
+}
+
+test "#1099: loadSource: a memory source, a file read whole, one past max_bytes refused" {
+    const gpa = testing.allocator;
+    var m = try loadSource(gpa, .{ .memory = fixtures.png_file }, .{});
+    m.deinit(gpa);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "p.png", .data = fixtures.png_file });
+    const f = try source.File.open(gpa, testing.io, tmp.dir, "p.png", .{ .block_size = 512, .budget = 1024 });
+    defer f.close();
+    var from_file = try loadSource(gpa, .{ .file = f }, .{});
+    defer from_file.deinit(gpa);
+    var direct = try load(gpa, fixtures.png_file, .{});
+    defer direct.deinit(gpa);
+    try testing.expectEqualSlices(u32, direct.value.image.pixels, from_file.value.image.pixels);
+    try testing.expectError(error.TooLarge, loadSource(gpa, .{ .file = f }, .{ .max_bytes = 16 }));
 }
 
 test "#815: a WAV loads as a sound, its samples kept; its size none" {

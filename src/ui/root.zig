@@ -252,6 +252,11 @@ pub const media = struct {
     /// #966: `sniff` with a file name as a hint (a TGA without its footer).
     pub const sniffNamed = @import("media/load.zig").sniffNamed;
     pub const load = @import("media/load.zig").load;
+    /// #1099: `load` over a `Source`.
+    pub const loadSource = @import("media/load.zig").loadSource;
+    /// #1099: media's bytes at an offset: memory, or a local file through a block cache or mapped.
+    pub const Source = @import("media/source.zig").Source;
+    pub const source = @import("media/source.zig");
     /// An image shrunk within a side, as the renderer shrinks it (#1024).
     pub const thumbnail = @import("media/thumbnail.zig").thumbnail;
     /// #470: a picture or an SVG drawn into a square icon of a side.
@@ -644,6 +649,7 @@ test {
     _ = @import("time/time.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/load.zig");
+    _ = @import("media/source.zig");
     _ = @import("media/video.zig");
     _ = @import("media/test_video.zig");
     _ = @import("media/mkv.zig");
