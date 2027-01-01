@@ -113,6 +113,9 @@ const Slot = struct {
     loop: bool,
     volume: f32,
     paused: bool,
+    /// Paused: the mix's clock then, and at the first drop of what the server held since (`Audio.resumeFrom`).
+    paused_at: u64 = 0,
+    dropped_at: ?u64 = null,
 };
 
 /// The voices and their mix: plain data, no lock (`Audio` holds one around it).
@@ -126,7 +129,7 @@ pub const Mixer = struct {
     master: f32 = 1,
     /// A voice was paused or stopped since `takeCut`: an end the app asked for, played out no further.
     cut: bool = false,
-    /// Frames mixed so far: the mix's clock, which a flush's place in is told by (`Audio.Pause`).
+    /// Frames mixed so far: the mix's clock, a pause and a drop placed on it (`Audio.pauseAt`).
     frames_mixed: u64 = 0,
     /// A stream's frames before they're added in.
     scratch: [1024 * channels]f32 = undefined,
@@ -338,11 +341,9 @@ pub const Audio = struct {
     lock: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(Status) = .init(.starting),
     quit: std.atomic.Value(bool) = .init(false),
-    /// What the server held dropped (a flush decided, or the connection gone), under the lock: how many, and the
-    /// mix's clock at the last `flush_log.len` of them, so a paused stream knows how much of what it had queued
-    /// was heard (`Streamed`).
+    /// What the server held dropped (a flush decided, or the connection gone), under the lock: how many times.
+    /// Each paused voice keeps the mix's clock at the first since its pause (`Slot.dropped_at`).
     flushes: u32 = 0,
-    flush_log: [8]u64 = @splat(0),
     thread: ?std.Thread = null,
 
     /// A function and its context, called from the audio thread.
@@ -467,37 +468,41 @@ pub const Audio = struct {
         return a.mixer.stream(cb, opts);
     }
 
-    /// Where a voice was paused: the flushes before it and the mix's clock.
-    pub const Pause = struct { flushes: u32, mixed: u64 };
-
-    /// Pauses `v`, telling where (`resumeFrom`).
-    pub fn pauseAt(a: *Audio, v: Voice) Pause {
+    /// Pauses `v`, its place on the mix's clock kept for `resumeFrom`.
+    pub fn pauseAt(a: *Audio, v: Voice) void {
         a.hold();
         defer a.release();
+        const s = a.mixer.get(v) orelse return;
+        if (s.paused) return;
         a.mixer.pause(v, true);
-        return .{ .flushes = a.flushes, .mixed = a.mixer.frames_mixed };
+        s.paused_at = a.mixer.frames_mixed;
+        s.dropped_at = null;
     }
 
-    /// Plays `v` again, paused at `p`: how many frames the mix went on past the pause before what the server held
+    /// Plays `v` again after `pauseAt`: how many frames the mix went on past the pause before what the server held
     /// was first dropped, none (null) when it wasn't. What the voice had queued was heard up to there: all of it
     /// once that's past the latency. Read and let go under one lock, so no flush is decided between the two.
-    pub fn resumeFrom(a: *Audio, v: Voice, p: Pause) ?u64 {
+    pub fn resumeFrom(a: *Audio, v: Voice) ?u64 {
         a.hold();
         defer a.release();
+        const s = a.mixer.get(v) orelse return null;
+        const went = if (s.dropped_at) |d| d -| s.paused_at else null;
+        s.dropped_at = null;
         a.mixer.pause(v, false);
-        const since = a.flushes -% p.flushes;
-        // ponytail: past the log's length, taken as heard: a pause that long has played out.
-        if (since == 0 or since > a.flush_log.len) return null;
-        return a.flush_log[p.flushes % a.flush_log.len] -| p.mixed;
+        return went;
     }
 
     /// The audio thread's look, for tests playing it (`look`).
     pub const lookForTest = if (builtin.is_test) look else {};
 
-    /// A flush decided (the lock held): counted at the mix's clock.
+    /// A flush decided (the lock held): counted, and each paused voice's first since its pause kept, however
+    /// many follow.
     fn noteFlush(a: *Audio) void {
-        a.flush_log[a.flushes % a.flush_log.len] = a.mixer.frames_mixed;
         a.flushes +%= 1;
+        for (&a.mixer.slots) |*entry| {
+            const s = &(entry.* orelse continue);
+            if (s.paused and s.dropped_at == null) s.dropped_at = a.mixer.frames_mixed;
+        }
     }
 
     pub fn pause(a: *Audio, v: Voice, paused: bool) void {

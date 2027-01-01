@@ -67,7 +67,7 @@ pub const Streamed = struct {
     drained: bool = false,
     /// Paused: where, on the mix's clock (`Audio.pauseAt`). `play` asks how much of what it had queued the server
     /// played before dropping it, and goes on from there.
-    paused: ?audio.Audio.Pause = null,
+    paused: bool = false,
     /// `play` between letting the voice go and seeking: the callback gives silence and takes nothing.
     resuming: bool = false,
     failed: bool = false,
@@ -162,15 +162,15 @@ pub const Streamed = struct {
                 s.audio.setVolume(v, volume);
                 s.hold();
                 const was = s.paused;
-                s.paused = null;
-                s.resuming = was != null;
+                s.paused = false;
+                s.resuming = was;
                 s.release();
-                const p = was orelse {
+                if (!was) {
                     s.audio.pause(v, false);
                     return true;
-                };
+                }
                 // Let go, and told in the same breath whether the server dropped what it held since the pause.
-                const went = s.audio.resumeFrom(v, p);
+                const went = s.audio.resumeFrom(v);
                 s.hold();
                 s.resuming = false;
                 // What it had queued was heard up to the server's drop, or all of it (played out).
@@ -196,13 +196,10 @@ pub const Streamed = struct {
     pub fn pause(s: *Streamed) void {
         const v = s.voice orelse return;
         s.hold();
-        const paused = s.paused != null;
+        const paused = s.paused;
+        s.paused = true;
         s.release();
-        if (paused) return;
-        const at = s.audio.pauseAt(v);
-        s.hold();
-        s.paused = at;
-        s.release();
+        if (!paused) s.audio.pauseAt(v);
     }
 
     /// Goes to `t` seconds (NaN the start) of the song heard, held to its length, the frames decoded ahead
@@ -225,7 +222,7 @@ pub const Streamed = struct {
         s.taken = 0;
         s.done = false;
         s.drained = false;
-        s.paused = null;
+        s.paused = false;
         s.release();
         s.update();
     }
@@ -668,4 +665,24 @@ test "#1120 review: a flush partway through what was queued goes back to just wh
     try testing.expect(p.s.play(1));
     try testing.expectApproxEqAbs(@as(f64, 0.95), p.s.position(), 1e-9);
     try p.expectFrom(45600);
+}
+
+test "#1120 review: many drops while paused keep the first: the tail it cut is decoded again" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    p.s.pause();
+    _ = p.a.lookForTest(false); // the first drop, at the pause
+    // Many more: another voice starting and stopping again and again.
+    for (0..20) |_| {
+        const v = try p.a.play(p.other, .{ .loop = true });
+        _ = p.a.lookForTest(false);
+        p.mix(1);
+        p.a.stop(v);
+        _ = p.a.lookForTest(false);
+    }
+    try testing.expect(p.a.flushes > 8);
+    try testing.expect(p.s.play(1));
+    try testing.expectApproxEqAbs(@as(f64, 0.9), p.s.position(), 1e-9);
+    try p.expectFrom(43200);
 }
