@@ -335,6 +335,9 @@ pub const Audio = struct {
     lock: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(Status) = .init(.starting),
     quit: std.atomic.Value(bool) = .init(false),
+    /// What the server held dropped (a flush, or the connection gone): a stream paused then knows what was queued
+    /// past what's heard wasn't (`Streamed`).
+    flushes: std.atomic.Value(u32) = .init(0),
     thread: ?std.Thread = null,
 
     /// A function and its context, called from the audio thread.
@@ -459,11 +462,10 @@ pub const Audio = struct {
         return a.mixer.stream(cb, opts);
     }
 
-    /// Whether any voice plays (not paused): the server's queue then kept when one pauses.
-    pub fn busy(a: *Audio) bool {
-        a.hold();
-        defer a.release();
-        return a.mixer.busy();
+    /// How many times what the server held was dropped: compared across a pause, whether a stream's queued
+    /// frames were heard (none: the manual backend's, or nothing dropped).
+    pub fn flushCount(a: *const Audio) u32 {
+        return a.flushes.load(.acquire);
     }
 
     pub fn pause(a: *Audio, v: Voice, paused: bool) void {
@@ -573,6 +575,8 @@ pub const Audio = struct {
         else
             try Client.open(a.gpa, a.opts.env, a.opts.name, a.opts.app_id);
         defer c.close();
+        // What the server held goes with the connection.
+        defer _ = a.flushes.fetchAdd(1, .release);
         const spec: wire.Spec = .{ .format = .f32le, .rate = rate, .channels = channels };
         const target: u32 = @intCast(@min(@as(u64, a.opts.latency_ms) * rate / 1000, rate) * spec.frameSize());
         const s = try c.create(.{ .spec = spec, .name = a.opts.name, .target = target, .corked = true }, Client.now() + Client.open_ms);
@@ -595,6 +599,7 @@ pub const Audio = struct {
             } else if (!corked) {
                 if (now.cut) {
                     try c.flush(s, Client.now() + 1000);
+                    _ = a.flushes.fetchAdd(1, .release);
                     try c.cork(s, true, Client.now() + 1000);
                     corked = true;
                     draining = false;
@@ -1144,6 +1149,7 @@ test "#1074 review: a sound ending by itself is drained before the stream corks;
         }
     }.done);
     try testing.expectEqualStrings("uadc", srv.saw());
+    try testing.expectEqual(@as(u32, 0), a.flushCount());
     // A loop stopped: what the server holds dropped, then corked; no drain.
     try srv.request(rate * 8);
     const v = try a.play(short, .{ .loop = true });
@@ -1159,6 +1165,8 @@ test "#1074 review: a sound ending by itself is drained before the stream corks;
         }
     }.done);
     try testing.expectEqualStrings("uadcuafc", srv.saw());
+    // Counted before the cork that follows it: a paused stream knows its queue went.
+    try testing.expectEqual(@as(u32, 1), a.flushCount());
 }
 
 test "#1074 review: the app is told each time the status changes (its frames can say why the controls are off)" {
