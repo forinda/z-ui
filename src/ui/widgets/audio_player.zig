@@ -127,7 +127,12 @@ pub const AudioView = struct {
         if (!v.playing) return;
         v.at_s = v.position();
         v.playing = false;
-        if (v.streamed) |st| return st.pause();
+        if (v.streamed) |st| {
+            // Its song and place as the pause took them (the mixer may have crossed into the next meanwhile).
+            st.pause();
+            v.at_s = st.position();
+            return;
+        }
         if (v.voice) |x| {
             v.audio.pause(x, true);
             v.audio.seek(x, v.at_s);

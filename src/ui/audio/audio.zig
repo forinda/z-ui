@@ -459,6 +459,13 @@ pub const Audio = struct {
         return a.mixer.stream(cb, opts);
     }
 
+    /// Whether any voice plays (not paused): the server's queue then kept when one pauses.
+    pub fn busy(a: *Audio) bool {
+        a.hold();
+        defer a.release();
+        return a.mixer.busy();
+    }
+
     pub fn pause(a: *Audio, v: Voice, paused: bool) void {
         a.hold();
         defer a.release();
