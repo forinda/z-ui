@@ -113,9 +113,11 @@ const Slot = struct {
     loop: bool,
     volume: f32,
     paused: bool,
-    /// Paused: the mix's clock then, and at the first drop of what the server held since (`Audio.resumeFrom`).
+    /// Paused: the mix's clock then, and at the first drop of what the server held since (`Audio.resumeFrom`),
+    /// or whether the server played it all out first (a drain answered).
     paused_at: u64 = 0,
     dropped_at: ?u64 = null,
+    played_out: bool = false,
 };
 
 /// The voices and their mix: plain data, no lock (`Audio` holds one around it).
@@ -477,6 +479,22 @@ pub const Audio = struct {
         a.mixer.pause(v, true);
         s.paused_at = a.mixer.frames_mixed;
         s.dropped_at = null;
+        s.played_out = false;
+    }
+
+    /// Frames of the mix the server played past `v`'s pause: up to its first drop since, all of it
+    /// (`maxInt`) once a drain played it out. What of its queued frames was heard while it's paused.
+    pub fn pausedPlayed(a: *Audio, v: Voice) u64 {
+        a.hold();
+        defer a.release();
+        const s = a.mixer.get(v) orelse return 0;
+        if (!s.paused) return 0;
+        return playedOf(s, a.mixer.frames_mixed);
+    }
+
+    fn playedOf(s: *const Slot, now: u64) u64 {
+        if (s.played_out) return std.math.maxInt(u64);
+        return (s.dropped_at orelse now) -| s.paused_at;
     }
 
     /// Plays `v` again after `pauseAt`: how many frames the mix went on past the pause before what the server held
@@ -486,8 +504,9 @@ pub const Audio = struct {
         a.hold();
         defer a.release();
         const s = a.mixer.get(v) orelse return null;
-        const went = if (s.dropped_at) |d| d -| s.paused_at else null;
+        const went = if (s.played_out or s.dropped_at == null) null else playedOf(s, a.mixer.frames_mixed);
         s.dropped_at = null;
+        s.played_out = false;
         a.mixer.pause(v, false);
         return went;
     }
@@ -495,13 +514,28 @@ pub const Audio = struct {
     /// The audio thread's look, for tests playing it (`look`).
     pub const lookForTest = if (builtin.is_test) look else {};
 
+    /// A drain answered, for tests playing the audio thread.
+    pub fn drainedForTest(a: *Audio) void {
+        a.hold();
+        defer a.release();
+        a.notePlayedOut();
+    }
+
     /// A flush decided (the lock held): counted, and each paused voice's first since its pause kept, however
     /// many follow.
     fn noteFlush(a: *Audio) void {
         a.flushes +%= 1;
         for (&a.mixer.slots) |*entry| {
             const s = &(entry.* orelse continue);
-            if (s.paused and s.dropped_at == null) s.dropped_at = a.mixer.frames_mixed;
+            if (s.paused and s.dropped_at == null and !s.played_out) s.dropped_at = a.mixer.frames_mixed;
+        }
+    }
+
+    /// A drain answered (the lock held): what paused voices had queued was all played.
+    fn notePlayedOut(a: *Audio) void {
+        for (&a.mixer.slots) |*entry| {
+            const s = &(entry.* orelse continue);
+            if (s.paused and s.dropped_at == null) s.played_out = true;
         }
     }
 
@@ -651,6 +685,9 @@ pub const Audio = struct {
                     try c.drain(s, Client.now() + 1000);
                     draining = true;
                 } else if (c.state(s).drained) {
+                    a.hold();
+                    a.notePlayedOut();
+                    a.release();
                     try c.cork(s, true, Client.now() + 1000);
                     corked = true;
                     draining = false;
@@ -1194,8 +1231,9 @@ test "#1074 review: a sound ending by itself is drained before the stream corks;
     }.done);
     try testing.expectEqualStrings("uadc", srv.saw());
     a.hold();
-    try testing.expectEqual(@as(u32, 0), a.flushes);
+    var flushes = a.flushes;
     a.release();
+    try testing.expectEqual(@as(u32, 0), flushes);
     // A loop stopped: what the server holds dropped, then corked; no drain.
     try srv.request(rate * 8);
     const v = try a.play(short, .{ .loop = true });
@@ -1213,8 +1251,9 @@ test "#1074 review: a sound ending by itself is drained before the stream corks;
     try testing.expectEqualStrings("uadcuafc", srv.saw());
     // Counted as it was decided, before the flush went: a paused stream knows its queue went.
     a.hold();
-    try testing.expectEqual(@as(u32, 1), a.flushes);
+    flushes = a.flushes;
     a.release();
+    try testing.expectEqual(@as(u32, 1), flushes);
 }
 
 test "#1074 review: the app is told each time the status changes (its frames can say why the controls are off)" {

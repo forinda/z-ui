@@ -68,6 +68,8 @@ pub const Streamed = struct {
     /// Paused: where, on the mix's clock (`Audio.pauseAt`). `play` asks how much of what it had queued the server
     /// played before dropping it, and goes on from there.
     paused: bool = false,
+    /// Paused: frames of the mix the server played past the pause (`Audio.pausedPlayed`), read by `holdHeard`.
+    played: u64 = 0,
     /// `play` between letting the voice go and seeking: the callback gives silence and takes nothing.
     resuming: bool = false,
     failed: bool = false,
@@ -107,9 +109,20 @@ pub const Streamed = struct {
         return s.marks[0];
     }
 
-    /// Frames heard of those taken (the lock held).
+    /// Frames heard of those taken (the lock held): paused, those the server played since (`played`).
     fn heard(s: *Streamed) u64 {
-        return if (s.drained) s.taken else s.taken -| s.latencyFrames();
+        if (s.drained) return s.taken;
+        const lat = s.latencyFrames();
+        const h = s.taken -| lat;
+        return if (s.paused) @min(s.taken, h + @min(lat, s.played)) else h;
+    }
+
+    /// The lock taken with `played` read first: the audio's lock comes before ours (the callback holds it
+    /// while it takes ours).
+    fn holdHeard(s: *Streamed) void {
+        const p = if (s.paused) if (s.voice) |v| s.audio.pausedPlayed(v) else 0 else 0;
+        s.hold();
+        s.played = p;
     }
 
     /// The song ring frame `h` is in (the lock held; at or past what `audible` kept).
@@ -198,6 +211,7 @@ pub const Streamed = struct {
         s.hold();
         const paused = s.paused;
         s.paused = true;
+        s.played = 0;
         s.release();
         if (!paused) s.audio.pauseAt(v);
     }
@@ -205,7 +219,7 @@ pub const Streamed = struct {
     /// Goes to `t` seconds (NaN the start) of the song heard, held to its length, the frames decoded ahead
     /// dropped; decoded from there as `update` next runs.
     pub fn seek(s: *Streamed, t: f64) void {
-        s.hold();
+        s.holdHeard();
         const m = s.audible();
         const max_f: f64 = @floatFromInt(m.frames orelse std.math.maxInt(u32) * @as(u64, rate));
         const f: u64 = if (!(t > 0)) 0 else @intFromFloat(@min(t * rate, max_f));
@@ -229,7 +243,7 @@ pub const Streamed = struct {
 
     /// Where it's heard in its song, in seconds.
     pub fn position(s: *Streamed) f64 {
-        s.hold();
+        s.holdHeard();
         defer s.release();
         const m = s.audible();
         return @as(f64, @floatFromInt(m.base + (s.heard() -| m.at))) / rate;
@@ -237,7 +251,7 @@ pub const Streamed = struct {
 
     /// The song heard's length in seconds, when the stream knows it.
     pub fn length(s: *Streamed) ?f64 {
-        s.hold();
+        s.holdHeard();
         defer s.release();
         const f = s.audible().frames orelse return null;
         return @as(f64, @floatFromInt(f)) / rate;
@@ -245,7 +259,7 @@ pub const Streamed = struct {
 
     /// The song heard's `Stream.chain` (its tags are the stream's once the decoding's there too).
     pub fn chain(s: *Streamed) u32 {
-        s.hold();
+        s.holdHeard();
         defer s.release();
         return s.audible().chain;
     }
@@ -685,4 +699,37 @@ test "#1120 review: many drops while paused keep the first: the tail it cut is d
     try testing.expect(p.s.play(1));
     try testing.expectApproxEqAbs(@as(f64, 0.9), p.s.position(), 1e-9);
     try p.expectFrom(43200);
+}
+
+test "#1120 review: paused while another voice plays the queue out, what's heard moves on with it" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const v = try p.a.play(p.other, .{ .loop = true });
+    p.s.pause();
+    try testing.expectApproxEqAbs(@as(f64, 0.9), p.s.position(), 1e-9);
+    p.mix(5); // 50 ms of the 100 the server held
+    try testing.expectApproxEqAbs(@as(f64, 0.95), p.s.position(), 1e-9);
+    p.mix(20); // all of it
+    try testing.expectApproxEqAbs(@as(f64, 1.0), p.s.position(), 1e-9);
+    p.a.stop(v);
+}
+
+test "#1120 review: a drain that played the paused queue out isn't undone by a later drop" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const v = try p.a.play(p.other, .{ .loop = true });
+    const taken = p.s.taken;
+    p.s.pause();
+    p.mix(2); // 20 ms, then the other voice's sound ends and the server plays out all it holds
+    p.a.drainedForTest();
+    try testing.expectApproxEqAbs(@as(f64, 1.0), p.s.position(), 1e-9);
+    // Later the queue's dropped (the connection lost, a stop): nothing of ours was in it.
+    p.a.stop(v);
+    _ = p.a.lookForTest(false);
+    try testing.expectEqual(@as(u32, 1), p.a.flushes);
+    try testing.expect(p.s.play(1));
+    try testing.expectEqual(taken, p.s.taken);
+    try p.expectFrom(48000);
 }
