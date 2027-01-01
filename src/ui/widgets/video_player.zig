@@ -84,11 +84,7 @@ pub const VideoView = struct {
         v.sound = null;
         v.sound = try audio_player.AudioView.init(a, s.pcm);
         v.sound_start_ns = s.start_ns;
-        // As the picture is: a sound attached mid-play joins it.
-        if (v.started) {
-            v.sound.?.seek(soundSeconds(v, v.player.clock.at(v.player.clock.base_wall_ns)));
-            if (v.playing()) _ = v.sound.?.play();
-        }
+        // A sound attached mid-play joins it at the next frame, from where the picture is then (`syncSound`).
         return true;
     }
 
@@ -188,13 +184,11 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const shown: *const @import("../media/load.zig").Image = if (view.started) blk: {
         // #982: under `run`, frames decode in a task on its Io; its waker asks a frame as each lands.
         if (f.io) |io| if (f.waker) |w| p.useIo(io, w);
-        // #993: the frames follow what's heard while the sound plays; once it's over, the wall.
-        if (view.sound) |*snd| {
-            snd.follow();
-            if (snd.playing) p.steer(view.sound_start_ns +| @as(i64, @intFromFloat(std.math.clamp(snd.position() * std.time.ns_per_s, 0, 9e18))), wall);
-        }
+        // #993: the frames follow what's heard while the sound plays; else the wall.
+        syncSound(view, wall, true);
         const s = p.update(wall);
-        if (p.state != .ready) if (view.sound) |*snd| snd.pause();
+        // A seek landed, the end reached: the sound started or stopped with it in this frame.
+        syncSound(view, wall, false);
         // A wait past a u32 of ms (a hostile time, a slow rate) asks at the limit; `update` works it out again then.
         if (s.next_wall_ns) |due| f.redrawIn(@intCast(std.math.clamp(@divFloor((due -| wall) +| (std.time.ns_per_ms - 1), std.time.ns_per_ms), 1, std.math.maxInt(u32))));
         break :blk s.image;
@@ -360,10 +354,32 @@ fn seekTo(view: *VideoView, t_ns: i64, wall: i64) void {
 
 /// #993: the sound from where the picture is.
 fn playSound(view: *VideoView, wall: i64) void {
-    const s = &(view.sound orelse return);
-    s.seek(soundSeconds(view, view.player.clock.at(wall)));
-    _ = s.play();
+    syncSound(view, wall, false);
 }
+
+/// Review of #1109: the sound plays while the picture plays inside the sound's span, with the output ready and no
+/// seek decoding: started there from where the picture is (a sound starting later than the picture, a seek back
+/// after its end, one attached mid-play, the output come back), paused otherwise. The frames follow what's heard
+/// only while it plays; else they keep to the wall (no output, a seek landing, outside its span).
+fn syncSound(view: *VideoView, wall: i64, steer: bool) void {
+    const snd = &(view.sound orelse return);
+    snd.follow();
+    const p = &view.player;
+    const at_s = soundSeconds(view, p.clock.at(wall));
+    const want = view.started and p.clock.playing and p.state == .ready and !p.seekPending() and
+        snd.audio.status() == .ready and at_s >= 0;
+    if (snd.playing) {
+        if (!want) return snd.pause();
+        if (steer) p.steer(view.sound_start_ns +| @as(i64, @intFromFloat(std.math.clamp(snd.position() * std.time.ns_per_s, 0, 9e18))), wall);
+    } else if (want and at_s < snd.length_s - sound_edge_s) {
+        snd.seek(at_s);
+        _ = snd.play();
+    }
+}
+
+/// How near its end a sound isn't started again (it would end at once, and again the next frame): the drift a
+/// player takes without a seek.
+const sound_edge_s = @as(f64, @floatFromInt(video.Clock.max_drift_ns)) / std.time.ns_per_s;
 
 /// Where the clock's `t_ns` falls in the sound, in its seconds.
 fn soundSeconds(view: *const VideoView, t_ns: i64) f64 {
@@ -860,6 +876,8 @@ test "#993: a video's sound plays with it: the frames follow what's heard; pause
     seekTo(&view, 200 * ms, 0);
     try testing.expectApproxEqAbs(@as(f64, 0.2) - @as(f64, @floatFromInt(view.sound_start_ns)) / std.time.ns_per_s, view.sound.?.position(), 0.001);
     toggle(&view, 0);
+    // Review of #1109: the sound waits for the seek to land, then goes from there.
+    try Frame.at(&t, &view, 0);
     try testing.expect(view.sound.?.playing);
     // M mutes the sound; Up gives it back.
     t_ui.click(&t.ui, 160, 40);
@@ -896,4 +914,85 @@ test "#993: out of memory attaching a video's sound leaves nothing behind" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{&v});
+}
+
+const SyncFrame = struct {
+    fn at(tu: *t_ui.TestUi, vw: *VideoView, ms_at: i64) !void {
+        tu.ui.clock_ms = ms_at;
+        var f = try tu.frame(320, 180, 1);
+        _ = try videoPlayer(&f, @src(), whole, vw, .{});
+        try f.end();
+    }
+};
+
+test "review of #1109: a sound starting after the picture waits for its time; the frames keep to the wall till then" {
+    var a: audio.Audio = .init(testing.allocator, .{ .backend = .manual });
+    a.start();
+    defer a.deinit();
+    var v = try video.Video.open(testing.allocator, @embedFile("../media/testdata/mkv/late_sound.webm"), .{});
+    defer v.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var view = try VideoView.init(testing.allocator, &v, .{});
+    defer view.deinit();
+    try testing.expect(try view.withSound(testing.allocator, &a));
+    try SyncFrame.at(&t, &view, 0);
+    start(&view, 0);
+    try SyncFrame.at(&t, &view, 0);
+    try testing.expect(!view.sound.?.playing);
+    try SyncFrame.at(&t, &view, 300);
+    try testing.expect(!view.sound.?.playing);
+    try testing.expectEqual(@as(i64, 300 * ms), view.player.clock.at(300 * ms));
+    try SyncFrame.at(&t, &view, 600);
+    try testing.expect(view.sound.?.playing);
+    try testing.expectApproxEqAbs(@as(f64, 0.6) - @as(f64, @floatFromInt(view.sound_start_ns)) / std.time.ns_per_s, view.sound.?.position(), 0.001);
+}
+
+test "review of #1109: no sound output: the frames keep to the wall; output ready: the sound joins where the picture is" {
+    var a: audio.Audio = .init(testing.allocator, .{ .backend = .manual });
+    defer a.deinit();
+    var v = try video.Video.open(testing.allocator, @embedFile("../media/testdata/mkv/vp8_opus.webm"), .{});
+    defer v.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var view = try VideoView.init(testing.allocator, &v, .{});
+    defer view.deinit();
+    try testing.expect(try view.withSound(testing.allocator, &a));
+    try SyncFrame.at(&t, &view, 0);
+    start(&view, 0);
+    try SyncFrame.at(&t, &view, 400);
+    try testing.expect(!view.sound.?.playing);
+    try testing.expectEqual(@as(i64, 400 * ms), view.player.clock.at(400 * ms));
+    a.start();
+    try SyncFrame.at(&t, &view, 500);
+    try testing.expect(view.sound.?.playing);
+    try testing.expectApproxEqAbs(@as(f64, 0.5) - @as(f64, @floatFromInt(view.sound_start_ns)) / std.time.ns_per_s, view.sound.?.position(), 0.001);
+}
+
+test "review of #1109: a sound over, the picture going on, a seek back plays it again from there" {
+    var a: audio.Audio = .init(testing.allocator, .{ .backend = .manual });
+    a.start();
+    defer a.deinit();
+    var v = try video.Video.open(testing.allocator, @embedFile("../media/testdata/mkv/vp8_opus.webm"), .{});
+    defer v.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var view = try VideoView.init(testing.allocator, &v, .{});
+    defer view.deinit();
+    try testing.expect(try view.withSound(testing.allocator, &a));
+    try SyncFrame.at(&t, &view, 0);
+    start(&view, 0);
+    try SyncFrame.at(&t, &view, 0);
+    // The whole sound heard: it's over.
+    var out: [audio.rate * 2 * audio.channels]f32 = undefined;
+    a.render(&out);
+    view.sound.?.follow();
+    try testing.expect(view.sound.?.ended);
+    seekTo(&view, 200 * ms, 0);
+    try SyncFrame.at(&t, &view, 0);
+    try testing.expect(view.sound.?.playing);
+    try testing.expectApproxEqAbs(@as(f64, 0.2) - @as(f64, @floatFromInt(view.sound_start_ns)) / std.time.ns_per_s, view.sound.?.position(), 0.001);
 }

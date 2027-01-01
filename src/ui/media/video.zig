@@ -389,7 +389,8 @@ pub const Video = struct {
     /// #993: the video's sound, its first audio track zui decodes (Opus, FLAC, Vorbis, AAC) decoded whole, and where
     /// its first sample falls on the player's clock (which starts at the video's first packet); null when it has no
     /// sound zui decodes. The samples are the caller's to free. ponytail: decoded whole when asked (`max_samples` as
-    /// a sound's), its first sample taken as the container's time 0 (a track that starts later plays early).
+    /// a sound's). Review of #1109: its first sample at its track's first packet (`soundStart`), so a track starting
+    /// later than the picture (an MP4's empty edit, Matroska's block times) starts as late.
     pub fn sound(v: *const Video, gpa: std.mem.Allocator) error{ OutOfMemory, TooLarge, Malformed }!?Sound {
         const pcm = load.soundIn(gpa, v.bytes, true) catch |e| return switch (e) {
             error.Unsupported => null,
@@ -398,7 +399,35 @@ pub const Video = struct {
             else => error.Malformed,
         };
         const origin = if (v.packetCount() > 0) v.packet(0).pts_ns else 0;
-        return .{ .pcm = pcm, .start_ns = 0 -| origin };
+        return .{ .pcm = pcm, .start_ns = v.soundStart() -| origin };
+    }
+
+    /// The container time of the first sample of the track `load.soundIn` decodes: the first audio track of the
+    /// first of Opus, FLAC, Vorbis and AAC the file holds (the decoders' order), at its earliest packet; one primed
+    /// (before 0) at 0, as the decoders drop what comes before it.
+    fn soundStart(v: *const Video) i64 {
+        const mkv_ids = [_][]const u8{ "A_OPUS", "A_FLAC", "A_VORBIS", "A_AAC" };
+        const mp4_formats = [_]*const [4]u8{ "Opus", "fLaC", "\x00\x00\x00\x00", "mp4a" };
+        for (mkv_ids, mp4_formats) |id, format| switch (v.container) {
+            .testing => return 0,
+            .matroska => |m| for (m.tracks) |t| {
+                if (t.kind != .audio or !std.mem.startsWith(u8, t.codec_id, id)) continue;
+                var first: ?i64 = null;
+                for (m.packets) |pk| if (pk.track == t.number) {
+                    first = @min(first orelse pk.pts_ns, pk.pts_ns);
+                };
+                return @max(0, first orelse 0);
+            },
+            .mp4 => |m| for (m.tracks) |t| {
+                if (t.kind != .audio or !std.mem.eql(u8, &t.format, format)) continue;
+                var first: ?i64 = null;
+                for (m.packets) |pk| if (pk.track == t.id) {
+                    first = @min(first orelse pk.pts_ns, pk.pts_ns);
+                };
+                return @max(0, first orelse 0);
+            },
+        };
+        return 0;
     }
 
     /// The keyframe a seek to `t_ns` starts decoding from: the last at or before it, else the first.
@@ -824,10 +853,19 @@ pub const Player = struct {
     /// #993: follows a master clock, the sound's heard time `t_ns` at `wall_ns` (`Clock.steer`): drawn toward it a
     /// little each call, frames held or dropped to keep within one; past `Clock.max_drift_ns` a seek there. Nothing
     /// while paused, ended or failed.
+    /// Review of #1109: whether a seek still decodes toward its time (the clock held there meanwhile).
+    pub fn seekPending(p: *Player) bool {
+        p.lock();
+        defer p.unlock();
+        return p.seeking != null;
+    }
+
     pub fn steer(p: *Player, t_ns: i64, wall_ns: i64) void {
         p.lock();
         defer p.unlock();
-        if (!p.clock.playing or p.state != .ready) return;
+        // Review of #1109: never while a seek decodes toward its time (the clock held there): a correction would
+        // start it over before it lands.
+        if (!p.clock.playing or p.state != .ready or p.seeking != null) return;
         const t = std.math.clamp(t_ns, 0, p.video.duration_ns);
         if (@abs(@as(i128, t) - p.clock.at(wall_ns)) > Clock.max_drift_ns) {
             p.seekTo(t);
@@ -2091,6 +2129,16 @@ test "#993: a video's sound: its Opus decoded beside the picture; a video withou
     try testing.expectEqual(@as(?Sound, null), try v.sound(testing.allocator));
 }
 
+test "review of #1109: a sound whose blocks start after the picture's starts as late on the player's clock" {
+    var v = try Video.open(testing.allocator, @embedFile("testdata/mkv/late_sound.webm"), .{});
+    defer v.deinit();
+    const s = (try v.sound(testing.allocator)).?;
+    defer testing.allocator.free(s.pcm.samples);
+    // Its first block at 0.5 s less Opus's 6.5 ms codec delay; the picture's at 0.
+    try testing.expectEqual(@as(i64, 0), v.packet(0).pts_ns);
+    try testing.expect(s.start_ns > 480 * std.time.ns_per_ms and s.start_ns < 510 * std.time.ns_per_ms);
+}
+
 test "#993: a clock steered by a master: drawn an eighth of the way each call, past 250 ms taken at once, paused not" {
     var c: Clock = .{};
     c.play(0);
@@ -2129,4 +2177,21 @@ test "#993: a player steered by the sound: drawn toward it, a jump a seek; pause
     p.pause(0);
     p.steer(3000 * ms_, 0);
     try testing.expectEqual(@as(i64, 2000 * ms_), p.clock.at(0));
+}
+
+test "review of #1109: a seek still decoding isn't started over by the sound's correction" {
+    const bytes = try testVideo(testing.allocator, 100, 10); // 4 s, a keyframe each 10 frames
+    defer testing.allocator.free(bytes);
+    var v = try Video.open(testing.allocator, bytes, .{});
+    defer v.deinit();
+    var p = try Player.init(testing.allocator, &v, .{ .max_decodes = 1 });
+    defer p.deinit();
+    const ms_ = std.time.ns_per_ms;
+    p.play(0);
+    _ = p.update(0);
+    p.seek(2360 * ms_, 0);
+    try testing.expect(p.seekPending());
+    p.steer(3000 * ms_, 0);
+    try testing.expectEqual(@as(i64, 2360 * ms_), p.clock.at(0));
+    try testing.expect(p.seekPending());
 }

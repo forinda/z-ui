@@ -204,7 +204,7 @@ pub fn decodeSlice(c: *Ctx) Error!void {
         while (true) {
             if (addr >= total) return error.Malformed;
             const skipped = h.type != .i and c.eng.decision(skipCtx(c, addr)) == 1;
-            c.mbs[addr] = .{ .slice = c.slice_num };
+            try claim(c, addr);
             if (skipped) {
                 try skipMb(c, addr);
                 c.last_dqp = false;
@@ -220,18 +220,25 @@ pub fn decodeSlice(c: *Ctx) Error!void {
             const run = try c.rd.ue();
             if (run > total - addr) return error.Malformed;
             for (0..run) |_| {
-                c.mbs[addr] = .{ .slice = c.slice_num };
+                try claim(c, addr);
                 try skipMb(c, addr);
                 addr += 1;
             }
             if (run > 0 and !c.rd.moreRbspData()) return;
         }
         if (addr >= total) return error.Malformed;
-        c.mbs[addr] = .{ .slice = c.slice_num };
+        try claim(c, addr);
         try macroblock(c, addr);
         addr += 1;
         if (!c.rd.moreRbspData()) return;
     }
+}
+
+/// Macroblock `addr` given to this slice: one another slice of the picture decoded already refused
+/// (review of #1109: a small slice repeating a picture's macroblocks would decode them again and again).
+fn claim(c: *Ctx, addr: usize) Error!void {
+    if (c.mbs[addr].slice != pic.Mb.none) return error.Malformed;
+    c.mbs[addr] = .{ .slice = c.slice_num };
 }
 
 // --- CABAC contexts that read the neighbours (§9.3.3.1.1) ---
