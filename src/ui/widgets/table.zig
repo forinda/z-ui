@@ -262,7 +262,10 @@ pub fn beginTable(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     const scroll_x: f32 = @floatCast(l.scroll.x);
     const header: Rect = .{ .x = rect.x, .y = rect.y, .w = @max(0, rect.w), .h = header_h };
 
-    // The header: titles sort, edges resize (over the titles).
+    // The header: titles sort, edges resize (over the titles). Above the
+    // rows, so outside the input clip the list holds its rows to (#1124):
+    // let go for it, then taken again for the rows.
+    f.popInputClip();
     try f.beginNode(.{ .role = .row, .bounds = header });
     for (columns, places, 0..) |col, p, k| {
         const cell: Rect = .{ .x = header.x + p.x - scroll_x, .y = header.y, .w = p.w, .h = header.h };
@@ -285,6 +288,7 @@ pub fn beginTable(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
         if (i.hovered or i.active) f.cursor = .col_resize;
     }
     f.endNode();
+    try f.pushInputClip(l.rect);
     return .{
         .f = f,
         .id = id,

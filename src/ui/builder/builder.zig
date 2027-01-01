@@ -5492,3 +5492,56 @@ test "#957: a panel sized by its content measures it in its style's tokens: a li
     try testing.expect(words.y + words.h <= box.y + box.h);
     try f.end();
 }
+
+const Spill = struct {
+    gpa: std.mem.Allocator,
+    picked: usize = 0,
+    pub const Msg = union(enum) { none };
+    pub fn update(_: *Spill, _: Msg) void {}
+    fn row(_: *const Spill, ui: *Ui(Spill), i: usize) Ui(Spill).Node {
+        return ui.label(ui.fmt("row {d}", .{i})).node();
+    }
+    fn screen(_: *const Spill, ui: *Ui(Spill)) void {
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.list(200, .picked, row).set(.label, "the list").set(.height, .grow),
+            ui.separator(),
+            ui.label("under the list"),
+        });
+    }
+    fn build(app: *Spill, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+test "#1124: a list's last row, partly in view, is drawn, described and hit only inside the list" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Spill = .{ .gpa = testing.allocator };
+    // A list ending halfway down a row's label (the fifteenth, from 358).
+    var win: Headless = try .open(testing.allocator, 400, 404, 1);
+    defer win.close();
+    try t.ui.run(testing.io, &win, &app, Spill.build);
+    const nodes = t.ui.semantics;
+    const list = try nodeIn(nodes, .list, "the list");
+    const bottom = list.bounds.y + list.bounds.h;
+    const last = try nodeIn(nodes, .list_item, "row 14");
+    try testing.expect(last.bounds.y < bottom and last.bounds.y + last.bounds.h > bottom);
+    // What screen readers are told of it: its part inside the list.
+    for (nodes) |n| if (n.role == .list_item or std.mem.startsWith(u8, n.label, "row ")) {
+        const r = n.shown orelse n.bounds;
+        try testing.expect(r.y + r.h <= bottom);
+    };
+    // Nothing of it drawn below the list: the gap above the separator is the background.
+    const bg = t.ui.theme.colors.background;
+    const bm = win.bitmap();
+    const y0: usize = @intFromFloat(bottom);
+    for (y0..y0 + 3) |y| for (8..60) |x| {
+        const px = bm.pixels[y * @as(usize, @intCast(bm.width)) + x];
+        try testing.expectEqual(@as(u32, 0xff000000) | (@as(u32, bg.r) << 16) | (@as(u32, bg.g) << 8) | bg.b, px);
+    };
+    // Nor does it take the pointer there: the row's region is cut at the list's edge.
+    const in = t.ui.input.regions.items;
+    for (in) |r| if (r.rect.y < bottom and r.rect.y + r.rect.h > bottom and r.rect.y >= list.bounds.y) return error.RowRegionPastTheList;
+}

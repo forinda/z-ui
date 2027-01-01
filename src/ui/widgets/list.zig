@@ -278,6 +278,7 @@ pub const List = struct {
             const ring = common.Look.of(f, l.style.resolve(.{ .focused = f.focusVisible(), .checked = l.low <= l.selected and l.selected <= l.high }).style).outline;
             try common.focusOutline(f, .{ .x = l.rect.x + in, .y = y + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale, ring);
         }
+        f.popInputClip();
         try f.draw(.pop_clip);
         f.endNode();
         try l.scroll.bars(f, l.scroll_id, l.bounds, f.theme.scrollbar());
@@ -435,6 +436,10 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const last = first + @min(in_view, count - first);
     try f.beginNode(.{ .id = id, .role = if (opts.grid) .grid else if (opts.tree) .tree else .list, .label = opts.label, .bounds = whole });
     try f.draw(.{ .push_clip = rect });
+    // #1124: the rows' regions and nodes held to it too, as drawing is: a row
+    // partly in view takes no pointer past the list, and screen readers are
+    // told its shown part (`Node.shown`).
+    try f.pushInputClip(rect);
     return .{
         .f = f,
         .style = opts.style,
