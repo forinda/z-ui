@@ -264,9 +264,11 @@ pub const Streamed = struct {
                 },
             };
             if (asked != null) {
-                // Where the seek landed (held to the song's length).
+                // Where the seek landed (held to the song's length); its length, which may read the file, before
+                // the lock the audio thread takes.
+                const len = s.stream.linkFrames() catch null;
                 s.hold();
-                if (s.gen == gen) s.marks[0] = .{ .at = 0, .chain = s.stream.chain, .base = s.stream.position, .frames = s.stream.linkFrames() catch null };
+                if (s.gen == gen) s.marks[0] = .{ .at = 0, .chain = s.stream.chain, .base = s.stream.position, .frames = len };
                 s.release();
             }
             if (asked == null and (done or room < 960)) return;
@@ -284,6 +286,8 @@ pub const Streamed = struct {
                 out[i * 2] = buf[i * ch];
                 out[i * 2 + 1] = buf[i * ch + @min(1, ch - 1)];
             }
+            // The song's length before the lock: worked out once a song, it may read the file.
+            const len = s.stream.linkFrames() catch null;
             s.hold();
             defer s.release();
             if (s.gen != gen) continue; // a seek came meanwhile: what was decoded goes
@@ -291,7 +295,7 @@ pub const Streamed = struct {
                 // The next song of a chain: a read holds one song's frames.
                 _ = s.audible();
                 if (s.mark_len == max_marks) s.mark_len -= 1;
-                s.marks[s.mark_len] = .{ .at = s.written, .chain = s.stream.chain, .base = s.stream.position -| n, .frames = s.stream.linkFrames() catch null };
+                s.marks[s.mark_len] = .{ .at = s.written, .chain = s.stream.chain, .base = s.stream.position -| n, .frames = len };
                 s.mark_len += 1;
             }
             const frames = s.ring.len / channels;
