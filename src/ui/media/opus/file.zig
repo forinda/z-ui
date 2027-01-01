@@ -142,6 +142,12 @@ pub const Streams = struct {
         return .{ .head = head, .decoders = decoders, .tmp = tmp, .slot = slot };
     }
 
+    /// Every decoder started over (a seek, #1100): what came before no longer predicts what follows.
+    pub fn reset(s: *Streams) void {
+        for (s.decoders) |*d| d.* = opus.Decoder.init(d.channels);
+        s.last = 960;
+    }
+
     pub fn deinit(s: *Streams, gpa: std.mem.Allocator) void {
         gpa.free(s.decoders);
         gpa.free(s.tmp);

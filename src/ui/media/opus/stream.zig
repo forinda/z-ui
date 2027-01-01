@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: MIT
+
+//! `zui.media.opus.Stream` (#1100): Ogg Opus decoded from a `media.Source` as it's played, never whole: a page at a
+//! time (its CRC checked; one that fails, or bytes that aren't one, passed over to the next "OggS" within
+//! `max_resync` bytes), packets put together across pages (one past `max_packet` dropped), decoded, the pre-skip
+//! dropped, the output gain applied, each stream's end trimmed to its last page's granule (RFC 7845 §4.4).
+//!
+//! Chained streams (RFC 7845 §3: a BOS page after a stream's EOS, an internet radio's next song) play on: each
+//! stream's `OpusTags` in `tags`, `chain` counting them; one of another channel count is mapped onto the first's
+//! (the nearest channel: mono into both, the first of a wider layout's). Pages of other serials multiplexed in
+//! (a video) are passed over.
+//!
+//! Seeking (RFC 7845 §4.6, as opusfile seeks): a bisection on the pages' granule positions for the last page ending
+//! 80 ms (`preroll`) before the target, at most `max_bisect_steps` steps and then forward at most `max_resync` bytes
+//! past where it stopped; decoded from the packets that begin on it, and what's before the target dropped. Granules
+//! are untrusted: ones that go back or jump can only make a seek land early, never loop.
+//!
+//! `Pending` from the source passes through with nothing used up: call again once it's there.
+//! ponytail: a chained file seeks within the stream being played, and its `frames` is the first stream's length as
+//! the file's last page of that serial says; whole-file chain enumeration (opusfile's) when an app needs it.
+
+const std = @import("std");
+const source = @import("../source.zig");
+const ogg = @import("../ogg.zig");
+const file = @import("file.zig");
+const opus = @import("opus.zig");
+const wav = @import("../wav.zig");
+
+pub const Error = error{ Malformed, Unsupported, OutOfMemory } || source.ReadError;
+
+/// A page's bytes at most: its header, 255 lacing values, 255 segments of 255.
+pub const max_page = 27 + 255 + 255 * 255;
+/// A packet's bytes at most (an `OpusTags` holding a picture may be bigger: dropped, its tags none).
+pub const max_packet = 1 << 20;
+/// What a seek decodes and drops before its target (RFC 7845 §4.6: 80 ms at 48 kHz).
+pub const preroll = 3840;
+/// Bytes looked through for the next page, past one that fails or a seek's last step.
+pub const max_resync = 256 << 10;
+/// A seek's bisection steps at most.
+pub const max_bisect_steps = 64;
+/// Tags kept of an `OpusTags` packet.
+pub const max_tags = 256;
+
+/// A stream's `OpusTags` (RFC 7845 §5.2): its vendor and `NAME=value` comments.
+pub const Tags = struct {
+    vendor: []const u8 = "",
+    comments: []const []const u8 = &.{},
+
+    /// The first comment named `name` (case aside), its value.
+    pub fn get(t: Tags, name: []const u8) ?[]const u8 {
+        for (t.comments) |c| {
+            const eq = std.mem.indexOfScalar(u8, c, '=') orelse continue;
+            if (std.ascii.eqlIgnoreCase(c[0..eq], name)) return c[eq + 1 ..];
+        }
+        return null;
+    }
+};
+
+/// The stream being played of a chain.
+const Link = struct {
+    serial: u32,
+    head: file.Head,
+    streams: file.Streams,
+    /// Header packets still to come (the tags).
+    headers_left: u8 = 1,
+    /// Its first audio page: where a seek to the start goes, and its granule (null: none read yet).
+    first_page: ?u64 = null,
+    first_granule: i64 = 0,
+    /// The granule of its first sample (RFC 7845 §4.5: past 0 for a stream cut from a live one).
+    start: i64 = 0,
+    /// Samples decoded so far (the pre-skip among them), counted from `start`.
+    decoded: i64 = 0,
+    /// Its last granule, once its EOS page is read.
+    end: ?i64 = null,
+    /// Samples still to drop: the pre-skip, or a seek's way to its target.
+    skip: i64 = 0,
+};
+
+/// The page held: its bytes in `Stream.page` and where its packets are read to.
+const Held = struct {
+    offset: u64,
+    len: usize,
+    flags: u8,
+    granule: i64,
+    serial: u32,
+    seq: u32,
+    lacing: usize,
+    body: usize,
+    /// The next lacing value and its body offset.
+    seg: usize = 0,
+    at: usize = 0,
+};
+
+pub const Stream = struct {
+    gpa: std.mem.Allocator,
+    src: source.Source,
+    /// The next page's offset.
+    next: u64 = 0,
+    page: *[max_page]u8,
+    held: ?Held = null,
+    link: Link,
+    /// Its channels out: the first stream's.
+    channels: u8,
+    partial: std.ArrayList(u8) = .empty,
+    /// The packet begun was cut (a page lost, past `max_packet`): dropped when it ends.
+    cut: bool = false,
+    /// `partial` holds the packet last handed out: cleared before the next is put together.
+    handed: bool = false,
+    /// `partial` holds a packet put back (`open` read past the tags it took for them): handed out again next.
+    stashed: bool = false,
+    /// Decoded frames not yet handed out (`channels` a frame).
+    pcm: []f32,
+    pcm_at: usize = 0,
+    pcm_len: usize = 0,
+    tmp: []f32,
+    tags_arena: std.heap.ArenaAllocator,
+    tags: Tags = .{},
+    /// Streams begun, the first 0: the app's sign a song changed.
+    chain: u32 = 0,
+    /// Frames handed out of this stream (after its pre-skip).
+    position: u64 = 0,
+    /// The first stream's length in frames, from the file's last page of its serial; null unknown.
+    frames: ?u64 = null,
+    ended: bool = false,
+
+    /// A stream from `src` (borrowed: it must outlive the `Stream`), its headers read; `Unsupported`: no Opus.
+    pub fn open(gpa: std.mem.Allocator, src: source.Source) Error!*Stream {
+        const s = try gpa.create(Stream);
+        errdefer gpa.destroy(s);
+        const page = try gpa.create([max_page]u8);
+        errdefer gpa.destroy(page);
+        const pcm = try gpa.alloc(f32, opus.max_packet_samples * file.max_channels);
+        errdefer gpa.free(pcm);
+        const tmp = try gpa.alloc(f32, opus.max_packet_samples * file.max_channels);
+        errdefer gpa.free(tmp);
+        s.* = .{ .gpa = gpa, .src = src, .page = page, .link = undefined, .channels = 0, .pcm = pcm, .tmp = tmp, .tags_arena = .init(gpa) };
+        errdefer s.tags_arena.deinit();
+        errdefer s.partial.deinit(gpa);
+        const first = (try s.beginLink(0)) orelse return error.Unsupported;
+        _ = first;
+        errdefer s.link.streams.deinit(gpa);
+        s.channels = s.link.head.channels;
+        // Its length from the file's tail (the page buffer used: nothing held yet), then its tags, so the app
+        // has them before it plays.
+        s.frames = try s.lengthOf();
+        if (try s.nextPacket()) |pk| {
+            if (isTags(pk)) {
+                s.link.headers_left -= 1;
+                s.readTags(pk);
+            } else {
+                // No tags (dropped: past `max_packet`): this is audio, kept for the first read.
+                s.link.headers_left = 0;
+                s.handed = false;
+                s.stashed = true;
+            }
+        }
+        return s;
+    }
+
+    pub fn close(s: *Stream) void {
+        s.link.streams.deinit(s.gpa);
+        s.partial.deinit(s.gpa);
+        s.tags_arena.deinit();
+        s.gpa.free(s.pcm);
+        s.gpa.free(s.tmp);
+        s.gpa.destroy(s.page);
+        s.gpa.destroy(s);
+    }
+
+    /// Frames (interleaved, `channels` each) into `out`: how many, fewer only at the end (0 there).
+    pub fn read(s: *Stream, out: []f32) Error!usize {
+        const ch: usize = s.channels;
+        const want = out.len / ch;
+        var n: usize = 0;
+        while (n < want) {
+            if (s.pcm_at < s.pcm_len) {
+                const k = @min(want - n, s.pcm_len - s.pcm_at);
+                @memcpy(out[n * ch ..][0 .. k * ch], s.pcm[s.pcm_at * ch ..][0 .. k * ch]);
+                s.pcm_at += k;
+                n += k;
+                s.position += k;
+                continue;
+            }
+            if (!try s.decodeNext()) break;
+        }
+        return n;
+    }
+
+    /// Plays from `frame` (of the stream being played, after its pre-skip), held to its length when known.
+    /// `Unsupported` for a source of no length (a live stream).
+    pub fn seek(s: *Stream, frame: u64) Error!void {
+        const total = s.src.len() orelse return error.Unsupported;
+        const l = &s.link;
+        const first_page = l.first_page orelse return; // nothing played yet: at its start already
+        const t: i64 = @intCast(@min(frame, if (s.frames) |f| f else std.math.maxInt(i32)));
+        const want = l.start +| l.head.pre_skip +| t;
+        const target = want -| preroll;
+        // The last page of the stream ending at or before `target`: its offset and granule.
+        var best: u64 = first_page;
+        var best_granule = l.first_granule;
+        if (l.first_granule <= target) {
+            var lo = first_page;
+            var hi = total;
+            var steps: usize = 0;
+            while (hi - lo > max_page and steps < max_bisect_steps) : (steps += 1) {
+                const mid = lo + (hi - lo) / 2;
+                const found = try s.pageFrom(mid, hi, l.serial) orelse {
+                    hi = mid;
+                    continue;
+                };
+                if (found.granule <= target) {
+                    best = found.offset;
+                    best_granule = found.granule;
+                    lo = found.offset + found.len;
+                } else hi = mid;
+            }
+            // Forward from there, a bounded way: the last page at or before the target.
+            var at = best;
+            var looked: u64 = 0;
+            while (looked < max_resync) {
+                const found = try s.pageFrom(at, total, l.serial) orelse break;
+                if (found.offset > best and found.granule > target) break;
+                if (found.granule <= target and found.offset >= best) {
+                    best = found.offset;
+                    best_granule = found.granule;
+                }
+                looked += found.offset + found.len - at;
+                at = found.offset + found.len;
+            }
+        }
+        // Start on `best`: from its first packet that begins on it (one begun on the page before dropped), at
+        // the page's granule less what the packets ending on it hold; the stream's first page from its start.
+        const h = (try s.readPage(best)) orelse return error.Malformed;
+        var hs = h;
+        hs.at = h.body;
+        const from = if (best == first_page) l.start else best_granule -| s.pageSamples(h);
+        if (best != first_page and h.flags & 1 != 0) {
+            // Past the first packet's end: the first lacing value under 255.
+            while (hs.seg < h.lacing) {
+                const v = s.page[27 + hs.seg];
+                hs.seg += 1;
+                hs.at += v;
+                if (v < 255) break;
+            }
+        }
+        // Committed: nothing below reads the source.
+        l.streams.reset();
+        l.decoded = from - l.start;
+        l.skip = @max(0, want - from);
+        l.end = null;
+        s.held = hs;
+        s.next = best + h.len;
+        s.partial.clearRetainingCapacity();
+        s.handed = false;
+        s.stashed = false;
+        s.cut = false;
+        s.pcm_at = 0;
+        s.pcm_len = 0;
+        s.ended = false;
+        s.position = @intCast(t);
+        if (hs.flags & 4 != 0) l.end = hs.granule;
+    }
+
+    /// One packet decoded into `pcm`; false at the end.
+    fn decodeNext(s: *Stream) Error!bool {
+        while (true) {
+            const pk = (try s.nextPacket()) orelse return false;
+            const l = &s.link;
+            if (l.headers_left > 0) {
+                l.headers_left -= 1;
+                // A chain's next stream with its tags dropped: this packet is audio.
+                if (isTags(pk)) {
+                    s.readTags(pk);
+                    continue;
+                }
+            }
+            var k = l.streams.decode(pk, s.tmp);
+            const before = l.decoded;
+            l.decoded +|= @intCast(k);
+            if (l.end) |e| {
+                const allowed = e -| l.start;
+                if (before >= allowed) k = 0 else k = @min(k, @as(usize, @intCast(allowed - before)));
+            }
+            var from: usize = 0;
+            if (l.skip > 0) {
+                from = @intCast(@min(l.skip, @as(i64, @intCast(k))));
+                l.skip -= @intCast(from);
+            }
+            if (k <= from) continue;
+            s.emit(s.tmp[from * l.head.channels .. k * l.head.channels], k - from);
+            return true;
+        }
+    }
+
+    /// Decoded frames of the link's channels into `pcm` as the stream's channels, gain applied.
+    fn emit(s: *Stream, frames: []f32, n: usize) void {
+        const h = s.link.head;
+        const from: usize = h.channels;
+        const ch: usize = s.channels;
+        if (h.family == 1) wav.toWaveOrder(frames, from, &wav.vorbis_order);
+        const g: f32 = if (h.gain_q8 == 0) 1 else @floatCast(std.math.pow(f64, 10, @as(f64, @floatFromInt(h.gain_q8)) / (20.0 * 256.0)));
+        for (0..n) |i| for (0..ch) |c| {
+            s.pcm[i * ch + c] = frames[i * from + @min(c, from - 1)] * g;
+        };
+        s.pcm_at = 0;
+        s.pcm_len = n;
+    }
+
+    /// The stream's next packet (its bytes valid until the next call); null at its end.
+    fn nextPacket(s: *Stream) Error!?[]const u8 {
+        if (s.stashed) {
+            s.stashed = false;
+            s.handed = true;
+            return s.partial.items;
+        }
+        if (s.handed) {
+            s.partial.clearRetainingCapacity();
+            s.handed = false;
+        }
+        while (true) {
+            if (s.held) |*h| {
+                while (h.seg < h.lacing) {
+                    const v = s.page[27 + h.seg];
+                    const bytes = s.page[h.at..][0..v];
+                    h.seg += 1;
+                    h.at += v;
+                    if (!s.cut) {
+                        if (s.partial.items.len + v > max_packet) {
+                            s.cut = true;
+                        } else try s.partial.appendSlice(s.gpa, bytes);
+                    }
+                    if (v < 255) {
+                        const was_cut = s.cut;
+                        s.cut = false;
+                        if (was_cut) {
+                            s.partial.clearRetainingCapacity();
+                            continue;
+                        }
+                        s.handed = true;
+                        return s.partial.items;
+                    }
+                }
+                if (h.flags & 4 != 0) {
+                    // Its EOS: the next stream of a chain, or the end.
+                    s.held = null;
+                    if (try s.beginLink(s.next)) |_| continue;
+                    s.ended = true;
+                    return null;
+                }
+                s.held = null;
+            }
+            const p = (try s.nextPage()) orelse {
+                s.ended = true;
+                return null;
+            };
+            const l = &s.link;
+            if (p.serial != l.serial) continue; // another stream multiplexed in
+            if (p.flags & 2 != 0) {
+                // A BOS of our serial again: a chain reusing it, with no EOS before.
+                s.held = null;
+                if (try s.beginLink(p.offset)) |_| continue;
+                return null;
+            }
+            // A page lost (a sequence number skipped) drops the packet it cut; a page that goes on with nothing
+            // begun drops its first part.
+            if (s.partial.items.len > 0 and p.flags & 1 == 0) s.partial.clearRetainingCapacity();
+            if (s.partial.items.len == 0 and p.flags & 1 != 0 and l.first_page != null) s.cut = true;
+            // Its first audio page: the first whose granule says a packet ended (headers' are 0).
+            if (l.first_page == null and p.granule != 0 and p.granule != -1) {
+                l.first_page = p.offset;
+                l.first_granule = p.granule;
+                l.start = @max(0, p.granule -| s.pageSamples(p));
+            }
+            if (p.flags & 4 != 0) l.end = p.granule;
+            s.held = p;
+        }
+    }
+
+    /// What the packets ending on a page hold, in samples (a page's first packet begun before it left out).
+    fn pageSamples(s: *Stream, p: Held) i64 {
+        var total: i64 = 0;
+        var at = p.body;
+        var begin = at;
+        var skip = p.flags & 1 != 0;
+        for (s.page[27..][0..p.lacing]) |v| {
+            at += v;
+            if (v < 255) {
+                if (!skip) total += ogg.opusSamples(s.page[begin..at]);
+                skip = false;
+                begin = at;
+            }
+        }
+        return total;
+    }
+
+    /// A new stream begun at `offset` (a BOS page and its `OpusHead`): null at the file's end, or where there's no
+    /// Opus stream to begin. Other streams' BOS pages (a video's) passed over.
+    fn beginLink(s: *Stream, offset: u64) Error!?void {
+        s.next = offset;
+        var looked: usize = 0;
+        while (looked < 16) : (looked += 1) {
+            const p = (try s.nextPage()) orelse return null;
+            if (p.flags & 2 == 0) continue;
+            if (p.lacing == 0 or s.page[27] >= 255) continue;
+            const body = s.page[p.body..][0..s.page[27]];
+            const head = file.parseHead(body) catch continue;
+            var streams = file.Streams.init(s.gpa, head) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.Malformed,
+            };
+            errdefer streams.deinit(s.gpa);
+            if (s.channels != 0) {
+                s.link.streams.deinit(s.gpa);
+                s.chain += 1;
+            }
+            s.link = .{ .serial = p.serial, .head = head, .streams = streams, .skip = head.pre_skip };
+            s.tags = .{};
+            _ = s.tags_arena.reset(.retain_capacity);
+            s.position = 0;
+            s.held = null;
+            s.partial.clearRetainingCapacity();
+            s.handed = false;
+            s.stashed = false;
+            s.cut = false;
+            return {};
+        }
+        return null;
+    }
+
+    fn isTags(p: []const u8) bool {
+        return std.mem.startsWith(u8, p, "OpusTags");
+    }
+
+    /// `OpusTags` kept in `tags`; anything else, or a broken one, leaves them none.
+    fn readTags(s: *Stream, p: []const u8) void {
+        if (p.len < 16 or !std.mem.eql(u8, p[0..8], "OpusTags")) return;
+        const a = s.tags_arena.allocator();
+        var at: usize = 8;
+        const vendor = field(p, &at) orelse return;
+        if (p.len - at < 4) return;
+        const count = std.mem.readInt(u32, p[at..][0..4], .little);
+        at += 4;
+        var list: std.ArrayList([]const u8) = .empty;
+        var i: u32 = 0;
+        while (i < count and list.items.len < max_tags) : (i += 1) {
+            const c = field(p, &at) orelse break;
+            list.append(a, a.dupe(u8, c) catch break) catch break;
+        }
+        s.tags = .{ .vendor = a.dupe(u8, vendor) catch "", .comments = list.items };
+    }
+
+    fn field(p: []const u8, at: *usize) ?[]const u8 {
+        if (p.len - at.* < 4) return null;
+        const n = std.mem.readInt(u32, p[at.*..][0..4], .little);
+        at.* += 4;
+        if (n > p.len - at.*) return null;
+        defer at.* += n;
+        return p[at.*..][0..n];
+    }
+
+    /// The next page from `next` on (ones that fail passed over within `max_resync`); null at the end.
+    fn nextPage(s: *Stream) Error!?Held {
+        const total = s.src.len();
+        var looked: u64 = 0;
+        while (true) {
+            if (total) |t| if (s.next >= t) return null;
+            if (try s.readPage(s.next)) |h| {
+                s.next = h.offset + h.len;
+                return h;
+            }
+            // Not a page here: the next "OggS" after it, `max_resync` bytes looked through at most a call.
+            if (looked >= max_resync) return null;
+            const found = try s.find(s.next + 1, s.next + 1 + (max_resync - looked)) orelse return null;
+            looked += found - s.next;
+            s.next = found;
+        }
+    }
+
+    /// The first page of `serial` at or after `from` (before `limit`), read into `page`; null: none within
+    /// `max_resync`.
+    fn pageFrom(s: *Stream, from: u64, limit: u64, serial: u32) Error!?Held {
+        var at = from;
+        while (at < limit and at - from < max_resync) {
+            const o = try s.find(at, @min(limit, from + max_resync)) orelse return null;
+            if (try s.readPage(o)) |h| {
+                if (h.serial == serial and h.granule != -1) return h;
+                at = o + h.len;
+            } else at = o + 1;
+        }
+        return null;
+    }
+
+    /// The offset of the next "OggS" in `from..to`, null: none.
+    fn find(s: *Stream, from: u64, to: u64) Error!?u64 {
+        var buf: [4096]u8 = undefined;
+        var at = from;
+        while (at < to) {
+            const n = try s.src.read(at, buf[0..@intCast(@min(buf.len, to - at + 3))]);
+            if (n < 4) return null;
+            if (std.mem.indexOf(u8, buf[0..n], "OggS")) |i| return at + i;
+            at += n - 3;
+        }
+        return null;
+    }
+
+    /// The page at `offset`, whole and its CRC right, into `page`; null: none there.
+    fn readPage(s: *Stream, offset: u64) Error!?Held {
+        const hdr = s.page[0..27];
+        if (try s.src.read(offset, hdr) < 27) return null;
+        if (!std.mem.eql(u8, hdr[0..4], "OggS") or hdr[4] != 0) return null;
+        const segs: usize = hdr[26];
+        if (try s.src.read(offset + 27, s.page[27..][0..segs]) < segs) return null;
+        var size: usize = 0;
+        for (s.page[27..][0..segs]) |v| size += v;
+        const len = 27 + segs + size;
+        if (try s.src.read(offset + 27 + segs, s.page[27 + segs ..][0..size]) < size) return null;
+        const p = ogg.pageAt(s.page[0..len], 0) orelse return null;
+        return .{ .offset = offset, .len = len, .flags = p.flags, .granule = p.granule, .serial = p.serial, .seq = p.seq, .lacing = segs, .body = 27 + segs, .at = 27 + segs };
+    }
+
+    /// The first stream's length in frames, from the last page of its serial in the file's tail.
+    fn lengthOf(s: *Stream) Error!?u64 {
+        const total = s.src.len() orelse return null;
+        const l = &s.link;
+        var at: u64 = total -| max_resync;
+        var last: ?i64 = null;
+        const saved = s.next;
+        defer s.next = saved;
+        while (try s.pageFrom(at, total, l.serial)) |h| {
+            last = h.granule;
+            at = h.offset + h.len;
+        }
+        const g = last orelse return null;
+        // Where the stream starts: its first page with a granule past the headers' 0.
+        var start: i64 = 0;
+        var off: u64 = 0;
+        var seen: u32 = 0;
+        while (seen < 64) : (seen += 1) {
+            const h = try s.pageFrom(off, total, l.serial) orelse break;
+            if (h.granule > 0) {
+                start = @max(0, h.granule -| s.pageSamples(h));
+                break;
+            }
+            off = h.offset + h.len;
+        }
+        const n = g -| start -| l.head.pre_skip;
+        return if (n <= 0) 0 else @intCast(n);
+    }
+};
+
+const testing = std.testing;
+
+const long = @embedFile("../testdata/opus_stream/long.opus");
+const chained = @embedFile("../testdata/opus_stream/chained.opus");
+const mono = @embedFile("../testdata/opus_stream/mono.opus");
+
+fn readAll(s: *Stream, gpa: std.mem.Allocator) ![]f32 {
+    var out: std.ArrayList(f32) = .empty;
+    errdefer out.deinit(gpa);
+    var buf: [1000 * 2]f32 = undefined;
+    while (true) {
+        const n = try s.read(buf[0 .. 997 * @as(usize, s.channels)]);
+        if (n == 0) break;
+        try out.appendSlice(gpa, buf[0 .. n * s.channels]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "#1100: a stream decodes what the whole-file decoder does, sample for sample" {
+    const gpa = testing.allocator;
+    inline for (.{ long, mono }) |f| {
+        var whole = try file.decode(gpa, f, .{});
+        defer whole.deinit(gpa);
+        const s = try Stream.open(gpa, .{ .memory = f });
+        defer s.close();
+        try testing.expectEqual(whole.channels, s.channels);
+        const got = try readAll(s, gpa);
+        defer gpa.free(got);
+        try testing.expectEqualSlices(f32, whole.samples, got);
+        try testing.expectEqual(@as(?u64, whole.frames()), s.frames);
+    }
+}
+
+test "#1100: a seek lands on its sample, what the whole decode has there after the pre-roll" {
+    const gpa = testing.allocator;
+    var whole = try file.decode(gpa, long, .{});
+    defer whole.deinit(gpa);
+    const s = try Stream.open(gpa, .{ .memory = long });
+    defer s.close();
+    var buf: [480 * 2]f32 = undefined;
+    _ = try s.read(&buf);
+    for ([_]u64{ 0, 17, 100, 48000, 3 * 48000 + 17, 7 * 48000 + 960 * 3, 11 * 48000 }) |t| {
+        try s.seek(t);
+        try testing.expectEqual(t, s.position);
+        const n = try s.read(&buf);
+        try testing.expectEqual(@as(usize, 480), n);
+        // Decoded from a page before: the pre-roll makes it what a decode from the start has, closely.
+        var worst: f32 = 0;
+        for (0..n * 2) |i| worst = @max(worst, @abs(buf[i] - whole.samples[@as(usize, @intCast(t)) * 2 + i]));
+        try testing.expect(worst < 0.02);
+    }
+    // Past the end: held there, nothing more.
+    try s.seek(1 << 40);
+    try testing.expectEqual(@as(usize, 0), try s.read(&buf));
+}
+
+test "#1100: a chain plays on, each stream's tags given, other channel counts mapped onto the first's" {
+    const gpa = testing.allocator;
+    const s = try Stream.open(gpa, .{ .memory = chained });
+    defer s.close();
+    try testing.expectEqual(@as(u8, 2), s.channels);
+    try testing.expectEqualStrings("First", s.tags.get("title") orelse "");
+    var titles: std.ArrayList(u8) = .empty;
+    defer titles.deinit(gpa);
+    var chain: ?u32 = null;
+    var total: usize = 0;
+    var buf: [960 * 2]f32 = undefined;
+    while (true) {
+        const n = try s.read(&buf);
+        if (n == 0) break;
+        if (chain != s.chain) {
+            chain = s.chain;
+            try titles.appendSlice(gpa, s.tags.get("TITLE") orelse "?");
+            try titles.append(gpa, ' ');
+        }
+        // The mono stream into both channels.
+        if (s.chain == 1) for (0..n) |i| try testing.expectEqual(buf[2 * i], buf[2 * i + 1]);
+        total += n;
+    }
+    try testing.expectEqualStrings("First Second First ", titles.items);
+    try testing.expectEqual(@as(u32, 2), s.chain);
+    // 1.5 s + 1 s + 1.5 s, each trimmed to its last granule.
+    try testing.expectEqual(@as(usize, 48000 * 4), total);
+}
+
+test "#1100: hostile streams: every prefix and byte flips play or fail, a seek in each; out of memory leaks nothing" {
+    const gpa = testing.allocator;
+    var buf: [960 * 2]f32 = undefined;
+    inline for (.{ mono, chained }) |f| {
+        var n: usize = 0;
+        while (n < f.len) : (n += if (f.len < 16000) 7 else 61) {
+            const s = Stream.open(gpa, .{ .memory = f[0..n] }) catch continue;
+            defer s.close();
+            var reads: usize = 0;
+            while (reads < 400) : (reads += 1) if ((s.read(&buf) catch break) == 0) break;
+            s.seek(24000) catch {};
+            _ = s.read(&buf) catch {};
+        }
+    }
+    var copy = long.*;
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    for (0..60) |_| {
+        copy = long.*;
+        for (0..1 + r.uintLessThan(usize, 12)) |_| copy[r.uintLessThan(usize, copy.len)] ^= @as(u8, 1) << r.int(u3);
+        const s = Stream.open(gpa, .{ .memory = &copy }) catch continue;
+        defer s.close();
+        var reads: usize = 0;
+        while (reads < 800) : (reads += 1) {
+            const k = s.read(&buf) catch break;
+            if (k == 0) break;
+            for (buf[0 .. k * s.channels]) |v| try testing.expect(std.math.isFinite(v));
+        }
+        s.seek(r.uintLessThan(u64, 12 * 48000)) catch {};
+        _ = s.read(&buf) catch {};
+    }
+    try testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: std.mem.Allocator) !void {
+            const s = try Stream.open(a, .{ .memory = chained });
+            defer s.close();
+            var b: [960 * 2]f32 = undefined;
+            while (try s.read(&b) > 0) {}
+        }
+    }.run, .{});
+}
+
+test "#1100: granules that go back or jump make a seek land early, never loop; it stays bounded" {
+    const gpa = testing.allocator;
+    var copy = long.*;
+    // Every page's granule scrambled (CRCs made again): bisection has nothing to go on.
+    var prng: std.Random.DefaultPrng = .init(3);
+    const r = prng.random();
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, &copy, at, "OggS")) |i| : (at = i + 4) {
+        const p = ogg.pageAt(&copy, i) orelse continue;
+        if (p.flags & 2 != 0 or std.mem.readInt(i64, copy[i + 6 ..][0..8], .little) == 0) continue;
+        std.mem.writeInt(i64, copy[i + 6 ..][0..8], r.int(i32), .little);
+        const total = p.next - i;
+        std.mem.writeInt(u32, copy[i + 22 ..][0..4], 0, .little);
+        var c = std.hash.crc.Generic(u32, .{ .polynomial = 0x04c11db7, .initial = 0, .reflect_input = false, .reflect_output = false, .xor_output = 0 }).init();
+        c.update(copy[i..][0..total]);
+        std.mem.writeInt(u32, copy[i + 22 ..][0..4], c.final(), .little);
+    }
+    const s = try Stream.open(gpa, .{ .memory = &copy });
+    defer s.close();
+    var buf: [960 * 2]f32 = undefined;
+    for ([_]u64{ 0, 48000, 5 * 48000, 11 * 48000, 1 << 30 }) |t| {
+        s.seek(t) catch continue;
+        _ = try s.read(&buf);
+    }
+}
+
+const oggCrc = std.hash.crc.Generic(u32, .{ .polynomial = 0x04c11db7, .initial = 0, .reflect_input = false, .reflect_output = false, .xor_output = 0 });
+
+/// A page with its CRC.
+fn testPage(out: *std.ArrayList(u8), gpa: std.mem.Allocator, serial: u32, seq: u32, flags: u8, granule: i64, lacing: []const u8, body: []const u8) !void {
+    const at = out.items.len;
+    try out.appendSlice(gpa, "OggS\x00");
+    try out.append(gpa, flags);
+    var b8: [8]u8 = undefined;
+    std.mem.writeInt(i64, &b8, granule, .little);
+    try out.appendSlice(gpa, &b8);
+    var b4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b4, serial, .little);
+    try out.appendSlice(gpa, &b4);
+    std.mem.writeInt(u32, &b4, seq, .little);
+    try out.appendSlice(gpa, &b4);
+    try out.appendSlice(gpa, &.{ 0, 0, 0, 0 });
+    try out.append(gpa, @intCast(lacing.len));
+    try out.appendSlice(gpa, lacing);
+    try out.appendSlice(gpa, body);
+    var c = oggCrc.init();
+    c.update(out.items[at..]);
+    std.mem.writeInt(u32, out.items[at + 22 ..][0..4], c.final(), .little);
+}
+
+/// `bytes`' pages, each as `ogg.pageAt` reads it and its offset.
+fn testPages(bytes: []const u8, gpa: std.mem.Allocator) !std.ArrayList(ogg.Page) {
+    var list: std.ArrayList(ogg.Page) = .empty;
+    var at: usize = 0;
+    while (ogg.pageAt(bytes, at)) |p| : (at = p.next) try list.append(gpa, p);
+    return list;
+}
+
+test "#1100: pages of another stream multiplexed in (a video's) are passed over" {
+    const gpa = testing.allocator;
+    const f = @embedFile("../testdata/opus_stream/theora_opus.ogg");
+    var whole = try file.decode(gpa, f, .{ .with_video = true });
+    defer whole.deinit(gpa);
+    const s = try Stream.open(gpa, .{ .memory = f });
+    defer s.close();
+    const got = try readAll(s, gpa);
+    defer gpa.free(got);
+    try testing.expectEqualSlices(f32, whole.samples, got);
+}
+
+test "#1100: a stream whose granules start past 0 (cut from a live one) plays and ends as one from 0" {
+    const gpa = testing.allocator;
+    var copy = mono.*;
+    var pages = try testPages(&copy, gpa);
+    defer pages.deinit(gpa);
+    var at: usize = 0;
+    for (pages.items) |p| {
+        const total = p.next - at;
+        const g = std.mem.readInt(i64, copy[at + 6 ..][0..8], .little);
+        if (g > 0) {
+            std.mem.writeInt(i64, copy[at + 6 ..][0..8], g + 100_000, .little);
+            std.mem.writeInt(u32, copy[at + 22 ..][0..4], 0, .little);
+            var c = oggCrc.init();
+            c.update(copy[at..][0..total]);
+            std.mem.writeInt(u32, copy[at + 22 ..][0..4], c.final(), .little);
+        }
+        at = p.next;
+    }
+    var whole = try file.decode(gpa, mono, .{});
+    defer whole.deinit(gpa);
+    const s = try Stream.open(gpa, .{ .memory = &copy });
+    defer s.close();
+    try testing.expectEqual(@as(?u64, whole.frames()), s.frames);
+    const got = try readAll(s, gpa);
+    defer gpa.free(got);
+    try testing.expectEqualSlices(f32, whole.samples, got);
+}
+
+test "#1100: a packet past max_packet (tags with a huge picture) is dropped, never held whole" {
+    const gpa = testing.allocator;
+    var pages = try testPages(mono, gpa);
+    defer pages.deinit(gpa);
+    const serial = pages.items[0].serial;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // The BOS page as it is, then tags of 3 MiB across pages of 255 segments, then the audio renumbered.
+    try out.appendSlice(gpa, mono[0..pages.items[0].next]);
+    const full: [255]u8 = @splat(255);
+    const body: [255 * 255]u8 = @splat('x');
+    var seq: u32 = 1;
+    const tags_pages = 3 * max_packet / body.len;
+    for (0..tags_pages) |i| {
+        try testPage(&out, gpa, serial, seq, if (i == 0) 0 else 1, if (i + 1 == tags_pages) 0 else -1, if (i + 1 == tags_pages) &(full[0..254].* ++ [1]u8{3}) else &full, if (i + 1 == tags_pages) body[0 .. 254 * 255 + 3] else &body);
+        seq += 1;
+    }
+    for (pages.items[2..]) |p| {
+        try testPage(&out, gpa, serial, seq, p.flags, p.granule, p.lacing, p.body);
+        seq += 1;
+    }
+    const s = try Stream.open(gpa, .{ .memory = out.items });
+    defer s.close();
+    try testing.expectEqual(@as(usize, 0), s.tags.comments.len);
+    // Held to the cap (the list grows past its length at most twice over): never the 3 MiB whole.
+    try testing.expect(s.partial.capacity <= 2 * max_packet);
+    var whole = try file.decode(gpa, mono, .{});
+    defer whole.deinit(gpa);
+    const got = try readAll(s, gpa);
+    defer gpa.free(got);
+    try testing.expectEqualSlices(f32, whole.samples, got);
+}

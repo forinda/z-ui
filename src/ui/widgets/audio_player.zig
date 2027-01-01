@@ -21,6 +21,7 @@ const std = @import("std");
 const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const audio = @import("../audio/audio.zig");
+const Streamed = @import("../audio/streamed.zig").Streamed;
 const lucide = @import("../icons/lucide.zig");
 const common = @import("common.zig");
 const button = @import("button.zig");
@@ -43,8 +44,10 @@ pub const volume_step = 0.1;
 /// A sound being played: the app keeps it beside the `Audio` it plays through (which must outlive it).
 pub const AudioView = struct {
     audio: *audio.Audio,
-    /// The view's own copy of the samples, loaded into the `Audio`.
-    sound: audio.Sound,
+    /// The view's own copy of the samples, loaded into the `Audio`; null for a streamed one.
+    sound: ?audio.Sound,
+    /// #1100: a sound decoded as it plays (the app's, outliving the view); no overview.
+    streamed: ?*Streamed = null,
     /// Playing or paused; null before the first play and after the end.
     voice: ?audio.Voice = null,
     length_s: f64,
@@ -72,15 +75,22 @@ pub const AudioView = struct {
         };
     }
 
+    /// #1100: a view of a sound decoded as it plays (`Streamed`, the app's to free after the view): its length
+    /// as the stream knows it (none: 0), no overview.
+    pub fn initStreamed(a: *audio.Audio, st: *Streamed) AudioView {
+        return .{ .audio = a, .sound = null, .streamed = st, .length_s = st.length() orelse 0, .peaks = @splat(0) };
+    }
+
     /// Stops it and frees its samples.
     pub fn deinit(v: *AudioView) void {
-        if (v.voice) |x| v.audio.stop(x);
-        v.audio.unload(v.sound);
+        if (v.streamed) |st| st.pause() else if (v.voice) |x| v.audio.stop(x);
+        if (v.sound) |snd| v.audio.unload(snd);
         v.* = undefined;
     }
 
     /// Where it's heard, in seconds.
     pub fn position(v: *AudioView) f64 {
+        if (v.streamed) |st| return if (v.playing) @min(st.position(), if (v.length_s > 0) v.length_s else std.math.inf(f64)) else v.at_s;
         if (v.playing) if (v.voice) |x| if (v.audio.position(x)) |p| return @min(p, v.length_s);
         return v.at_s;
     }
@@ -92,11 +102,19 @@ pub const AudioView = struct {
             v.ended = false;
             v.at_s = 0;
         }
+        if (v.streamed) |st| {
+            if (st.voice == null) st.seek(v.at_s);
+            if (!st.play()) return false;
+            v.voice = st.voice;
+            v.audio.setVolume(v.voice.?, v.gain());
+            v.playing = true;
+            return true;
+        }
         if (v.voice) |x| if (!v.audio.playing(x)) {
             v.voice = null;
         };
         if (v.voice == null) {
-            v.voice = v.audio.play(v.sound, .{ .paused = true, .volume = v.gain() }) catch return false;
+            v.voice = v.audio.play(v.sound.?, .{ .paused = true, .volume = v.gain() }) catch return false;
             v.audio.setSpeed(v.voice.?, v.speed);
         }
         v.audio.seek(v.voice.?, v.at_s);
@@ -110,6 +128,7 @@ pub const AudioView = struct {
         if (!v.playing) return;
         v.at_s = v.position();
         v.playing = false;
+        if (v.streamed) |st| return st.pause();
         if (v.voice) |x| {
             v.audio.pause(x, true);
             v.audio.seek(x, v.at_s);
@@ -118,8 +137,9 @@ pub const AudioView = struct {
 
     /// Goes to `t` seconds (held to the sound; NaN the start), playing or not.
     pub fn seek(v: *AudioView, t: f64) void {
-        v.at_s = if (std.math.isNan(t)) 0 else std.math.clamp(t, 0, v.length_s);
+        v.at_s = if (std.math.isNan(t)) 0 else if (v.streamed != null and v.length_s == 0) @max(t, 0) else std.math.clamp(t, 0, v.length_s);
         v.ended = false;
+        if (v.streamed) |st| return st.seek(v.at_s);
         if (v.voice) |x| v.audio.seek(x, v.at_s);
     }
 
@@ -130,7 +150,8 @@ pub const AudioView = struct {
         if (v.voice) |x| v.audio.setVolume(x, v.gain());
     }
 
-    /// #993: reads it `speed` times as fast (`Audio.setSpeed`: 1/16..16, NaN 1).
+    /// #993: reads it `speed` times as fast (`Audio.setSpeed`: 1/16..16, NaN 1). ponytail: a streamed one plays at
+    /// 1 (a stream's voice has no speed of its own).
     pub fn setSpeed(v: *AudioView, speed: f32) void {
         v.speed = if (std.math.isNan(speed)) 1 else std.math.clamp(speed, 1.0 / 16.0, 16);
         if (v.voice) |x| v.audio.setSpeed(x, v.speed);
@@ -143,6 +164,18 @@ pub const AudioView = struct {
     /// A voice gone while it played: it reached the end (`ended`). Called by the player each frame; an app driving
     /// a view itself calls it before reading `playing`.
     pub fn follow(v: *AudioView) void {
+        if (v.streamed) |st| {
+            // Decoding kept ahead (#1100), its end seen once the ring's played.
+            st.update();
+            if (v.playing and st.ended()) {
+                st.voice = null;
+                v.voice = null;
+                v.playing = false;
+                v.ended = true;
+                v.at_s = if (v.length_s > 0) v.length_s else st.position();
+            }
+            return;
+        }
         if (!v.playing) return;
         const x = v.voice orelse return;
         if (v.audio.playing(x)) return;
@@ -379,6 +412,36 @@ const Fixture = struct {
 };
 
 const whole: Rect = .{ .x = 0, .y = 0, .w = 480, .h = 48 };
+
+test "#1100: a streamed view plays through the mixer to its end; a replay starts it over" {
+    const gpa = testing.allocator;
+    const stream_mod = @import("../media/opus/stream.zig");
+    const st = try stream_mod.Stream.open(gpa, .{ .memory = @embedFile("../media/testdata/opus_stream/mono.opus") });
+    defer st.close();
+    var a = audio.Audio.init(gpa, .{ .backend = .manual });
+    defer a.deinit();
+    a.start();
+    const sd = try Streamed.init(gpa, &a, st, .{});
+    defer sd.deinit();
+    var v = AudioView.initStreamed(&a, sd);
+    defer v.deinit();
+    try testing.expectApproxEqAbs(@as(f64, 3), v.length_s, 0.001);
+    try testing.expect(v.play());
+    var out: [960 * 2]f32 = undefined;
+    var rounds: usize = 0;
+    while (!v.ended and rounds < 400) : (rounds += 1) {
+        v.follow();
+        a.render(&out);
+    }
+    try testing.expect(v.ended);
+    try testing.expectApproxEqAbs(@as(f64, 3), v.position(), 0.001);
+    // Again from the start.
+    try testing.expect(v.play());
+    a.render(&out);
+    try testing.expect(v.position() < 0.1);
+    v.seek(2);
+    try testing.expectEqual(@as(f64, 2), v.at_s);
+}
 
 test "#1094: nothing plays until asked; a click on play plays, the time follows what's heard; pause holds it" {
     var s: Fixture = undefined;

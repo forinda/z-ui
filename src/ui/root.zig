@@ -494,6 +494,8 @@ pub const Assets = @import("core/Assets.zig");
 pub const audio = @import("audio/audio.zig");
 /// #815: an app's sound out: sounds and streams mixed and played through the desktop's sound server.
 pub const Audio = audio.Audio;
+/// #1100: a long sound decoded as it plays (`audio/streamed.zig`), from a `media.opus.Stream`.
+pub const Streamed = @import("audio/streamed.zig").Streamed;
 
 /// A window's size and maximized state saved in a `Settings` store and
 /// given back at the next launch (`WindowState.load`, `apply`, `of`,
@@ -586,6 +588,8 @@ test {
     _ = @import("platform/pulse/wire.zig");
     if (@import("builtin").os.tag == .linux) _ = @import("platform/pulse/Client.zig");
     _ = @import("audio/audio.zig");
+    _ = @import("audio/streamed.zig");
+    _ = @import("media/opus/stream.zig");
     _ = @import("time/windows_zone.zig");
     _ = @import("platform/win32/dialog.zig");
     _ = @import("platform/win32/dragdrop.zig");

@@ -92,7 +92,8 @@ pub fn sniff(bytes: []const u8) bool {
     return bytes.len >= 27 and std.mem.eql(u8, bytes[0..4], "OggS") and bytes[4] == 0 and bytes[5] & 2 != 0;
 }
 
-const Page = struct {
+/// A page as `pageAt` reads it (#1100: the streamed reader's too).
+pub const Page = struct {
     flags: u8,
     granule: i64,
     serial: u32,
@@ -104,7 +105,7 @@ const Page = struct {
 };
 
 /// The page at `at`, null when there's none (not "OggS", not version 0, cut short, its CRC wrong).
-fn pageAt(bytes: []const u8, at: usize) ?Page {
+pub fn pageAt(bytes: []const u8, at: usize) ?Page {
     if (bytes.len - at < 27) return null;
     const h = bytes[at..];
     if (!std.mem.eql(u8, h[0..4], "OggS") or h[4] != 0) return null;
