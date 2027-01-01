@@ -79,9 +79,9 @@ pub const Decoder = struct {
     gpa: std.mem.Allocator,
     max_pixels: u64,
     length_size: u3 = 0,
-    spss: [16]?params.Sps = @splat(null),
-    sps_hash: [16]u64 = @splat(0),
-    ppss: [64]?params.Pps = @splat(null),
+    /// Review of #1110: the parameter sets (most of a megabyte with their scaling lists) on the heap, so a
+    /// decoder, and every video player holding one, fits a thread's stack.
+    sets: *Sets,
     pictures: [max_pictures]?*Picture = @splat(null),
     rbsp: std.ArrayList(u8) = .empty,
     // The picture being decoded.
@@ -99,6 +99,8 @@ pub const Decoder = struct {
     last: ?slice.Header = null,
     ds_ctx: Ctxs = undefined,
     ds_ok: bool = false,
+    /// The QP the last segment ended at (`ctu.decodeSlice`'s `ds_qp`).
+    ds_qp: i32 = 0,
     wpp_ctx: Ctxs = undefined,
     wpp_ok: bool = false,
     // Picture order count (8.3.1).
@@ -123,8 +125,16 @@ pub const Decoder = struct {
     latency: [max_pictures]u32 = @splat(0),
     inter_state: inter.State = .{},
 
-    pub fn init(gpa: std.mem.Allocator, max_pixels: u64) Decoder {
-        return .{ .gpa = gpa, .max_pixels = max_pixels };
+    pub const Sets = struct {
+        spss: [16]?params.Sps = @splat(null),
+        sps_hash: [16]u64 = @splat(0),
+        ppss: [64]?params.Pps = @splat(null),
+    };
+
+    pub fn init(gpa: std.mem.Allocator, max_pixels: u64) error{OutOfMemory}!Decoder {
+        const sets = try gpa.create(Sets);
+        sets.* = .{};
+        return .{ .gpa = gpa, .max_pixels = max_pixels, .sets = sets };
     }
 
     pub fn deinit(d: *Decoder) void {
@@ -141,6 +151,7 @@ pub const Decoder = struct {
         d.slices.deinit(d.gpa);
         d.ready.deinit(d.gpa);
         d.inter_state.deinit(d.gpa);
+        d.gpa.destroy(d.sets);
     }
 
     /// Forgets every picture (a seek): decoding starts again at the next IRAP picture.
@@ -268,18 +279,18 @@ pub const Decoder = struct {
                 if (d.cur != null and s.id == d.cur_sps) try d.finish();
                 // A different SPS of this id: the PPSs read against the last (their tiles, depths) go.
                 const hash = std.hash.Wyhash.hash(0, rb);
-                if (d.spss[s.id] != null and d.sps_hash[s.id] != hash) {
-                    for (&d.ppss) |*pp| if (pp.*) |x| if (x.sps_id == s.id) {
+                if (d.sets.spss[s.id] != null and d.sets.sps_hash[s.id] != hash) {
+                    for (&d.sets.ppss) |*pp| if (pp.*) |x| if (x.sps_id == s.id) {
                         pp.* = null;
                     };
                 }
-                d.spss[s.id] = s;
-                d.sps_hash[s.id] = hash;
+                d.sets.spss[s.id] = s;
+                d.sets.sps_hash[s.id] = hash;
             },
             .pps => {
-                const p = try params.parsePps(rb, &d.spss);
+                const p = try params.parsePps(rb, &d.sets.spss);
                 if (d.cur != null and p.id == d.cur_pps) try d.finish();
-                d.ppss[p.id] = p;
+                d.sets.ppss[p.id] = p;
             },
             .eos => {
                 try d.finish();
@@ -296,10 +307,10 @@ pub const Decoder = struct {
 
     fn sliceNal(d: *Decoder, rb: []const u8, ty: slice.Nal, tid: u3) Error!void {
         const pps_id = try slice.ppsId(rb, ty);
-        if (d.ppss[pps_id] == null) return error.Malformed;
-        const pps = &d.ppss[pps_id].?;
-        if (d.spss[pps.sps_id] == null) return error.Malformed;
-        const sps = &d.spss[pps.sps_id].?;
+        if (d.sets.ppss[pps_id] == null) return error.Malformed;
+        const pps = &d.sets.ppss[pps_id].?;
+        if (d.sets.spss[pps.sps_id] == null) return error.Malformed;
+        const sps = &d.sets.spss[pps.sps_id].?;
         // A picture's first slice ends the one before.
         var r: params.Reader = .{ .b = rb };
         const first_in_pic = try r.flag();
@@ -352,8 +363,8 @@ pub const Decoder = struct {
     }
 
     fn begin(d: *Decoder, h: *const slice.Header, ty: slice.Nal, tid: u3, sps_id: u8, pps_id: u8) Error!void {
-        const sps = &d.spss[sps_id].?;
-        const pps = &d.ppss[pps_id].?;
+        const sps = &d.sets.spss[sps_id].?;
+        const pps = &d.sets.ppss[pps_id].?;
         d.cur_sps = sps_id;
         d.cur_pps = pps_id;
         // POC (8.3.1).
@@ -573,8 +584,9 @@ pub const Decoder = struct {
             hooks = inter.hooks(&d.inter_state);
             c.hooks = &hooks;
         }
-        try ctu.decodeSlice(&c, rb, if (d.wpp_ok) &d.wpp_ctx else null, if (h.dependent and d.ds_ok) &d.ds_ctx else null);
+        try ctu.decodeSlice(&c, rb, if (d.wpp_ok) &d.wpp_ctx else null, if (h.dependent and d.ds_ok) &d.ds_ctx else null, if (h.dependent and d.ds_ok) d.ds_qp else null);
         d.ds_ctx = c.eng.ctx;
+        d.ds_qp = c.last_qp;
         d.ds_ok = true;
         if (c.wpp_saved) {
             d.wpp_ctx = c.wpp;
@@ -630,8 +642,21 @@ pub const Decoder = struct {
             d.dropCurrent();
             return;
         }
-        const sps = &d.spss[d.cur_sps].?;
-        const pps = &d.ppss[d.cur_pps].?;
+        // Review of #1110: a picture some CTB of which no slice reached is dropped, not shown grey (no concealment).
+        for (d.ctbs) |c| if (!c.decoded) {
+            d.dropCurrent();
+            return;
+        };
+        const sps = &d.sets.spss[d.cur_sps].?;
+        const pps = &d.sets.ppss[d.cur_pps].?;
+        // SAO reads the deblocked picture: room for a copy of its samples made first, so running out of memory
+        // leaves the picture unfiltered for the next try, never deblocked twice.
+        var sao_any = false;
+        if (sps.sao) for (d.slices.items) |sl| {
+            sao_any = sao_any or sl.sao_luma or sl.sao_chroma;
+        };
+        var src: ?Picture = if (sao_any) try Picture.init(d.gpa, p.width, p.height, p.bit_depth) else null;
+        defer if (src) |*x| x.deinit();
         const info: filter.Info = .{
             .sps = sps,
             .pps = pps,
@@ -642,18 +667,11 @@ pub const Decoder = struct {
             .motion = inter.motionDiffers,
         };
         filter.deblock(&info, p);
-        if (sps.sao) {
-            var any = false;
-            for (d.slices.items) |s| any = any or s.sao_luma or s.sao_chroma;
-            if (any) {
-                // SAO reads the deblocked picture: a copy of its samples.
-                var src = try Picture.init(d.gpa, p.width, p.height, p.bit_depth);
-                defer src.deinit();
-                @memcpy(src.y, p.y);
-                @memcpy(src.cb, p.cb);
-                @memcpy(src.cr, p.cr);
-                filter.sao(&info, p, &src);
-            }
+        if (src) |*x| {
+            @memcpy(x.y, p.y);
+            @memcpy(x.cb, p.cb);
+            @memcpy(x.cr, p.cr);
+            filter.sao(&info, p, x);
         }
         p.reference = .short;
         d.cur = null;
@@ -747,7 +765,7 @@ fn expectMd5s(comptime name: []const u8) !void {
     const bytes = @embedFile("../testdata/hevc/" ++ name ++ ".265");
     const sums = @embedFile("../testdata/hevc/" ++ name ++ ".md5");
     var lines = std.mem.tokenizeScalar(u8, sums, '\n');
-    var d = Decoder.init(gpa, 1 << 22);
+    var d = try Decoder.init(gpa, 1 << 22);
     defer d.deinit();
     try d.decode(bytes, 0);
     try d.flush();
@@ -792,7 +810,7 @@ test "#989: Main 10 decodes to ffmpeg's frames" {
 }
 
 fn testDecoder(gpa: std.mem.Allocator, n: usize, poc: i32, w: u32) !Decoder {
-    var d = Decoder.init(gpa, 1 << 22);
+    var d = try Decoder.init(gpa, 1 << 22);
     errdefer d.deinit();
     for (0..n) |i| {
         const p = try gpa.create(Picture);
@@ -856,7 +874,7 @@ test "security review of #977: a reference of another size is never used" {
 
 test "security review of #977: a different SPS drops the PPSs built on it; the same one again keeps them" {
     const gpa = std.testing.allocator;
-    var d = Decoder.init(gpa, 1 << 22);
+    var d = try Decoder.init(gpa, 1 << 22);
     defer d.deinit();
     const a = @embedFile("../testdata/hevc/intra.265");
     const b = @embedFile("../testdata/hevc/intra_odd.265");
@@ -874,16 +892,16 @@ test "security review of #977: a different SPS drops the PPSs built on it; the s
         }
     };
     try d.decode(Heads.of(a), 0);
-    try std.testing.expect(d.ppss[0] != null);
+    try std.testing.expect(d.sets.ppss[0] != null);
     try d.decode(Heads.of(a)[0 .. std.mem.indexOf(u8, Heads.of(a)[4..], &.{ 0, 0, 0, 1, 0x44 }).? + 4], 0);
-    try std.testing.expect(d.ppss[0] != null);
+    try std.testing.expect(d.sets.ppss[0] != null);
     const sps_b = Heads.of(b)[0 .. std.mem.indexOf(u8, Heads.of(b)[4..], &.{ 0, 0, 0, 1, 0x44 }).? + 4];
     try d.decode(sps_b, 0);
-    try std.testing.expect(d.ppss[0] == null);
+    try std.testing.expect(d.sets.ppss[0] == null);
 }
 
 fn decodeAll(gpa: std.mem.Allocator, bytes: []const u8, max_pixels: u64) !usize {
-    var d = Decoder.init(gpa, max_pixels);
+    var d = try Decoder.init(gpa, max_pixels);
     defer d.deinit();
     d.decode(bytes, 0) catch |e| if (e == error.OutOfMemory) return e;
     d.flush() catch |e| if (e == error.OutOfMemory) return e;
@@ -921,7 +939,7 @@ test "#977: a frame past max_pixels refused before anything is allocated; out of
 
 test "#977: an hvcC's sets and lengths; a broken one refused" {
     const gpa = std.testing.allocator;
-    var d = Decoder.init(gpa, 1 << 16);
+    var d = try Decoder.init(gpa, 1 << 16);
     defer d.deinit();
     var head: [23]u8 = @splat(0);
     head[0] = 1;
@@ -944,8 +962,8 @@ test "#977: an hvcC's sets and lengths; a broken one refused" {
 }
 
 test "security review of #977: tables made halfway when memory runs out are never taken for whole" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
-    var d = Decoder.init(failing.allocator(), 1 << 22);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
+    var d = try Decoder.init(failing.allocator(), 1 << 22);
     defer d.deinit();
     try std.testing.expectError(error.OutOfMemory, d.fitTables(12));
     failing.fail_index = std.math.maxInt(usize);
@@ -959,4 +977,26 @@ test "security review of #977: a latency limit near the type's end never overflo
     for (d.pictures[0..2]) |p| p.?.waiting = true;
     const sps: params.Sps = .{ .width = 16, .height = 16, .max_num_reorder = 255, .max_latency_increase = std.math.maxInt(u32), .max_dec_pic_buffering = 16 };
     try d.bumpBefore(&sps);
+}
+
+test "review of #1110: a decoder fits a thread's stack: its parameter sets on the heap" {
+    try std.testing.expect(@sizeOf(Decoder) < 64 << 10);
+}
+
+test "review of #1110: a picture some CTB of which no slice reached is dropped, not filtered and shown" {
+    const gpa = std.testing.allocator;
+    var d = try Decoder.init(gpa, 1 << 22);
+    defer d.deinit();
+    const p = try gpa.create(Picture);
+    p.* = try Picture.init(gpa, 16, 16, 8);
+    p.used = true;
+    d.pictures[0] = p;
+    d.cur = p;
+    try d.slices.append(gpa, .{ .deblocking_disabled = false, .beta_offset = 0, .tc_offset = 0, .across_slices = true, .cb_qp_offset = 0, .cr_qp_offset = 0, .addr = 0, .sao_luma = false, .sao_chroma = false });
+    try d.fitTables(2);
+    for (d.ctbs) |*c| c.* = .{};
+    d.ctbs[0].decoded = true;
+    try d.finish();
+    try std.testing.expectEqual(@as(?*Picture, null), d.cur);
+    try std.testing.expect(!p.used and !p.waiting);
 }

@@ -25,10 +25,49 @@ def nals(data):
         if n: out.append(n)
     return out
 
+def unescape(nal):
+    """The RBSP: each 00 00 03 an 00 00 (H.265 7.4.2)."""
+    out, zeros = bytearray(), 0
+    for b in nal:
+        if zeros >= 2 and b == 3:
+            zeros = 0
+            continue
+        out.append(b)
+        zeros = zeros + 1 if b == 0 else 0
+    return bytes(out)
+
+class Bits:
+    def __init__(self, b): self.b, self.at = b, 0
+    def u(self, n):
+        v = 0
+        for _ in range(n):
+            v = v << 1 | (self.b[self.at >> 3] >> (7 - (self.at & 7))) & 1
+            self.at += 1
+        return v
+    def ue(self):
+        z = 0
+        while self.u(1) == 0: z += 1
+        return (1 << z) - 1 + self.u(z)
+
+def bit_depths(rbsp):
+    """The SPS's luma and chroma bit depths (7.3.2.2), its sub-layers none (stills)."""
+    r = Bits(rbsp)
+    r.u(16); r.u(4); assert r.u(3) == 0, "sub-layers"; r.u(1)
+    r.u(96)  # profile_tier_level, general part
+    r.ue()  # sps_seq_parameter_set_id
+    if r.ue() == 3: r.u(1)
+    r.ue(); r.ue()
+    if r.u(1):
+        for _ in range(4): r.ue()
+    return r.ue() + 8, r.ue() + 8
+
 def hvcc(params, sps):
-    """HEVCDecoderConfigurationRecord: the SPS's profile, tier and level bytes, 4:2:0, the arrays."""
-    ptl = sps[3:15]  # general profile_space .. level_idc, as escaped bytes (read by nobody here)
-    head = bytes([1]) + ptl + struct.pack(">HBBBBHB", 0xF000, 0xFC, 0xFD, 0xF8, 0xF8, 0, 0x0F)
+    """HEVCDecoderConfigurationRecord: the SPS's profile, tier and level bytes (from its RBSP: review of
+    #1110), 4:2:0, its bit depths, the arrays."""
+    rbsp = unescape(sps)
+    ptl = rbsp[3:15]  # general profile_space .. level_idc
+    luma, chroma = bit_depths(rbsp)
+    head = bytes([1]) + ptl + struct.pack(">HBBBBHB", 0xF000, 0xFC, 0xFD, 0xF8 | (luma - 8), 0xF8 | (chroma - 8), 0, 0x0F)
     arrays = b""
     for kind in (32, 33, 34):
         units = [n for n in params if (n[0] >> 1) & 63 == kind]

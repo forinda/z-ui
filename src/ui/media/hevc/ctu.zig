@@ -156,7 +156,9 @@ fn zOrder(x: u32, y: u32) u32 {
 }
 
 /// The slice segment's data from its CTB (§7.3.8.1).
-pub fn decodeSlice(c: *Slice, rbsp: []const u8, wpp_prev: ?*const [cabac.total]cabac.State, ds_prev: ?*const [cabac.total]cabac.State) Error!void {
+/// `ds_qp`: the QP the segment before a dependent one ended at, which its first quantization group predicts from
+/// (8.6.1: qPY_PREV is SliceQpY only at a slice's, a tile's or a wavefront row's first group; review of #1110).
+pub fn decodeSlice(c: *Slice, rbsp: []const u8, wpp_prev: ?*const [cabac.total]cabac.State, ds_prev: ?*const [cabac.total]cabac.State, ds_qp: ?i32) Error!void {
     const f = c.f;
     const sps = f.sps;
     const pps = f.pps;
@@ -183,6 +185,10 @@ pub fn decodeSlice(c: *Slice, rbsp: []const u8, wpp_prev: ?*const [cabac.total]c
     c.eng.start(h.data_at / 8);
     c.last_qp = h.qp;
     c.qp_y = h.qp;
+    if (h.dependent and !starts_tile and !(pps.wavefronts and c.ctb_rs % w == 0)) if (ds_qp) |q| {
+        c.last_qp = q;
+        c.qp_y = q;
+    };
     if (wpp_prev) |wp| {
         c.wpp = wp.*;
         c.wpp_saved = true;

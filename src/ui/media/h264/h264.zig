@@ -248,7 +248,11 @@ pub const Decoder = struct {
         const ref_idc: u2 = @intCast((unit[0] >> 5) & 3);
         const ty: u5 = @intCast(unit[0] & 31);
         try d.rbsp.resize(d.gpa, unit.len);
-        const rb = bits.unescape(unit[1..], d.rbsp.items);
+        var rb = bits.unescape(unit[1..], d.rbsp.items);
+        // Review of #1109: trailing zeros (a length-prefixed unit's cabac_zero_words or padding) cut, as
+        // the Annex B path does: the stop bit is in the last nonzero byte, and CAVLC's more_rbsp_data,
+        // asked after every macroblock, never walks a zero tail.
+        while (rb.len > 0 and rb[rb.len - 1] == 0) rb = rb[0 .. rb.len - 1];
         switch (ty) {
             7 => {
                 const s = try params.parseSps(rb, d.max_pixels / 256);
@@ -379,26 +383,28 @@ pub const Decoder = struct {
             },
             else => {
                 var offset: i64 = 0;
-                if (!h.idr) offset = d.prev_frame_num_offset + (if (d.prev_frame_num > h.frame_num) max_frame_num else 0);
+                // Review of #1109: wrapping arithmetic throughout, as the order counts are 32 bits taken:
+                // a crafted stream's offsets and cycles never panic.
+                if (!h.idr) offset = d.prev_frame_num_offset +% (if (d.prev_frame_num > h.frame_num) max_frame_num else 0);
                 if (sps.poc_type == 2) {
-                    const t: i64 = if (h.idr) 0 else if (h.nal_ref_idc == 0) 2 * (offset + h.frame_num) - 1 else 2 * (offset + h.frame_num);
+                    const t: i64 = if (h.idr) 0 else if (h.nal_ref_idc == 0) 2 *% (offset +% h.frame_num) -% 1 else 2 *% (offset +% h.frame_num);
                     p.poc = @truncate(t);
                 } else {
                     const n: i64 = sps.num_ref_frames_in_poc_cycle;
-                    var abs: i64 = if (n != 0) offset + h.frame_num else 0;
+                    var abs: i64 = if (n != 0) offset +% h.frame_num else 0;
                     if (h.nal_ref_idc == 0 and abs > 0) abs -= 1;
                     var expected: i64 = 0;
                     if (abs > 0) {
                         var delta: i64 = 0;
-                        for (sps.offsets_for_ref_frame[0..@intCast(n)]) |o| delta += o;
+                        for (sps.offsets_for_ref_frame[0..@intCast(n)]) |o| delta +%= o;
                         const cycle = @divTrunc(abs - 1, n);
                         const in_cycle: usize = @intCast(@mod(abs - 1, n));
-                        expected = cycle * delta;
-                        for (sps.offsets_for_ref_frame[0 .. in_cycle + 1]) |o| expected += o;
+                        expected = cycle *% delta;
+                        for (sps.offsets_for_ref_frame[0 .. in_cycle + 1]) |o| expected +%= o;
                     }
-                    if (h.nal_ref_idc == 0) expected += sps.offset_for_non_ref_pic;
-                    const top = expected + h.delta_poc[0];
-                    const bottom = top + sps.offset_for_top_to_bottom_field + h.delta_poc[1];
+                    if (h.nal_ref_idc == 0) expected +%= sps.offset_for_non_ref_pic;
+                    const top = expected +% h.delta_poc[0];
+                    const bottom = top +% sps.offset_for_top_to_bottom_field +% h.delta_poc[1];
                     p.poc = @truncate(@min(top, bottom));
                 }
                 d.prev_frame_num_offset = offset;
@@ -969,4 +975,90 @@ test "security review of #988: a frame keeps its own cropping; references of ano
         }
     }
     try std.testing.expect(n >= 8);
+}
+
+test "review of #1109: a slice repeating a picture's macroblocks is refused, not decoded again" {
+    const gpa = std.testing.allocator;
+    const bytes = @embedFile("../testdata/h264/crop.264");
+    // The units of the first picture: its sets and three slices; the second slice given twice.
+    var units: std.ArrayList([]const u8) = .empty;
+    defer units.deinit(gpa);
+    var start = nextStart(bytes, 0);
+    var slices: usize = 0;
+    while (start) |st| : (start = nextStart(bytes, st)) {
+        const nx = nextStart(bytes, st);
+        const e = if (nx) |n| n - 3 else bytes.len;
+        const ty = bytes[st] & 31;
+        if (ty == 1 or ty == 5) {
+            slices += 1;
+            if (slices > 3) break;
+        }
+        try units.append(gpa, bytes[st..e]);
+        if (slices == 2 and (ty == 1 or ty == 5)) try units.append(gpa, bytes[st..e]);
+    }
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(gpa);
+    for (units.items) |u| {
+        try joined.appendSlice(gpa, &.{ 0, 0, 0, 1 });
+        try joined.appendSlice(gpa, u);
+    }
+    var d = try Decoder.init(gpa, 1 << 22);
+    defer d.deinit();
+    try std.testing.expectError(error.Malformed, d.decode(joined.items, 0));
+}
+
+test "review of #1109: a length-prefixed unit's zero tail is cut before its slice is read" {
+    const gpa = std.testing.allocator;
+    const bytes = @embedFile("../testdata/h264/baseline.264");
+    // The stream's units as length-prefixed ones, each padded with zeros: the same frames.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var start = nextStart(bytes, 0);
+    while (start) |st| : (start = nextStart(bytes, st)) {
+        const nx = nextStart(bytes, st);
+        var e = if (nx) |n| n - 3 else bytes.len;
+        while (e > st and bytes[e - 1] == 0) e -= 1;
+        const pad = 64;
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(e - st + pad), .big);
+        try out.appendSlice(gpa, &len);
+        try out.appendSlice(gpa, bytes[st..e]);
+        try out.appendNTimes(gpa, 0, pad);
+    }
+    var a = try Decoder.init(gpa, 1 << 22);
+    defer a.deinit();
+    a.length_size = 4;
+    try a.decode(out.items, 0);
+    try a.flush();
+    var b = try Decoder.init(gpa, 1 << 22);
+    defer b.deinit();
+    try b.decode(bytes, 0);
+    try b.flush();
+    var n: usize = 0;
+    while (a.next()) |fa| : (n += 1) {
+        const fb = b.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(&md5Of(fb), &md5Of(fa));
+    }
+    try std.testing.expect(n > 0 and b.next() == null);
+}
+
+test "review of #1109: type 1 order counts of a crafted cycle wrap, never overflow" {
+    const gpa = std.testing.allocator;
+    var d = try Decoder.init(gpa, 1 << 22);
+    defer d.deinit();
+    var sps: params.Sps = .{ .poc_type = 1, .log2_max_frame_num = 16, .num_ref_frames_in_poc_cycle = 1 };
+    sps.offsets_for_ref_frame[0] = std.math.maxInt(i32);
+    sps.offset_for_non_ref_pic = std.math.minInt(i32) + 1;
+    sps.offset_for_top_to_bottom_field = std.math.maxInt(i32);
+    var p: Picture = undefined;
+    d.cur = &p;
+    // frame_num jumping round its range again and again: the offset grows by 2^16 each time.
+    d.prev_frame_num_offset = std.math.maxInt(i64) - 70000;
+    d.prev_frame_num = 65535;
+    const h: slice.Header = .{ .first_mb = 0, .type = .p, .pps_id = 0, .frame_num = 0, .idr = false, .nal_ref_idc = 0, .delta_poc = .{ std.math.maxInt(i32), std.math.maxInt(i32) } };
+    for (0..3) |_| {
+        try d.computePoc(&sps, &h);
+        d.prev_frame_num = 65535;
+    }
+    d.cur = null;
 }

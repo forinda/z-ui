@@ -30,8 +30,14 @@ const Motion = struct {
     mv: [2]Mv = .{ .{ 0, 0 }, .{ 0, 0 } },
     ref: [2]i8 = .{ -1, -1 },
 
+    /// The same motion: reference indices, and the vectors of the lists in use (review of #1110: a list
+    /// `restrict` turned off keeps a vector that says nothing).
     fn eql(a: Motion, b: Motion) bool {
-        return std.meta.eql(a, b);
+        for (0..2) |l| {
+            if (a.ref[l] != b.ref[l]) return false;
+            if (a.ref[l] >= 0 and !std.meta.eql(a.mv[l], b.mv[l])) return false;
+        }
+        return true;
     }
 };
 
@@ -281,13 +287,16 @@ fn mergeMotion(s: *State, c: *ctu.Slice, x_pb: u32, y_pb: u32, w_pb: u32, h_pb: 
     if (part_idx == 1 and (part == .pNx2N or part == .pnLx2N or part == .pnRx2N)) a1 = null;
     var b1 = Cand.at(c, pu, xi + wi - 1, yi - 1, par);
     if (part_idx == 1 and (part == .p2NxN or part == .p2NxnU or part == .p2NxnD)) b1 = null;
+    // Review of #1110: B0 and B2 are compared with B1 where B1 is available (8.5.3.2.3), whether or not B1
+    // itself went into the list for being A1's.
+    const b1_at = b1;
     if (b1 != null and a1 != null and b1.?.eql(a1.?)) b1 = null;
     var b0 = Cand.at(c, pu, xi + wi, yi - 1, par);
-    if (b0 != null and b1 != null and b0.?.eql(b1.?)) b0 = null;
+    if (b0 != null and b1_at != null and b0.?.eql(b1_at.?)) b0 = null;
     var a0 = Cand.at(c, pu, xi - 1, yi + hi, par);
     if (a0 != null and a1 != null and a0.?.eql(a1.?)) a0 = null;
     var b2 = Cand.at(c, pu, xi - 1, yi - 1, par);
-    if (b2 != null and ((a1 != null and b2.?.eql(a1.?)) or (b1 != null and b2.?.eql(b1.?)))) b2 = null;
+    if (b2 != null and ((a1 != null and b2.?.eql(a1.?)) or (b1_at != null and b2.?.eql(b1_at.?)))) b2 = null;
     for ([_]?Motion{ a1, b1, b0, a0 }) |cand| if (cand) |m| {
         list[n] = m;
         n += 1;
@@ -301,11 +310,12 @@ fn mergeMotion(s: *State, c: *ctu.Slice, x_pb: u32, y_pb: u32, w_pb: u32, h_pb: 
     // Temporal (refIdx 0 in both lists).
     if (s.col != null and n < max) {
         var m: Motion = .{};
-        if (temporal(s, c, x_pb, y_pb, w_pb, h_pb, 0, 0)) |mv| {
+        // The shared 8×8 geometry when every PU of the CU shares a list (review of #1110).
+        if (temporal(s, c, xp, yp, w, h, 0, 0)) |mv| {
             m.mv[0] = mv;
             m.ref[0] = 0;
         }
-        if (hd.type == .b) if (temporal(s, c, x_pb, y_pb, w_pb, h_pb, 1, 0)) |mv| {
+        if (hd.type == .b) if (temporal(s, c, xp, yp, w, h, 1, 0)) |mv| {
             m.mv[1] = mv;
             m.ref[1] = 0;
         };
