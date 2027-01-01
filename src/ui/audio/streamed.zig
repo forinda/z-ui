@@ -65,10 +65,11 @@ pub const Streamed = struct {
     /// Nothing of it queued in the mix past `taken` (its end taken): what's heard is all that's taken. ponytail:
     /// shown so a latency early, as the queue plays out.
     drained: bool = false,
-    /// Paused: what was heard then, and the server's flush count before it. Dropped since (`Audio.flushCount`
-    /// moved), what it had queued was never heard: resumed from here; else that queue plays out, resumed from
-    /// what was taken.
-    paused: ?Paused = null,
+    /// Paused: where, on the mix's clock (`Audio.pauseAt`). `play` asks how much of what it had queued the server
+    /// played before dropping it, and goes on from there.
+    paused: ?audio.Audio.Pause = null,
+    /// `play` between letting the voice go and seeking: the callback gives silence and takes nothing.
+    resuming: bool = false,
     failed: bool = false,
     voice: ?audio.Voice = null,
     sync: ?*Sync = null,
@@ -95,8 +96,6 @@ pub const Streamed = struct {
     }
 
     const Seek = struct { chain: u32, frame: u64 };
-    const Paused = struct { flushes: u32, mark: Mark, at: u64 };
-    const Heard = struct { mark: Mark, at: u64 };
 
     /// The song heard (the lock held): marks of those before it dropped.
     fn audible(s: *Streamed) Mark {
@@ -108,16 +107,16 @@ pub const Streamed = struct {
         return s.marks[0];
     }
 
-    /// Frames heard of those taken (the lock held): paused, all of them once the queue played out.
+    /// Frames heard of those taken (the lock held).
     fn heard(s: *Streamed) u64 {
-        return if (s.drained or s.paused != null) s.taken else s.taken -| s.latencyFrames();
+        return if (s.drained) s.taken else s.taken -| s.latencyFrames();
     }
 
-    /// The song heard and the frame of it (the lock held).
-    fn view(s: *Streamed) Heard {
-        if (s.paused) |p| if (s.audio.flushCount() != p.flushes) return .{ .mark = p.mark, .at = p.at };
-        const m = s.audible();
-        return .{ .mark = m, .at = m.base + (s.heard() -| m.at) };
+    /// The song ring frame `h` is in (the lock held; at or past what `audible` kept).
+    fn markAt(s: *Streamed, h: u64) Mark {
+        var i = s.mark_len - 1;
+        while (i > 0 and s.marks[i].at > h) i -= 1;
+        return s.marks[i];
     }
 
     fn latencyFrames(s: *Streamed) u64 {
@@ -160,14 +159,29 @@ pub const Streamed = struct {
     pub fn play(s: *Streamed, volume: f32) bool {
         if (s.voice) |v| {
             if (s.audio.playing(v)) {
-                s.hold();
-                if (s.paused) |p| {
-                    s.paused = null;
-                    // The server dropped what was queued: decoded again from what was heard.
-                    if (s.audio.flushCount() != p.flushes) s.seekTo(p.mark, p.at) else s.release();
-                } else s.release();
                 s.audio.setVolume(v, volume);
-                s.audio.pause(v, false);
+                s.hold();
+                const was = s.paused;
+                s.paused = null;
+                s.resuming = was != null;
+                s.release();
+                const p = was orelse {
+                    s.audio.pause(v, false);
+                    return true;
+                };
+                // Let go, and told in the same breath whether the server dropped what it held since the pause.
+                const went = s.audio.resumeFrom(v, p);
+                s.hold();
+                s.resuming = false;
+                // What it had queued was heard up to the server's drop, or all of it (played out).
+                const h = if (went) |g| @min(s.taken, (s.taken + g) -| s.latencyFrames()) else s.taken;
+                if (h == s.taken) {
+                    s.release();
+                    return true;
+                }
+                // Decoded again from what was heard.
+                const m = s.markAt(h);
+                s.seekTo(m, m.base + (h - m.at));
                 return true;
             }
             s.voice = null;
@@ -177,26 +191,25 @@ pub const Streamed = struct {
         return true;
     }
 
-    /// Pauses where it's heard. Whether the server drops what it had queued (nothing else playing) or plays it
-    /// out (another voice keeps it going) is the audio thread's to find later: `play` asks `Audio.flushCount`.
+    /// Pauses. Whether the server then drops what it had queued (nothing else playing) or plays it out (another
+    /// voice keeps it going), and when, is the audio thread's: `play` asks it (`Audio.resumeFrom`).
     pub fn pause(s: *Streamed) void {
         const v = s.voice orelse return;
-        if (s.paused != null) return;
-        // The count before the pause: a flush it causes is counted after.
-        const flushes = s.audio.flushCount();
-        // Paused first, so nothing more is taken: the song and place heard read together after.
-        s.audio.pause(v, true);
         s.hold();
-        defer s.release();
-        const m = s.audible();
-        s.paused = .{ .flushes = flushes, .mark = m, .at = m.base + (s.taken -| s.latencyFrames() -| m.at) };
+        const paused = s.paused != null;
+        s.release();
+        if (paused) return;
+        const at = s.audio.pauseAt(v);
+        s.hold();
+        s.paused = at;
+        s.release();
     }
 
     /// Goes to `t` seconds (NaN the start) of the song heard, held to its length, the frames decoded ahead
     /// dropped; decoded from there as `update` next runs.
     pub fn seek(s: *Streamed, t: f64) void {
         s.hold();
-        const m = s.view().mark;
+        const m = s.audible();
         const max_f: f64 = @floatFromInt(m.frames orelse std.math.maxInt(u32) * @as(u64, rate));
         const f: u64 = if (!(t > 0)) 0 else @intFromFloat(@min(t * rate, max_f));
         s.seekTo(m, f);
@@ -221,14 +234,15 @@ pub const Streamed = struct {
     pub fn position(s: *Streamed) f64 {
         s.hold();
         defer s.release();
-        return @as(f64, @floatFromInt(s.view().at)) / rate;
+        const m = s.audible();
+        return @as(f64, @floatFromInt(m.base + (s.heard() -| m.at))) / rate;
     }
 
     /// The song heard's length in seconds, when the stream knows it.
     pub fn length(s: *Streamed) ?f64 {
         s.hold();
         defer s.release();
-        const f = s.view().mark.frames orelse return null;
+        const f = s.audible().frames orelse return null;
         return @as(f64, @floatFromInt(f)) / rate;
     }
 
@@ -236,7 +250,7 @@ pub const Streamed = struct {
     pub fn chain(s: *Streamed) u32 {
         s.hold();
         defer s.release();
-        return s.view().mark.chain;
+        return s.audible().chain;
     }
 
     /// How often `update` should run, in ms: a quarter of the ring, so it's refilled before it runs dry.
@@ -363,6 +377,10 @@ pub const Streamed = struct {
         const want = out.len / channels;
         s.hold();
         defer s.release();
+        if (s.resuming) {
+            @memset(out, 0);
+            return want;
+        }
         const frames = s.ring.len / channels;
         const have: usize = @intCast(@min(want, s.written - s.taken));
         for (0..have) |k| {
@@ -545,62 +563,109 @@ test "#1120 review: the last song is heard once the stream's played out, past th
     try testing.expectApproxEqAbs(s.length().?, s.position(), 1e-9);
 }
 
-test "#1120 review: paused with the server's queue kept (no flush counted), it goes on from what was taken" {
-    const gpa = testing.allocator;
-    const bytes = @embedFile("../media/testdata/opus_stream/long.opus");
-    const st = try stream_mod.Stream.open(gpa, .{ .memory = bytes });
-    defer st.close();
-    var a = audio.Audio.init(gpa, .{ .backend = .pulse });
-    defer a.deinit();
-    // Nothing else plays, yet the audio thread hasn't dropped the queue (it may never: a voice started
-    // before it looked): only a flush it counts rewinds.
-    const s = try Streamed.init(gpa, &a, st, .{});
-    defer s.deinit();
-    try testing.expect(s.play(1));
-    var out: [480 * 2]f32 = undefined;
-    for (0..100) |_| {
-        s.update();
-        a.render(&out);
+/// A streamed player of long.opus on a server's latency (100 ms) with no thread, the mix pulled by `render`, a
+/// looped silence on hand as another voice; played a second.
+const Played = struct {
+    a: audio.Audio = undefined,
+    st: *stream_mod.Stream = undefined,
+    s: *Streamed = undefined,
+    other: audio.Sound = undefined,
+    out: [480 * 2]f32 = undefined,
+
+    fn init(p: *Played) !void {
+        const gpa = testing.allocator;
+        p.st = try stream_mod.Stream.open(gpa, .{ .memory = @embedFile("../media/testdata/opus_stream/long.opus") });
+        errdefer p.st.close();
+        p.a = audio.Audio.init(gpa, .{ .backend = .pulse });
+        errdefer p.a.deinit();
+        var silence: [4800]f32 = @splat(0);
+        p.other = try p.a.load(.{ .rate = 48000, .channels = 1, .samples = &silence });
+        p.s = try Streamed.init(gpa, &p.a, p.st, .{});
+        try testing.expect(p.s.play(1));
+        p.mix(100); // a second
     }
-    const taken = s.taken;
-    s.pause();
-    // Nothing decoded again: the mix keeps what it queued, and that plays out.
-    try testing.expectEqual(taken, s.taken);
-    try testing.expectApproxEqAbs(@as(f64, 1), s.position(), 1e-9);
-    // The server never dropped it: resumed from what was taken.
-    try testing.expect(s.play(1));
-    try testing.expectEqual(taken, s.taken);
-}
+    fn deinit(p: *Played) void {
+        p.s.deinit();
+        p.a.deinit();
+        p.st.close();
+    }
+    fn mix(p: *Played, blocks: usize) void {
+        for (0..blocks) |_| {
+            p.s.update();
+            p.a.render(&p.out);
+        }
+    }
+    /// The next block's samples against the whole decode from frame `at`.
+    fn expectFrom(p: *Played, at: usize) !void {
+        const gpa = testing.allocator;
+        var whole = try opus_file.decode(gpa, @embedFile("../media/testdata/opus_stream/long.opus"), .{});
+        defer whole.deinit(gpa);
+        p.s.update();
+        p.a.render(&p.out);
+        var worst: f32 = 0;
+        for (0..480 * 2) |i| worst = @max(worst, @abs(p.out[i] - whole.samples[at * 2 + i]));
+        try testing.expect(worst < 0.02);
+    }
+};
 
 test "#1120 review: a pause the server's queue was dropped after goes back to what was heard, decoded again from there" {
-    const gpa = testing.allocator;
-    const bytes = @embedFile("../media/testdata/opus_stream/long.opus");
-    var whole = try opus_file.decode(gpa, bytes, .{});
-    defer whole.deinit(gpa);
-    const st = try stream_mod.Stream.open(gpa, .{ .memory = bytes });
-    defer st.close();
-    // A server's latency (100 ms), no thread: the mix pulled here, the flush played by the test.
-    var a = audio.Audio.init(gpa, .{ .backend = .pulse });
-    defer a.deinit();
-    const s = try Streamed.init(gpa, &a, st, .{});
-    defer s.deinit();
-    try testing.expect(s.play(1));
-    var out: [480 * 2]f32 = undefined;
-    for (0..100) |_| {
-        s.update();
-        a.render(&out);
-    }
-    try testing.expectApproxEqAbs(@as(f64, 0.9), s.position(), 1e-9);
-    s.pause();
-    // The audio thread drops what the server held, after the pause, whenever it gets to it.
-    _ = a.flushes.fetchAdd(1, .release);
-    try testing.expectApproxEqAbs(@as(f64, 0.9), s.position(), 1e-9);
-    try testing.expect(s.play(1));
-    // What was decoded ahead is gone; it's decoded again from where it was heard.
-    try testing.expectEqual(@as(u64, 0), s.taken);
-    try testing.expectApproxEqAbs(@as(f64, 0.9), s.position(), 0.0011);
-    a.render(&out);
-    var worst: f32 = 0;
-    for (0..480 * 2) |i| worst = @max(worst, @abs(out[i] - whole.samples[43200 * 2 + i]));
-    try testing.expect(worst < 0.02);
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const taken = p.s.taken;
+    p.s.pause();
+    try testing.expectApproxEqAbs(@as(f64, 0.9), p.s.position(), 1e-9);
+    // The audio thread finds nothing playing and drops what the server held, before the resume.
+    _ = p.a.lookForTest(false);
+    try testing.expect(p.s.play(1));
+    // What was queued past what was heard is gone: decoded again from there.
+    try testing.expect(p.s.taken != taken);
+    try testing.expectApproxEqAbs(@as(f64, 0.9), p.s.position(), 1e-9);
+    try p.expectFrom(43200);
+}
+
+test "#1120 review: resumed before the audio thread looked, the queue isn't dropped: it goes on from what was taken" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const taken = p.s.taken;
+    p.s.pause();
+    try testing.expect(p.s.play(1));
+    try testing.expectEqual(taken, p.s.taken);
+    // Its look comes after: the stream plays again, so nothing is dropped.
+    const now = p.a.lookForTest(false);
+    try testing.expect(now.busy);
+    try testing.expectEqual(@as(u32, 0), p.a.flushes);
+    try p.expectFrom(48000);
+}
+
+test "#1120 review: paused while another voice plays the queue out, a later flush doesn't take it back" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const v = try p.a.play(p.other, .{ .loop = true });
+    const taken = p.s.taken;
+    p.s.pause();
+    _ = p.a.lookForTest(false); // the other voice plays: nothing dropped
+    p.mix(20); // 200 ms: what the stream had queued heard
+    p.a.stop(v);
+    _ = p.a.lookForTest(false); // now dropped, long after
+    try testing.expectEqual(@as(u32, 1), p.a.flushes);
+    try testing.expect(p.s.play(1));
+    try testing.expectEqual(taken, p.s.taken);
+    try p.expectFrom(48000);
+}
+
+test "#1120 review: a flush partway through what was queued goes back to just what was heard" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const v = try p.a.play(p.other, .{ .loop = true });
+    p.s.pause();
+    p.mix(5); // 50 ms of the 100 the server held played out
+    p.a.stop(v);
+    _ = p.a.lookForTest(false);
+    try testing.expect(p.s.play(1));
+    try testing.expectApproxEqAbs(@as(f64, 0.95), p.s.position(), 1e-9);
+    try p.expectFrom(45600);
 }
