@@ -80,6 +80,9 @@ pub const Streamed = struct {
     given: u64 = 0,
     gaps: [max_gaps]Gap = undefined,
     gap_len: usize = 0,
+    /// Silence given while `resuming`, added to `given` and `gaps` once `play` has worked out what was heard
+    /// at the pause: the timeline it reads stays as it was then.
+    pending_gap: u64 = 0,
     failed: bool = false,
     voice: ?audio.Voice = null,
     sync: ?*Sync = null,
@@ -164,6 +167,7 @@ pub const Streamed = struct {
 
     /// `len` frames of silence given (the lock held).
     fn noteGap(s: *Streamed, len: u64) void {
+        if (len == 0) return;
         const lat = s.latencyFrames();
         // Those the server has played past matter no more.
         var keep: usize = 0;
@@ -242,8 +246,11 @@ pub const Streamed = struct {
                 const r = s.audio.resumeFrom(v);
                 s.hold();
                 s.resuming = false;
-                // What it had queued was heard up to where the server stopped playing it.
+                // What it had queued was heard up to where the server stopped playing it, on the output as it
+                // was at the pause; the silence given since comes after.
                 const h = s.heardAfter(r.played);
+                s.noteGap(s.pending_gap);
+                s.pending_gap = 0;
                 if (!r.dropped or h == s.taken) {
                     s.floor = h;
                     s.release();
@@ -448,7 +455,7 @@ pub const Streamed = struct {
         defer s.release();
         if (s.resuming) {
             @memset(out, 0);
-            s.noteGap(want);
+            s.pending_gap += want;
             return want;
         }
         const frames = s.ring.len / channels;
@@ -864,4 +871,27 @@ test "#1120 review: silence given while the ring ran dry isn't counted as what's
     p.mix(3);
     try testing.expectApproxEqAbs(heard / 48000, p.s.position(), 1e-9);
     p.a.stop(v);
+}
+
+test "#1120 review: silence given between the resume and its recovery doesn't move what was heard at the pause" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    p.s.pause();
+    _ = p.a.lookForTest(false, false); // dropped: nothing else playing
+    // Between the voice let go and its recovery: the callback runs, its silence not yet counted.
+    p.s.hold();
+    p.s.resuming = true;
+    p.s.release();
+    p.a.pause(p.s.voice.?, false);
+    for (0..4) |_| p.a.render(&p.out);
+    try testing.expectEqual(@as(u64, 4 * 480), p.s.pending_gap);
+    p.s.hold();
+    p.s.resuming = false;
+    p.s.paused = true;
+    p.s.release();
+    try testing.expect(p.s.play(1));
+    try testing.expectApproxEqAbs(@as(f64, 0.9), p.s.position(), 1e-9);
+    try testing.expectEqual(@as(u64, 0), p.s.pending_gap);
+    try p.expectFrom(43200);
 }
