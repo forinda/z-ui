@@ -153,9 +153,12 @@ pub const Streamed = struct {
     /// Pauses where it's heard: what the mixer had queued is dropped, so it's decoded again from there.
     pub fn pause(s: *Streamed) void {
         const v = s.voice orelse return;
-        const at = s.position();
+        // Paused first, so nothing more is taken: the song and place heard read together after.
         s.audio.pause(v, true);
-        s.seek(at);
+        s.hold();
+        const m = s.audible();
+        const at = m.base + ((s.taken -| s.latencyFrames()) -| m.at);
+        s.seekTo(m, at);
     }
 
     /// Goes to `t` seconds (NaN the start) of the song heard, held to its length, the frames decoded ahead
@@ -165,6 +168,11 @@ pub const Streamed = struct {
         const m = s.audible();
         const max_f: f64 = @floatFromInt(m.frames orelse std.math.maxInt(u32) * @as(u64, rate));
         const f: u64 = if (!(t > 0)) 0 else @intFromFloat(@min(t * rate, max_f));
+        s.seekTo(m, f);
+    }
+
+    /// A seek to frame `f` of song `m` (the lock held; let go here).
+    fn seekTo(s: *Streamed, m: Mark, f: u64) void {
         s.seek_to = .{ .chain = m.chain, .frame = f };
         s.gen +%= 1;
         s.marks[0] = .{ .at = 0, .chain = m.chain, .base = f, .frames = m.frames };
@@ -473,6 +481,10 @@ test "#1120 review: a chain's songs heard in turn, each its own position, length
     s.seek(0.5);
     try testing.expectEqual(@as(u32, 1), s.chain());
     a.render(&out);
+    try testing.expectEqual(@as(u32, 1), s.chain());
+    try testing.expectApproxEqAbs(@as(f64, 0.51), s.position(), 1e-9);
+    // Paused in the second song, it stays there, at what was heard.
+    s.pause();
     try testing.expectEqual(@as(u32, 1), s.chain());
     try testing.expectApproxEqAbs(@as(f64, 0.51), s.position(), 1e-9);
 }

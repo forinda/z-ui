@@ -72,6 +72,8 @@ const Link = struct {
     /// Its first audio page: where a seek to the start goes, and its granule (null: none read yet).
     first_page: ?u64 = null,
     first_granule: i64 = 0,
+    /// The page its first audio packet begins on (before `first_page` when that packet is carried across pages).
+    audio_begin: ?u64 = null,
     /// The granule of its first sample (RFC 7845 §4.5: past 0 for a stream cut from a live one).
     start: i64 = 0,
     /// Samples decoded so far (the pre-skip among them), counted from `start`.
@@ -250,6 +252,7 @@ pub const Stream = struct {
             l.first_page = fa.offset;
             l.first_granule = fa.granule;
             l.start = fa.start;
+            l.audio_begin = fa.begin;
         };
         const first_page = l.first_page orelse return; // no audio page: nothing to seek to
         const t: i64 = @intCast(@min(frame, if (try s.linkFrames()) |f| f else std.math.maxInt(i32)));
@@ -290,12 +293,15 @@ pub const Stream = struct {
         }
         // Start on `best`: from its first packet that begins on it (one begun on the page before dropped), at
         // the page's granule less what the packets ending on it hold; the stream's first page from its start.
+        // Its start from the page its first audio packet begins on, one carried across pages too.
+        const at_start = best == first_page;
+        if (at_start) best = l.audio_begin orelse first_page;
         const h = (try s.readPage(best)) orelse return error.Malformed;
         var hs = h;
         hs.at = h.body;
         // Never before the stream's start: granules are untrusted.
-        const from = if (best == first_page) l.start else @max(l.start, best_granule -| s.pageSamples(h));
-        if (best != first_page and h.flags & 1 != 0) {
+        const from = if (at_start) l.start else @max(l.start, best_granule -| s.pageSamples(h));
+        if (!at_start and h.flags & 1 != 0) {
             // Past the first packet's end: the first lacing value under 255.
             while (hs.seg < h.lacing) {
                 const v = s.page[27 + hs.seg];
@@ -431,6 +437,7 @@ pub const Stream = struct {
             l.seq = p.seq;
             if (lost or (s.partial.items.len > 0 and p.flags & 1 == 0)) s.partial.clearRetainingCapacity();
             if (s.partial.items.len == 0 and p.flags & 1 != 0 and (lost or l.first_page != null)) s.cut = true;
+            if (l.audio_begin == null and p.granule != 0) l.audio_begin = p.offset;
             // Its first audio page: the first whose granule says a packet ended (headers' are 0); the packet it
             // finishes counted too (begun on the page before: its first bytes in `partial`).
             if (l.first_page == null and p.granule > 0) {
@@ -467,7 +474,7 @@ pub const Stream = struct {
         return @max(0, granule -| samples -| more);
     }
 
-    const First = struct { offset: u64, granule: i64, start: i64 };
+    const First = struct { offset: u64, granule: i64, start: i64, begin: u64 };
 
     /// The stream begun's first page whose granule is past 0, and its start: looked for from its BOS, at most 64
     /// pages; null none (the page buffer used).
@@ -476,12 +483,14 @@ pub const Stream = struct {
         // The first audio page begins a fresh packet (RFC 7845 §3): its first bytes, for a packet carried on.
         var toc: [2]u8 = undefined;
         var toc_len: usize = 0;
+        var begin: ?u64 = null;
         var off = l.bos;
         var seen: u32 = 0;
         while (seen < 64) : (seen += 1) {
             const h = try s.pageAny(off, total, l.serial) orelse return null;
             off = h.offset + h.len;
             if (h.granule == 0 or h.flags & 2 != 0) continue;
+            if (begin == null) begin = h.offset;
             if (toc_len == 0 and h.flags & 1 == 0) {
                 toc_len = @min(2, h.len - h.body);
                 @memcpy(toc[0..toc_len], s.page[h.body..][0..toc_len]);
@@ -490,6 +499,7 @@ pub const Stream = struct {
                 .offset = h.offset,
                 .granule = h.granule,
                 .start = startOf(h.granule, s.pageSamples(h), if (h.flags & 1 != 0) toc[0..toc_len] else ""),
+                .begin = begin.?,
             };
             if (h.granule < 0 and h.granule != -1) return null;
         }
@@ -1048,8 +1058,19 @@ test "#1120 review: a first audio packet carried across pages counts in the stre
     try testing.expectEqual(@as(?u64, whole.frames()), s.frames);
     const got = try readAll(s, gpa);
     defer gpa.free(got);
-    try testing.expectEqual(whole.samples.len, got.len);
+    try testing.expectEqualSlices(f32, whole.samples, got);
     try testing.expectEqual(@as(i64, 0), s.link.start);
+    // A seek to its start plays that packet whole again, sample for sample; so does one before anything's read.
+    try s.seek(0);
+    const again = try readAll(s, gpa);
+    defer gpa.free(again);
+    try testing.expectEqualSlices(f32, whole.samples, again);
+    const fresh = try Stream.open(gpa, .{ .memory = out.items });
+    defer fresh.close();
+    try fresh.seek(0);
+    const first_read = try readAll(fresh, gpa);
+    defer gpa.free(first_read);
+    try testing.expectEqualSlices(f32, whole.samples, first_read);
 }
 
 test "#1120 review: a chain of streams with no audio ends after max_empty_links, its work bounded" {
