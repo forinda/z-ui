@@ -55,6 +55,8 @@ pub const Track = struct {
     head: []const u8,
     /// Header packets the codec has before its data: Opus 2, Vorbis and Theora 3, FLAC 1 and its count.
     headers: u32 = 0,
+    /// #991: the last header packet when there are more than one (Vorbis's and Theora's setup header), else empty.
+    setup: []const u8 = "",
 };
 
 /// A packet of a stream: its bytes and, where its codec says, its time.
@@ -241,6 +243,7 @@ fn take(a: std.mem.Allocator, t: *Track, s: *Stream, packets: *std.ArrayList(Pac
     }
     if (s.headers_left > 0) {
         s.headers_left -= 1;
+        if (s.headers_left == 0) t.setup = data;
         return;
     }
     if (packets.items.len >= limits.max_packets) return error.TooLarge;

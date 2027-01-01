@@ -127,7 +127,9 @@ pub fn main(init: std.process.Init) !void {
     for (texts) |text| {
         var at: usize = 0;
         while (std.mem.indexOfPos(u8, text, at, "\n")) |nl| : (at = nl + 1) {
-            const line_start = nl + 1;
+            // (#987: tables inside a process's code block are indented: Subpel_Filters, Warped_Filters.)
+            var line_start = nl + 1;
+            while (line_start < text.len and text[line_start] == ' ') line_start += 1;
             if (line_start >= text.len or !std.ascii.isUpper(text[line_start])) continue;
             var i = line_start;
             while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) i += 1;
@@ -143,7 +145,10 @@ pub fn main(init: std.process.Init) !void {
                     ok = false;
                     break;
                 };
-                try dims.append(gpa, @intCast(v));
+                try dims.append(gpa, std.math.cast(usize, v) orelse {
+                    ok = false;
+                    break;
+                });
                 i = close + 1;
                 while (i < text.len and text[i] == ' ') i += 1;
             }

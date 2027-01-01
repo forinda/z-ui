@@ -298,6 +298,12 @@ pub const media = struct {
     /// XPS and OpenXPS documents (`xps.Package.open`); `pdf.Document.openXps`
     /// pages through them as a PDF's.
     pub const xps = @import("media/xps/xps.zig");
+    /// DjVu documents (#980, `djvu.Document.open`); `pdf.Document.openDjvu`
+    /// pages through them as a PDF's.
+    pub const djvu = @import("media/djvu/djvu.zig");
+    /// PostScript and EPS (#978): previews, and a Level 2 interpreter's
+    /// first page; `pdf.Document.openPs` pages through it as a PDF's.
+    pub const ps = @import("media/ps/ps.zig");
     /// JPEG XL (#974): bare codestreams and the container; lossless
     /// Modular images so far.
     pub const jxl = @import("media/jxl/jxl.zig");
@@ -316,6 +322,15 @@ pub const media = struct {
     pub const subtitles = @import("media/subtitles.zig");
     /// #990: the Ogg container: its streams' packets, Opus, Vorbis, FLAC and Theora headers.
     pub const ogg = @import("media/ogg.zig");
+    /// #1095: FLAC decoded to samples (`decode`, `decodeContainer`, `seekOffset`).
+    pub const flac = @import("media/flac.zig");
+    /// #1096: MP3 decoded to samples (`decode`, `probe`, `seekOffset`; `layer3`: the frame decoder).
+    pub const mp3 = @import("media/mp3/mp3.zig");
+    /// #991: Vorbis I: `Decoder`, the packet decoder (its headers, then a packet at a time); `file.decode`, a whole
+    /// Ogg, WebM or Matroska file.
+    pub const vorbis = @import("media/vorbis/vorbis.zig");
+    /// #992: AAC-LC decoded to samples (`decode`: ADTS, MP4, Matroska; `Decoder`: a raw data block at a time).
+    pub const aac = @import("media/aac/aac.zig");
     /// #990: Opus: packets (`opus.Decoder`), files as sounds (`opus.file.decode`), framing (`opus.packet`).
     pub const opus = struct {
         pub const Decoder = @import("media/opus/opus.zig").Decoder;
@@ -621,6 +636,7 @@ test {
     _ = @import("widgets/drop_zone.zig");
     _ = @import("widgets/captions.zig");
     _ = @import("widgets/video_player.zig");
+    _ = @import("widgets/audio_player.zig");
     _ = @import("core/Task.zig");
     _ = @import("media/thumbnail.zig");
     _ = @import("icons/icons.zig");
@@ -639,6 +655,11 @@ test {
     _ = @import("media/bmp.zig");
     _ = @import("media/qoi.zig");
     _ = @import("media/wav.zig");
+    _ = @import("media/flac.zig");
+    _ = @import("media/mp3/mp3.zig");
+    _ = @import("media/vorbis/vorbis.zig");
+    _ = @import("media/vorbis/file.zig");
+    _ = @import("media/aac/aac.zig");
     _ = @import("media/hdr.zig");
     _ = @import("media/dds.zig");
     _ = @import("media/psd.zig");
@@ -653,7 +674,13 @@ test {
     _ = @import("media/heif.zig");
     _ = @import("media/zip.zig");
     _ = @import("media/xps/xps.zig");
+    _ = @import("media/djvu/djvu.zig");
+    _ = @import("media/ps/ps.zig");
+    _ = @import("media/ps/scan.zig");
+    _ = @import("media/ps/interp.zig");
     _ = @import("media/av1/av1.zig");
+    _ = @import("media/h264/h264.zig");
+    _ = @import("media/hevc/hevc.zig");
     _ = @import("media/jxl/jxl.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
