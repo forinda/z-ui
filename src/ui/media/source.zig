@@ -7,8 +7,10 @@
 //! whole: another program truncating a mapped file raises SIGBUS in whoever reads it, so untrusted files are
 //! always read, never mapped.
 //!
-//! A file's length is its size when opened. One that shrinks since reads `Changed` where its bytes are gone, never
-//! past them; one that grows reads no further than that length. Reads past the length give what's there (0 at or
+//! A file's length is its size when opened. One that shrinks since reads `Changed` where a read reaches the file
+//! and finds its bytes gone, never past them; blocks read before it shrank stay in the cache and read as they
+//! were (the file as it was, not a torn mix: checking every read would cost a stat a read). One that grows reads
+//! no further than that length. Reads past the length give what's there (0 at or
 //! after it). `Pending` is for sources whose bytes come later (HTTP, #1102): a reader that gets it asks again once
 //! it's woken.
 //!

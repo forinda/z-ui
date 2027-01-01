@@ -104,9 +104,8 @@ pub const AudioView = struct {
         }
         if (v.streamed) |st| {
             if (st.voice == null) st.seek(v.at_s);
-            if (!st.play()) return false;
+            if (!st.play(v.gain())) return false;
             v.voice = st.voice;
-            v.audio.setVolume(v.voice.?, v.gain());
             v.playing = true;
             return true;
         }
@@ -165,8 +164,9 @@ pub const AudioView = struct {
     /// a view itself calls it before reading `playing`.
     pub fn follow(v: *AudioView) void {
         if (v.streamed) |st| {
-            // Decoding kept ahead (#1100), its end seen once the ring's played.
+            // Decoding kept ahead (#1100), its end seen once the ring's played; a chain's song heard its length.
             st.update();
+            v.length_s = st.length() orelse 0;
             if (v.playing and st.ended()) {
                 st.voice = null;
                 v.voice = null;

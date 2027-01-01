@@ -342,6 +342,8 @@ pub const media = struct {
         pub const max_packet_samples = @import("media/opus/opus.zig").max_packet_samples;
         pub const packet = @import("media/opus/packet.zig");
         pub const file = @import("media/opus/file.zig");
+        /// #1100: Ogg Opus decoded from a `media.Source` as it's played (`zui.Streamed` plays one).
+        pub const Stream = @import("media/opus/stream.zig").Stream;
     };
     /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
     pub const vp8 = @import("media/vp8.zig");

@@ -9,7 +9,12 @@
 //!
 //! Channels: mono into both, a wider stream's first two (WAVE's front pair). Where it's heard (`position`): the
 //! frames the callback took since the last seek, less the output's latency, as `Audio.position` says it for a
-//! loaded sound.
+//! loaded sound. A chained file's songs are told apart in the ring (`Mark`s), so `position`, `length`, `chain`
+//! and `seek` are the song being heard's, whichever one the decoding has reached. A pause goes back to what was
+//! heard: the mixer drops what it had queued, and the ring's already gone past it.
+//!
+//! ponytail: `stream.tags` are the song being decoded's, up to `ring_ms` ahead of the one heard; tags kept per
+//! `Mark` when an app shows the title of what's playing.
 //!
 //! ponytail: Opus only (`media.opus.Stream`); another format's streamed decoder plugs in as another variant.
 
@@ -25,6 +30,21 @@ pub const Options = struct {
     ring_ms: u32 = 2000,
 };
 
+/// Where a song of a chain begins in the ring's frames.
+const Mark = struct {
+    /// The ring's frame (counted since the last seek) it begins at.
+    at: u64,
+    /// Its `Stream.chain`.
+    chain: u32,
+    /// Its frame there (a seek's target, else 0).
+    base: u64,
+    /// Its length, when known.
+    frames: ?u64,
+};
+
+/// Songs told apart in the ring at most (past it the last is written over: a position off for a moment).
+const max_marks = 16;
+
 pub const Streamed = struct {
     gpa: std.mem.Allocator,
     audio: *audio.Audio,
@@ -34,11 +54,12 @@ pub const Streamed = struct {
     written: u64 = 0,
     taken: u64 = 0,
     lock: std.atomic.Value(bool) = .init(false),
-    /// A seek asked for, in frames; moved by every seek, so a decode begun before one is dropped.
-    seek_to: ?u64 = null,
+    /// A seek asked for, a song's frame; `gen` moved by every seek, so a decode begun before one is dropped.
+    seek_to: ?Seek = null,
     gen: u64 = 0,
-    /// The frame of the stream the ring's first frame is: the last seek's.
-    base: u64 = 0,
+    /// The songs in the ring, oldest first, the first the one heard (`audible`).
+    marks: [max_marks]Mark = undefined,
+    mark_len: usize = 1,
     /// The stream ran out (its end, or an error): once the ring's taken, the callback ends.
     done: bool = false,
     failed: bool = false,
@@ -62,7 +83,24 @@ pub const Streamed = struct {
         errdefer gpa.destroy(s);
         const frames = @max(@as(usize, 960), @as(usize, opts.ring_ms) * rate / 1000);
         s.* = .{ .gpa = gpa, .audio = a, .stream = stream, .ring = try gpa.alloc(f32, frames * channels) };
+        s.marks[0] = .{ .at = 0, .chain = stream.chain, .base = stream.position, .frames = stream.link.frames };
         return s;
+    }
+
+    const Seek = struct { chain: u32, frame: u64 };
+
+    /// The song heard (the lock held): marks of those before it dropped.
+    fn audible(s: *Streamed) Mark {
+        const heard = s.taken -| s.latencyFrames();
+        while (s.mark_len > 1 and s.marks[1].at <= heard) {
+            std.mem.copyForwards(Mark, s.marks[0 .. s.mark_len - 1], s.marks[1..s.mark_len]);
+            s.mark_len -= 1;
+        }
+        return s.marks[0];
+    }
+
+    fn latencyFrames(s: *Streamed) u64 {
+        return s.audio.latencyNs() * rate / std.time.ns_per_s;
     }
 
     /// Stops it, waits for its decoding task, frees what it holds (not the stream).
@@ -96,33 +134,41 @@ pub const Streamed = struct {
         s.lock.store(false, .release);
     }
 
-    /// Plays from where it is; false with no sound output.
-    pub fn play(s: *Streamed) bool {
+    /// Plays from where it is at `volume` (0..`audio.max_volume`, set before it sounds); false with no sound
+    /// output.
+    pub fn play(s: *Streamed, volume: f32) bool {
         if (s.voice) |v| {
             if (s.audio.playing(v)) {
+                s.audio.setVolume(v, volume);
                 s.audio.pause(v, false);
                 return true;
             }
             s.voice = null;
         }
         s.update();
-        s.voice = s.audio.stream(.{ .ctx = s, .fill = fill }, .{}) catch return false;
+        s.voice = s.audio.stream(.{ .ctx = s, .fill = fill }, .{ .volume = volume }) catch return false;
         return true;
     }
 
-    /// Pauses; it goes on from here.
+    /// Pauses where it's heard: what the mixer had queued is dropped, so it's decoded again from there.
     pub fn pause(s: *Streamed) void {
-        if (s.voice) |v| s.audio.pause(v, true);
+        const v = s.voice orelse return;
+        const at = s.position();
+        s.audio.pause(v, true);
+        s.seek(at);
     }
 
-    /// Goes to `t` seconds (NaN the start), the frames decoded ahead dropped; decoded from there as `update`
-    /// next runs.
+    /// Goes to `t` seconds (NaN the start) of the song heard, held to its length, the frames decoded ahead
+    /// dropped; decoded from there as `update` next runs.
     pub fn seek(s: *Streamed, t: f64) void {
-        const f: u64 = if (!(t > 0)) 0 else @intFromFloat(@min(t * rate, @as(f64, @floatFromInt(std.math.maxInt(u32))) * rate));
         s.hold();
-        s.seek_to = f;
+        const m = s.audible();
+        const max_f: f64 = @floatFromInt(m.frames orelse std.math.maxInt(u32) * @as(u64, rate));
+        const f: u64 = if (!(t > 0)) 0 else @intFromFloat(@min(t * rate, max_f));
+        s.seek_to = .{ .chain = m.chain, .frame = f };
         s.gen +%= 1;
-        s.base = f;
+        s.marks[0] = .{ .at = 0, .chain = m.chain, .base = f, .frames = m.frames };
+        s.mark_len = 1;
         s.written = 0;
         s.taken = 0;
         s.done = false;
@@ -130,20 +176,28 @@ pub const Streamed = struct {
         s.update();
     }
 
-    /// Where it's heard, in seconds.
+    /// Where it's heard in its song, in seconds.
     pub fn position(s: *Streamed) f64 {
         s.hold();
-        const at = s.base + s.taken;
-        s.release();
-        const lat: f64 = @as(f64, @floatFromInt(s.audio.latencyNs())) / std.time.ns_per_s;
-        const base_s = @as(f64, @floatFromInt(s.base)) / rate;
-        return @max(base_s, @as(f64, @floatFromInt(at)) / rate - lat);
+        defer s.release();
+        const m = s.audible();
+        const heard = s.taken -| s.latencyFrames();
+        return @as(f64, @floatFromInt(m.base + (heard -| m.at))) / rate;
     }
 
-    /// Its length in seconds, when the stream knows it.
-    pub fn length(s: *const Streamed) ?f64 {
-        const f = s.stream.frames orelse return null;
+    /// The song heard's length in seconds, when the stream knows it.
+    pub fn length(s: *Streamed) ?f64 {
+        s.hold();
+        defer s.release();
+        const f = s.audible().frames orelse return null;
         return @as(f64, @floatFromInt(f)) / rate;
+    }
+
+    /// The song heard's `Stream.chain` (its tags are the stream's once the decoding's there too).
+    pub fn chain(s: *Streamed) u32 {
+        s.hold();
+        defer s.release();
+        return s.audible().chain;
     }
 
     /// Whether it played to its end (its voice gone).
@@ -192,10 +246,10 @@ pub const Streamed = struct {
             const room = s.ring.len / channels - @as(usize, @intCast(s.written - s.taken));
             const done = s.done;
             s.release();
-            if (asked) |f| s.stream.seek(f) catch |e| switch (e) {
+            if (asked) |a| s.stream.seekIn(a.chain, a.frame) catch |e| switch (e) {
                 error.Pending => {
                     s.hold();
-                    if (s.gen == gen) s.seek_to = f;
+                    if (s.gen == gen) s.seek_to = a;
                     s.release();
                     return;
                 },
@@ -204,6 +258,12 @@ pub const Streamed = struct {
                     return;
                 },
             };
+            if (asked != null) {
+                // Where the seek landed (held to the song's length).
+                s.hold();
+                if (s.gen == gen) s.marks[0] = .{ .at = 0, .chain = s.stream.chain, .base = s.stream.position, .frames = s.stream.link.frames };
+                s.release();
+            }
             if (asked == null and (done or room < 960)) return;
             const ch: usize = s.stream.channels;
             const n = s.stream.read(buf[0 .. 960 * ch]) catch |e| {
@@ -222,6 +282,13 @@ pub const Streamed = struct {
             s.hold();
             defer s.release();
             if (s.gen != gen) continue; // a seek came meanwhile: what was decoded goes
+            if (s.stream.chain != s.marks[s.mark_len - 1].chain) {
+                // The next song of a chain: a read holds one song's frames.
+                _ = s.audible();
+                if (s.mark_len == max_marks) s.mark_len -= 1;
+                s.marks[s.mark_len] = .{ .at = s.written, .chain = s.stream.chain, .base = s.stream.position -| n, .frames = s.stream.link.frames };
+                s.mark_len += 1;
+            }
             const frames = s.ring.len / channels;
             var k: usize = 0;
             while (k < n) : (k += 1) {
@@ -279,7 +346,7 @@ test "#1100: a streamed sound plays through the mixer what the whole decode hold
     a.start();
     const s = try Streamed.init(gpa, &a, st, .{ .ring_ms = 100 });
     defer s.deinit();
-    try testing.expect(s.play());
+    try testing.expect(s.play(1));
     var got: std.ArrayList(f32) = .empty;
     defer got.deinit(gpa);
     var out: [480 * 2]f32 = undefined;
@@ -308,7 +375,7 @@ test "#1100: a seek drops what was decoded ahead; the position counts from it" {
     a.start();
     const s = try Streamed.init(gpa, &a, st, .{});
     defer s.deinit();
-    try testing.expect(s.play());
+    try testing.expect(s.play(1));
     var out: [480 * 2]f32 = undefined;
     a.render(&out);
     s.seek(5);
@@ -349,4 +416,84 @@ test "#1100: decoded ahead in a task; an empty ring plays silence, never ends th
     var loud = false;
     for (out) |v| loud = loud or v != 0;
     try testing.expect(loud);
+}
+
+test "#1120 review: a seek past the end is held to the length; the volume's set before a frame sounds" {
+    const gpa = testing.allocator;
+    const bytes = @embedFile("../media/testdata/opus_stream/long.opus");
+    const st = try stream_mod.Stream.open(gpa, .{ .memory = bytes });
+    defer st.close();
+    var a = audio.Audio.init(gpa, .{ .backend = .manual });
+    defer a.deinit();
+    a.start();
+    const s = try Streamed.init(gpa, &a, st, .{});
+    defer s.deinit();
+    try testing.expect(s.play(0));
+    var out: [480 * 2]f32 = undefined;
+    a.render(&out);
+    for (out) |v| try testing.expectEqual(@as(f32, 0), v);
+    s.seek(30);
+    try testing.expectApproxEqAbs(@as(f64, 12), s.position(), 1e-9);
+}
+
+test "#1120 review: a chain's songs heard in turn, each its own position, length and seeks" {
+    const gpa = testing.allocator;
+    const bytes = @embedFile("../media/testdata/opus_stream/chained.opus");
+    const st = try stream_mod.Stream.open(gpa, .{ .memory = bytes });
+    defer st.close();
+    var a = audio.Audio.init(gpa, .{ .backend = .manual });
+    defer a.deinit();
+    a.start();
+    const s = try Streamed.init(gpa, &a, st, .{ .ring_ms = 2000 });
+    defer s.deinit();
+    try testing.expect(s.play(1));
+    try testing.expectApproxEqAbs(@as(f64, 1.5), s.length().?, 1e-9);
+    var out: [480 * 2]f32 = undefined;
+    var rounds: usize = 0;
+    // The decoding runs ahead into the second song; the first is still heard until its frames are.
+    while (s.chain() == 0 and rounds < 1000) : (rounds += 1) {
+        s.update();
+        a.render(&out);
+        if (s.chain() == 0) try testing.expect(s.position() <= 1.5);
+    }
+    try testing.expectEqual(@as(u32, 1), s.chain());
+    try testing.expect(s.position() < 0.011);
+    try testing.expectApproxEqAbs(@as(f64, 1), s.length().?, 1e-9);
+    // A seek in the song heard, though the decoding may be in the next.
+    s.seek(0.5);
+    try testing.expectEqual(@as(u32, 1), s.chain());
+    a.render(&out);
+    try testing.expectEqual(@as(u32, 1), s.chain());
+    try testing.expectApproxEqAbs(@as(f64, 0.51), s.position(), 1e-9);
+}
+
+test "#1120 review: a pause goes back to what was heard, decoded again from there" {
+    const gpa = testing.allocator;
+    const bytes = @embedFile("../media/testdata/opus_stream/long.opus");
+    var whole = try opus_file.decode(gpa, bytes, .{});
+    defer whole.deinit(gpa);
+    const st = try stream_mod.Stream.open(gpa, .{ .memory = bytes });
+    defer st.close();
+    var a = audio.Audio.init(gpa, .{ .backend = .manual });
+    defer a.deinit();
+    a.start();
+    const s = try Streamed.init(gpa, &a, st, .{});
+    defer s.deinit();
+    try testing.expect(s.play(1));
+    var out: [480 * 2]f32 = undefined;
+    for (0..100) |_| {
+        s.update();
+        a.render(&out);
+    }
+    const at = s.position();
+    try testing.expectApproxEqAbs(@as(f64, 1), at, 1e-9);
+    s.pause();
+    // What was decoded ahead is gone; it's decoded again from where it was heard.
+    try testing.expectEqual(@as(u64, 0), s.taken);
+    try testing.expectEqual(at, s.position());
+    try testing.expect(s.play(1));
+    a.render(&out);
+    var worst: f32 = 0;
+    for (0..480 * 2) |i| worst = @max(worst, @abs(out[i] - whole.samples[48000 * 2 + i]));
+    try testing.expect(worst < 0.02);
 }

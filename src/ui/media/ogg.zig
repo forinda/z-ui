@@ -106,7 +106,7 @@ pub const Page = struct {
 
 /// The page at `at`, null when there's none (not "OggS", not version 0, cut short, its CRC wrong).
 pub fn pageAt(bytes: []const u8, at: usize) ?Page {
-    if (bytes.len - at < 27) return null;
+    if (at > bytes.len or bytes.len - at < 27) return null;
     const h = bytes[at..];
     if (!std.mem.eql(u8, h[0..4], "OggS") or h[4] != 0) return null;
     const n: usize = h[26];
