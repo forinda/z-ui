@@ -202,7 +202,7 @@ pub const Stream = struct {
             var lo = first_page;
             var hi = total;
             var steps: usize = 0;
-            while (hi - lo > max_page and steps < max_bisect_steps) : (steps += 1) {
+            while (hi > lo and hi - lo > max_page and steps < max_bisect_steps) : (steps += 1) {
                 const mid = lo + (hi - lo) / 2;
                 const found = try s.pageFrom(mid, hi, l.serial) orelse {
                     hi = mid;
@@ -211,7 +211,7 @@ pub const Stream = struct {
                 if (found.granule <= target) {
                     best = found.offset;
                     best_granule = found.granule;
-                    lo = found.offset + found.len;
+                    lo = @min(hi, found.offset + found.len);
                 } else hi = mid;
             }
             // Forward from there, a bounded way: the last page at or before the target.
@@ -233,7 +233,8 @@ pub const Stream = struct {
         const h = (try s.readPage(best)) orelse return error.Malformed;
         var hs = h;
         hs.at = h.body;
-        const from = if (best == first_page) l.start else best_granule -| s.pageSamples(h);
+        // Never before the stream's start: granules are untrusted.
+        const from = if (best == first_page) l.start else @max(l.start, best_granule -| s.pageSamples(h));
         if (best != first_page and h.flags & 1 != 0) {
             // Past the first packet's end: the first lacing value under 255.
             while (hs.seg < h.lacing) {
@@ -245,8 +246,8 @@ pub const Stream = struct {
         }
         // Committed: nothing below reads the source.
         l.streams.reset();
-        l.decoded = from - l.start;
-        l.skip = @max(0, want - from);
+        l.decoded = from -| l.start;
+        l.skip = @max(0, want -| from);
         l.end = null;
         s.held = hs;
         s.next = best + h.len;
@@ -279,7 +280,7 @@ pub const Stream = struct {
             l.decoded +|= @intCast(k);
             if (l.end) |e| {
                 const allowed = e -| l.start;
-                if (before >= allowed) k = 0 else k = @min(k, @as(usize, @intCast(allowed - before)));
+                if (before >= allowed) k = 0 else k = @min(k, @as(usize, @intCast(allowed -| before)));
             }
             var from: usize = 0;
             if (l.skip > 0) {
@@ -366,7 +367,7 @@ pub const Stream = struct {
             if (s.partial.items.len > 0 and p.flags & 1 == 0) s.partial.clearRetainingCapacity();
             if (s.partial.items.len == 0 and p.flags & 1 != 0 and l.first_page != null) s.cut = true;
             // Its first audio page: the first whose granule says a packet ended (headers' are 0).
-            if (l.first_page == null and p.granule != 0 and p.granule != -1) {
+            if (l.first_page == null and p.granule > 0) {
                 l.first_page = p.offset;
                 l.first_granule = p.granule;
                 l.start = @max(0, p.granule -| s.pageSamples(p));
@@ -483,7 +484,8 @@ pub const Stream = struct {
         while (at < limit and at - from < max_resync) {
             const o = try s.find(at, @min(limit, from + max_resync)) orelse return null;
             if (try s.readPage(o)) |h| {
-                if (h.serial == serial and h.granule != -1) return h;
+                // A granule under 0 says nothing (-1: no packet ends here; others: broken).
+                if (h.serial == serial and h.granule >= 0) return h;
                 at = o + h.len;
             } else at = o + 1;
         }
@@ -697,6 +699,36 @@ test "#1100: granules that go back or jump make a seek land early, never loop; i
     for ([_]u64{ 0, 48000, 5 * 48000, 11 * 48000, 1 << 30 }) |t| {
         s.seek(t) catch continue;
         _ = try s.read(&buf);
+    }
+}
+
+test "#1100 review: granules at i64's ends and negative ones never overflow a seek or the end's trim" {
+    const gpa = testing.allocator;
+    const extremes = [_]i64{ std.math.minInt(i64), std.math.maxInt(i64), -2, std.math.maxInt(i64) - 1, std.math.minInt(i64) + 1 };
+    // Each extreme on every page between the first audio one and the last, then on every other page.
+    for (0..2 * extremes.len) |round| {
+        var copy = long.*;
+        var at: usize = 0;
+        var audio: usize = 0;
+        while (ogg.pageAt(&copy, at)) |p| : (at = p.next) {
+            if (p.flags & 2 != 0 or std.mem.readInt(i64, copy[at + 6 ..][0..8], .little) == 0) continue;
+            audio += 1;
+            // The first and the last kept: the stream's start and length stand, seeks reach into it.
+            if (audio == 1 or p.flags & 4 != 0) continue;
+            if (round >= extremes.len and audio % 2 == 0) continue;
+            std.mem.writeInt(i64, copy[at + 6 ..][0..8], extremes[round % extremes.len], .little);
+            std.mem.writeInt(u32, copy[at + 22 ..][0..4], 0, .little);
+            var c = oggCrc.init();
+            c.update(copy[at..p.next]);
+            std.mem.writeInt(u32, copy[at + 22 ..][0..4], c.final(), .little);
+        }
+        const s = Stream.open(gpa, .{ .memory = &copy }) catch continue;
+        defer s.close();
+        var buf: [960 * 2]f32 = undefined;
+        for ([_]u64{ 0, 48000, 5 * 48000, 11 * 48000, 1 << 30, std.math.maxInt(u64) }) |t| {
+            s.seek(t) catch continue;
+            for (0..4) |_| _ = s.read(&buf) catch break;
+        }
     }
 }
 
