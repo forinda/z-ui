@@ -34,6 +34,8 @@ const testing = std.testing;
 
 const Transform = path.Transform;
 const xps = @import("../xps/xps.zig");
+const djvu = @import("../djvu/djvu.zig");
+const ps = @import("../ps/ps.zig");
 
 /// Why a document or page couldn't be read.
 pub const Error = File.Error || error{NoSuchPage};
@@ -107,6 +109,16 @@ pub const Document = struct {
     /// #979: an XPS package's pages in place of a PDF's (`openXps`):
     /// `file`, `cache` and `pages` then unused.
     xps: ?*xps.Package = null,
+    /// #980: a DjVu document's pages in place of a PDF's (`openDjvu`): each
+    /// page one image over its box (its INFO's size at its dpi), its text
+    /// layer's words as spans.
+    djvu: ?*djvu.Document = null,
+    /// Each DjVu page's box and turn, read once by `openDjvu`.
+    djvu_shown: []const Shown = &.{},
+    /// #978: a PostScript program run for its one page (`openPs`), and
+    /// that page's box from its bounding box comment.
+    ps_program: ?[]const u8 = null,
+    ps_shown: Shown = .{ .box = .{ 0, 0, 612, 792 }, .rotate = 0 },
 
     /// The document's caches (fonts, forms, images) are shared by every
     /// page read: once a task reads it, reads take this lock in turn.
@@ -164,12 +176,63 @@ pub const Document = struct {
         return .{ .gpa = gpa, .arena = arena, .file = undefined, .cache = undefined, .pages = &.{}, .opts = opts, .sync = sync, .xps = pkg };
     }
 
+    /// #980: opens the DjVu document in `bytes` (borrowed, as `open`'s): its
+    /// pages are paged through as a PDF's.
+    pub fn openDjvu(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        arena.* = .init(gpa);
+        errdefer {
+            arena.deinit();
+            gpa.destroy(arena);
+        }
+        const a = arena.allocator();
+        const doc = try a.create(djvu.Document);
+        doc.* = djvu.Document.open(gpa, bytes, .{ .max_pixels = opts.limits.image.max_pixels }) catch |e| return djvuError(e);
+        errdefer doc.deinit();
+        const shown = try a.alloc(Shown, doc.pageCount());
+        for (shown, 0..) |*sh, i| {
+            const info = doc.info(i) catch |e| return djvuError(e);
+            // Pixels at the page's dpi to points.
+            const k = 72 / @as(f32, @floatFromInt(info.dpi));
+            sh.* = .{ .box = .{ 0, 0, @as(f32, @floatFromInt(info.width)) * k, @as(f32, @floatFromInt(info.height)) * k }, .rotate = @as(u16, info.turns) * 90 };
+        }
+        const sync = try a.create(Sync);
+        sync.* = .{};
+        return .{ .gpa = gpa, .arena = arena, .file = undefined, .cache = undefined, .pages = &.{}, .opts = opts, .sync = sync, .djvu = doc, .djvu_shown = shown };
+    }
+
+    /// #978: a PostScript program or EPS (its DOS header's program) in
+    /// `bytes` (borrowed, as `open`'s): one page, run each time it's asked
+    /// for, its box the bounding box its comments give.
+    pub fn openPs(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
+        const program = (ps.parts(bytes) catch return error.Malformed).program;
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        arena.* = .init(gpa);
+        errdefer {
+            arena.deinit();
+            gpa.destroy(arena);
+        }
+        const sync = try arena.allocator().create(Sync);
+        sync.* = .{};
+        return .{ .gpa = gpa, .arena = arena, .file = undefined, .cache = undefined, .pages = &.{}, .opts = opts, .sync = sync, .ps_program = program, .ps_shown = .{ .box = ps.box(program), .rotate = 0 } };
+    }
+
+    fn djvuError(e: djvu.Error) Error {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge => error.TooLarge,
+            error.Unsupported => error.Unsupported,
+            error.Malformed => error.Malformed,
+        };
+    }
+
     /// Frees the document (and the pages' fonts, which it keeps).
     /// Waits for its tasks first (`spawn`).
     pub fn deinit(d: *Document) void {
         d.sync.stop.store(true, .release);
         if (d.sync.io) |io| d.sync.group.await(io) catch {};
         if (d.xps) |p| p.deinit();
+        if (d.djvu) |p| p.deinit();
         if (d.owned) |b| d.gpa.free(b);
         d.arena.deinit();
         d.gpa.destroy(d.arena);
@@ -194,6 +257,8 @@ pub const Document = struct {
     /// How many pages it has.
     pub fn pageCount(d: *const Document) usize {
         if (d.xps) |p| return p.pageCount();
+        if (d.djvu != null) return d.djvu_shown.len;
+        if (d.ps_program != null) return 1;
         return d.pages.len;
     }
 
@@ -203,6 +268,8 @@ pub const Document = struct {
             const sz = p.pageSize(i);
             return .{ .box = .{ 0, 0, sz[0], sz[1] }, .rotate = 0 };
         }
+        if (d.djvu != null) return d.djvu_shown[i];
+        if (d.ps_program != null) return d.ps_shown;
         return shownOf(d.pages[i]);
     }
 
@@ -223,6 +290,55 @@ pub const Document = struct {
         /// Its text alone: nothing drawn, no image decoded (#905).
         text_only: bool = false,
     };
+
+    /// #980: a DjVu page: its composed pixels as one image over the box, its
+    /// words as spans (baselines at their boxes' bottoms, their bytes spread
+    /// evenly across them, a character's later bytes at its start).
+    fn djvuPage(d: *Document, doc: *djvu.Document, gpa: std.mem.Allocator, i: usize, how: PageOptions) Error!Page {
+        var p: Page = .{ .arena = .init(gpa), .shown = d.djvu_shown[i] };
+        errdefer p.arena.deinit();
+        const a = p.arena.allocator();
+        const box = p.shown.box;
+        const info = doc.info(i) catch |e| return djvuError(e);
+        const k = box[2] / @as(f32, @floatFromInt(info.width));
+        const all = doc.words(a, i) catch |e| return djvuError(e);
+        // The page's text held to what a PDF page's may keep: spans, then bytes (each a caret).
+        var words = all[0..@min(all.len, d.opts.limits.max_spans)];
+        var bytes: usize = 0;
+        for (words, 0..) |w, cut| {
+            bytes += w.text.len;
+            if (bytes > d.opts.limits.max_text) {
+                words = words[0..cut];
+                break;
+            }
+        }
+        const spans = try a.alloc(content.Span, words.len);
+        for (spans, words) |*sp, w| {
+            const x0 = @as(f32, @floatFromInt(w.x0)) * k;
+            const width = @as(f32, @floatFromInt(@max(w.x1 - w.x0, 0))) * k;
+            const carets = try a.alloc(f32, w.text.len + 1);
+            var chars: usize = 0;
+            for (w.text) |c| chars += @intFromBool(c & 0xc0 != 0x80);
+            var seen: usize = 0;
+            for (w.text, 0..) |c, b| {
+                if (c & 0xc0 != 0x80) seen += 1;
+                // A character's later bytes at its start (the text is UTF-8: a word starts on a character).
+                carets[b] = width * @as(f32, @floatFromInt(seen -| 1)) / @as(f32, @floatFromInt(@max(chars, 1)));
+            }
+            carets[w.text.len] = width;
+            sp.* = .{ .text = w.text, .x = x0, .y = @as(f32, @floatFromInt(w.y0)) * k, .size = @as(f32, @floatFromInt(@max(w.y1 - w.y0, 1))) * k, .width = width, .carets = carets };
+        }
+        p.spans = spans;
+        if (how.text_only) return p;
+        const img = doc.render(d.gpa, i) catch |e| return djvuError(e);
+        defer img.deinit(d.gpa);
+        const items = try a.alloc(content.Item, 1);
+        // The unit square onto the box, the image's first row along its top.
+        items[0] = .{ .image = .{ .transform = .{ .a = box[2], .d = box[3] }, .width = img.width, .height = img.height, .pixels = try a.dupe(u32, img.pixels) } };
+        try orientAll(a, items, p.shown.screen(), d.opts.limits.max_decoded);
+        p.items = items;
+        return p;
+    }
 
     /// Page `i`'s text (`Page.text`), read with `text_only`; the caller
     /// owns it (`gpa`).
@@ -286,6 +402,19 @@ pub const Document = struct {
             try orientAll(a, items, p.shown.screen(), d.opts.limits.max_decoded -| got.decoded);
             p.items = items;
             p.spans = got.spans;
+            return p;
+        }
+        if (d.djvu) |doc| return djvuPage(d, doc, gpa, i, how);
+        if (d.ps_program) |program| {
+            var p: Page = .{ .arena = .init(gpa), .shown = d.ps_shown };
+            errdefer p.arena.deinit();
+            var out: content.Output = .{};
+            var limits = d.opts.limits;
+            limits.text_only = how.text_only;
+            try ps.render(d.gpa, p.arena.allocator(), &out, program, .{ .out = limits });
+            try orientAll(p.arena.allocator(), out.items.items, p.shown.screen(), d.opts.limits.max_decoded);
+            p.items = out.items.items;
+            p.spans = out.spans.items;
             return p;
         }
         const pg = d.pages[i];
@@ -1568,4 +1697,70 @@ test "#920 review: a box covers a run whose carets go back and forth, its letter
     defer testing.allocator.free(b);
     try testing.expectEqual(1, b.len);
     try testing.expect(b[0].x <= 0 and b[0].x + b[0].w >= 30);
+}
+
+test "#980: a DjVu page through the page source: its box at its dpi, one image, its words as text" {
+    const gpa = std.testing.allocator;
+    var d = try Document.openDjvu(gpa, @embedFile("../testdata/djvu/zones.djvu"), .{});
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 1), d.pageCount());
+    const sz = d.pageSize(0);
+    try std.testing.expectApproxEqAbs(@as(f32, 48), sz.w, 0.01); // 200 px at 300 dpi
+    try std.testing.expectApproxEqAbs(@as(f32, 21.6), sz.h, 0.01);
+    var p = try d.page(gpa, 0);
+    defer p.deinit();
+    try std.testing.expectEqual(@as(usize, 1), p.items.len);
+    try std.testing.expectEqual(@as(u32, 200), p.items[0].image.width);
+    const text = try p.text(gpa);
+    defer gpa.free(text);
+    for ([_][]const u8{ "ABCDE", "jEBCA", "CAB", "jade", "ACED" }) |w| try std.testing.expect(std.mem.indexOf(u8, text, w) != null);
+    // Text alone: no image.
+    var t = try d.pageWith(gpa, 0, .{ .text_only = true });
+    defer t.deinit();
+    try std.testing.expectEqual(@as(usize, 0), t.items.len);
+    try std.testing.expectEqual(@as(usize, 8), t.spans.len);
+}
+
+test "#978: an EPS run onto its bounding box, drawn as Ghostscript draws it (within edges' anti-aliasing)" {
+    const Bitmap = @import("../../render/Bitmap.zig");
+    const Rasterizer = @import("../../render/Rasterizer.zig");
+    const GlyphCache = @import("../../font/GlyphCache.zig");
+    const software = @import("../../render/software.zig");
+    const png = @import("../png.zig");
+    var d = try Document.openPs(testing.allocator, @embedFile("../testdata/ps/shapes.eps"), .{});
+    defer d.deinit();
+    try testing.expectEqual(@as(usize, 1), d.pageCount());
+    const sz = d.pageSize(0);
+    try testing.expectEqual(Size{ .w = 200, .h = 150 }, sz);
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try p.draw(.{ .x = 0, .y = 0, .w = 200, .h = 150 }, ListSink{ .list = &list });
+    const px = try testing.allocator.alloc(u32, 200 * 150);
+    defer testing.allocator.free(px);
+    @memset(px, 0xff000000);
+    var b: Bitmap = .{ .pixels = px, .width = 200, .height = 150, .stride = 200 };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 16);
+    defer cache.deinit();
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    const ref = try png.decode(testing.allocator, @embedFile("../testdata/ps/shapes.ref.png"), .{});
+    defer ref.deinit(testing.allocator);
+    var sum: u64 = 0;
+    var far: usize = 0;
+    for (px, ref.pixels) |a, e| {
+        var most: u32 = 0;
+        inline for (.{ 16, 8, 0 }) |sh| {
+            const dd: u32 = @abs(@as(i32, @intCast((a >> sh) & 255)) - @as(i32, @intCast((e >> sh) & 255)));
+            sum += dd;
+            most = @max(most, dd);
+        }
+        far += @intFromBool(most > 64);
+    }
+    // The pictures smoothed where Ghostscript repeats pixels (no /Interpolate): zui's renderer
+    // always interpolates a magnified image; the paths alone match to their edges.
+    try testing.expect(sum / (px.len * 3) <= 6);
+    try testing.expect(far * 30 <= px.len);
 }

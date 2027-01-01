@@ -1,0 +1,4 @@
+DjVu fixtures for zui.media.djvu (#980), made by make_fixtures.sh: pictures made here (ffmpeg's
+testsrc2 and mandelbrot sources, glyphs.py's letters, colour.py's colours, a sine pattern), encoded
+by DjVuLibre 3.5.28's c44, cjb2, cpaldjvu, djvumake, djvm and djvused; the *.ref.* files are its
+ddjvu's renders of them. No third-party content: free to use as zui's own (MIT).
