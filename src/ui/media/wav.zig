@@ -74,9 +74,9 @@ pub const Pcm = struct {
 pub const vorbis_order = [9][]const u8{ &.{}, &.{0}, &.{ 0, 1 }, &.{ 0, 2, 1 }, &.{ 0, 1, 2, 3 }, &.{ 0, 2, 1, 3, 4 }, &.{ 0, 2, 1, 5, 3, 4 }, &.{ 0, 2, 1, 6, 5, 3, 4 }, &.{ 0, 2, 1, 7, 5, 6, 3, 4 } };
 
 /// AAC's channel configurations' orders (ISO/IEC 14496-3 Table 1.19), the same way: 3: C L R; 4: C L R Cs;
-/// 5: C L R Ls Rs; 6: and LFE; 8 (configuration 7): C, L R, Ls Rs, Lb Rb, LFE.
-// ponytail: configuration 7's outer pair taken as WAVE's back pair.
-pub const aac_order = [9][]const u8{ &.{}, &.{0}, &.{ 0, 1 }, &.{ 1, 2, 0 }, &.{ 1, 2, 0, 3 }, &.{ 1, 2, 0, 3, 4 }, &.{ 1, 2, 0, 5, 3, 4 }, &.{}, &.{ 1, 2, 0, 7, 5, 6, 3, 4 } };
+/// 5: C L R Ls Rs; 6: and LFE; 8 (configuration 7, 7.1 wide): C, Lc Rc, L R, Ls Rs, LFE, into WAVE's FL FR FC
+/// LFE BL BR FLC FRC, so a player of the first two channels hears the front pair.
+pub const aac_order = [9][]const u8{ &.{}, &.{0}, &.{ 0, 1 }, &.{ 1, 2, 0 }, &.{ 1, 2, 0, 3 }, &.{ 1, 2, 0, 3, 4 }, &.{ 1, 2, 0, 5, 3, 4 }, &.{}, &.{ 3, 4, 0, 7, 5, 6, 1, 2 } };
 
 /// Interleaved frames of `channels` put in WAVE's order in place, `orders[channels]` naming each one's source;
 /// a count it names no order for (none, 0) left as it is.
@@ -98,6 +98,12 @@ test "review of #1107: no channels leaves the samples as they are, and ends" {
     toWaveOrder(&s, 7, &aac_order);
     toWaveOrder(&s, 9, &aac_order);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, &s);
+}
+
+test "review of #1108: AAC's configuration 7 (C Lc Rc L R Ls Rs LFE) with its front pair first" {
+    var a = [_]f32{ 3, 7, 8, 1, 2, 5, 6, 4 };
+    toWaveOrder(&a, 8, &aac_order);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &a);
 }
 
 test "review of #1107: 5.1 from Vorbis's and AAC's orders into WAVE's, left and right first" {

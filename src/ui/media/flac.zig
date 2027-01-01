@@ -61,7 +61,7 @@ pub const Info = struct {
             .bits = (((b[12] & 1) << 4) | (b[13] >> 4)) + 1,
             .total = (@as(u64, b[13] & 0xf) << 32) | std.mem.readInt(u32, b[14..18], .big),
         };
-        if (info.rate == 0 or info.max_block < 16 or info.min_block > info.max_block or info.bits < 4) return error.Malformed;
+        if (info.rate == 0 or info.min_block < 16 or info.min_block > info.max_block or info.bits < 4) return error.Malformed;
         return info;
     }
 };
@@ -516,6 +516,7 @@ pub fn decodeContainer(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits
     if (ogg.sniff(bytes)) {
         var d = ogg.parse(gpa, bytes, .{}) catch |e| return mapErr(e);
         defer d.deinit();
+        if (!limits.with_video) for (d.tracks) |t| if (t.kind == .video) return error.Unsupported;
         const track = for (d.tracks, 0..) |t, i| {
             if (t.codec == .flac) break i;
         } else return error.Unsupported;
@@ -633,6 +634,31 @@ test "#1095: STREAMINFO and the stream's facts" {
     var pcm = try decodeAny(gpa, tagged.items, .{});
     defer pcm.deinit(gpa);
     try testing.expectEqual(@as(usize, 8820 * 2), pcm.samples.len);
+}
+
+test "review of #1108: STREAMINFO's minimum block under 16 refused; 16 taken" {
+    var b = @embedFile("testdata/flac/st24.flac")[8..][0..34].*;
+    std.mem.writeInt(u16, b[0..2], 15, .big);
+    try testing.expectError(error.Malformed, Info.parse(&b));
+    std.mem.writeInt(u16, b[0..2], 16, .big);
+    _ = try Info.parse(&b);
+}
+
+test "review of #1108: an Ogg file with a video beside FLAC isn't a sound" {
+    const f = @embedFile("testdata/flac/theora_flac.ogg");
+    try testing.expectError(error.Unsupported, decodeContainer(testing.allocator, f, .{}));
+    var pcm = try decodeContainer(testing.allocator, f, .{ .with_video = true });
+    pcm.deinit(testing.allocator);
+}
+
+test "review of #1108: every prefix of a small FLAC stream, a byte at a time" {
+    const f = @embedFile("testdata/flac/silence.flac");
+    for (0..f.len) |n| {
+        if (decodeAny(testing.allocator, f[0..n], .{})) |p| {
+            var pcm = p;
+            pcm.deinit(testing.allocator);
+        } else |_| {}
+    }
 }
 
 test "#1095: CRCs as the RFC's polynomials give them" {

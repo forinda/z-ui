@@ -45,8 +45,9 @@ pub const Header = struct {
     fn msStereo(h: Header) bool {
         return h.b[3] & 0xe0 == 0x60;
     }
+    /// Intensity stereo: joint stereo with its mode extension's bit; a mono frame's extension bits mean nothing.
     fn iStereo(h: Header) bool {
-        return h.b[3] & 0x10 != 0;
+        return h.b[3] & 0xd0 == 0x50;
     }
     fn testMs(h: Header) bool {
         return h.b[3] & 0x20 != 0;

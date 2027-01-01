@@ -326,7 +326,10 @@ pub const media = struct {
     pub const flac = @import("media/flac.zig");
     /// #1096: MP3 decoded to samples (`decode`, `probe`, `seekOffset`; `layer3`: the frame decoder).
     pub const mp3 = @import("media/mp3/mp3.zig");
+    /// #991: Vorbis I: `Decoder`, the packet decoder (its headers, then a packet at a time); `file.decode`, a whole
+    /// Ogg, WebM or Matroska file.
     pub const vorbis = @import("media/vorbis/vorbis.zig");
+    /// #992: AAC-LC decoded to samples (`decode`: ADTS, MP4, Matroska; `Decoder`: a raw data block at a time).
     pub const aac = @import("media/aac/aac.zig");
     /// #990: Opus: packets (`opus.Decoder`), files as sounds (`opus.file.decode`), framing (`opus.packet`).
     pub const opus = struct {

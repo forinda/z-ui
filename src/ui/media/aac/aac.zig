@@ -28,6 +28,8 @@ const mp4 = @import("../mp4.zig");
 const mkv = @import("../mkv.zig");
 const wav = @import("../wav.zig");
 
+/// `Malformed`: the stream breaks its syntax; `Unsupported`: a tool or object AAC-LC's decoder leaves out;
+/// `TooLarge`: past `Limits.max_samples`.
 pub const Error = error{ Malformed, Unsupported, TooLarge, OutOfMemory };
 
 /// The sampling rates by index (§1.6.3.4); 13, 14 reserved, 15 an explicit rate.
@@ -62,6 +64,7 @@ pub const Config = struct {
     /// The channel configuration, 1 to 7 (7: 8 channels).
     channel_config: u4,
 
+    /// The channels its configuration has: 1 to 6, 8 for configuration 7.
     pub fn channels(c: Config) u8 {
         return if (c.channel_config == 7) 8 else c.channel_config;
     }
@@ -255,6 +258,8 @@ pub const Decoder = struct {
     /// Bands noise substitution filled, all frames: what a test checks it was asked for.
     noise_bands: usize = 0,
 
+    /// A decoder for `config`'s stream, owned by the caller and freed by `deinit`; an object other than AAC-LC,
+    /// or a configuration of no channels or a rate index past 12, `Unsupported`.
     pub fn init(gpa: std.mem.Allocator, config: Config) Error!*Decoder {
         if (config.object != 2) return error.Unsupported;
         if (config.channel_config == 0 or config.channel_config > 7 or config.rate_index > 12) return error.Unsupported;
@@ -293,6 +298,7 @@ pub const Decoder = struct {
         return d;
     }
 
+    /// Frees the decoder and all it holds, with the allocator `init` was given.
     pub fn deinit(d: *Decoder) void {
         const gpa = d.gpa;
         gpa.free(d.overlap);
@@ -309,7 +315,8 @@ pub const Decoder = struct {
         for (d.overlap) |*o| @memset(o, 0);
     }
 
-    /// One raw data block (§4.4.2.1) decoded into `out`: 1024 frames, channels interleaved, -1..1.
+    /// One raw data block (§4.4.2.1) decoded into `out`, which holds at least 1024 × `channels()` samples:
+    /// 1024 frames, channels interleaved in the stream's order, -1..1.
     pub fn decode(d: *Decoder, block: []const u8, out: []f32) Error!void {
         _ = try d.decodeLen(block, out);
     }
@@ -361,11 +368,12 @@ pub const Decoder = struct {
         if (next != nch) return error.Malformed;
         for (0..nch) |c| {
             d.filterbank(c);
-            for (0..1024) |i| out[i * nch + c] = clean(d.time[i] / 32768.0);
+            for (0..1024) |i| out[i * nch + c] = std.math.clamp(clean(d.time[i] / 32768.0), -1, 1);
         }
         return (r.at + 7) / 8;
     }
 
+    /// The channels each frame of `decode` holds.
     pub fn channels(d: *const Decoder) usize {
         return d.config.channels();
     }
@@ -566,6 +574,10 @@ pub const Decoder = struct {
                         if (rcb == intensity_hcb2) scale = -scale;
                         if (ms_present == 1 and ms[g][s]) scale = -scale;
                         for (rr, l) |*y, x| y.* = x * scale;
+                    } else if (ms_present != 0 and ms[g][s] and rcb == noise_hcb and a.cb[g][s] == noise_hcb) {
+                        // §4.6.13.3: correlated noise, the left's vector at the right's energy.
+                        const ratio: f32 = @floatCast(std.math.pow(f64, 2, 0.25 * @as(f64, @floatFromInt(@as(i32, b.sf[g][s]) - a.sf[g][s]))));
+                        for (rr, l) |*y, x| y.* = x * ratio;
                     } else if (ms_present != 0 and ms[g][s] and rcb != noise_hcb and a.cb[g][s] != noise_hcb) {
                         for (l, rr) |*m, *sv| {
                             const mid = m.*;
@@ -791,6 +803,7 @@ fn readPce(r: *Bits) Error!void {
     r.skip(@as(usize, r.read(8)) * 8);
 }
 
+/// What `decode` decodes at most.
 pub const Limits = struct {
     /// The most samples (every channel's) decoded.
     max_samples: usize = 1 << 25,
@@ -799,7 +812,7 @@ pub const Limits = struct {
 };
 
 /// An ADTS stream, or the first AAC track of an MP4, QuickTime, WebM or Matroska file without a video, decoded.
-/// Frames that don't decode are silence in their place.
+/// Frames that don't decode are silence in their place. The `Pcm` is the caller's, freed with `gpa`.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!wav.Pcm {
     if (isAdts(bytes)) return decodeAdts(gpa, bytes, limits);
     if (mp4.sniff(bytes) != null) {
@@ -1143,11 +1156,12 @@ test "#992: the sample limit" {
 }
 
 test "#992: every prefix and flipped byte of an AAC stream decodes or is refused" {
-    inline for (.{ "stereo.aac", "pns.aac", "stereo.m4a" }) |name| {
+    inline for (.{ "mono8k.aac", "pns.aac", "stereo.aac", "stereo.m4a" }) |name| {
         const file = @embedFile("../testdata/aac/" ++ name);
         var buf: [file.len]u8 = undefined;
         var n: usize = 0;
-        while (n < file.len) : (n += 7) {
+        // Every prefix of the small files; the larger one's every 7th (review of #1108: mono8k's whole set).
+        while (n < file.len) : (n += if (file.len < 3000) 1 else 7) {
             if (decode(testing.allocator, file[0..n], .{})) |p| {
                 var q = p;
                 q.deinit(testing.allocator);
@@ -1212,6 +1226,45 @@ test "#992: pulses: offsets from the band's start, amplitudes away from zero" {
 test "#992: priming of any length, the most negative time too" {
     try testing.expectEqual(@as(u64, 44100), samplesOf(1_000_000_000, 44100));
     try testing.expectEqual(@as(u64, 406_750_706_825_296), samplesOf(@abs(@as(i64, std.math.minInt(i64))), 44100));
+}
+
+test "review of #1108: a raw block's samples held to -1..1 by the decoder itself" {
+    const d = try Decoder.init(testing.allocator, .{ .object = 2, .rate_index = 4, .rate = 44100, .channel_config = 1 });
+    defer d.deinit();
+    var out: [1024]f32 = undefined;
+    // A single channel at global gain 255, four coefficients of +1.
+    try d.decode(&.{ 0x01, 0xfe, 0x00, 0x84, 0x21, 0xfd, 0x38 }, &out);
+    var peak: f32 = 0;
+    for (out) |v| peak = @max(peak, @abs(v));
+    try testing.expect(peak <= 1);
+    try testing.expect(peak > 0.5);
+}
+
+test "review of #1108: M/S over two noise bands: the right channel the left's noise at its own energy" {
+    const d = try Decoder.init(testing.allocator, .{ .object = 2, .rate_index = 4, .rate = 44100, .channel_config = 2 });
+    defer d.deinit();
+    const a = &d.ch[0];
+    const b = &d.ch[1];
+    a.ics = .{ .max_sfb = 1 };
+    b.ics = a.ics;
+    a.cb[0][0] = noise_hcb;
+    b.cb[0][0] = noise_hcb;
+    a.sf[0][0] = 40;
+    b.sf[0][0] = 48; // 2^(8/4): four times the amplitude
+    @memset(&a.spec, 0);
+    @memset(&b.spec, 0);
+    d.noise(a.spec[0..4], a.sf[0][0]);
+    d.noise(b.spec[0..4], b.sf[0][0]);
+    var ms: [8][64]bool = undefined;
+    ms[0][0] = true;
+    d.stereo(a, b, 1, &ms);
+    for (0..4) |i| try testing.expectApproxEqRel(a.spec[i] * 4, b.spec[i], 1e-5);
+    // Without M/S's flag the two stay apart.
+    const before = b.spec[0];
+    d.noise(b.spec[0..4], b.sf[0][0]);
+    ms[0][0] = false;
+    d.stereo(a, b, 1, &ms);
+    try testing.expect(b.spec[0] != before or b.spec[1] != a.spec[1] * 4);
 }
 
 test "#992: stereo: intensity inverted only by M/S's per-band flag; M/S never on a noise band" {

@@ -211,7 +211,7 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     try f.draw(.{ .pop_clip = {} });
 
     const now = p.clock.at(wall);
-    const state_text: []const u8 = switch (p.state) {
+    const state_text: []const u8 = switch (p.status()) {
         .failed => "Can't play",
         .ended => "Ended",
         .ready => if (view.playing()) "Playing" else "Paused",
@@ -252,8 +252,8 @@ pub fn videoPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         bar = .{ .x = bar.x + pad, .y = bar.y + pad, .w = bar.w - 2 * pad, .h = ch };
         var x = bar.x;
         var end = bar.x + bar.w;
-        const play_icon = if (p.state == .ended) lucide.rotate_ccw else if (view.playing()) lucide.pause else lucide.play;
-        const play_text: []const u8 = if (p.state == .ended) "Replay" else if (view.playing()) "Pause" else "Play";
+        const play_icon = if (p.status() == .ended) lucide.rotate_ccw else if (view.playing()) lucide.pause else lucide.play;
+        const play_text: []const u8 = if (p.status() == .ended) "Replay" else if (view.playing()) "Pause" else "Play";
         if (try button.iconButton(f, src, .{ .x = x, .y = bar.y, .w = ch, .h = ch }, play_icon, play_text, .{ .key = 1, .variant = .flat })) {
             toggle(view, wall);
             f.redraw = true; // review of #1083: this frame was drawn before it: one more shows it
@@ -337,7 +337,7 @@ fn start(view: *VideoView, wall: i64) void {
 
 fn toggle(view: *VideoView, wall: i64) void {
     if (!view.started) return start(view, wall);
-    if (view.playing() and view.player.state != .ended) {
+    if (view.playing() and view.player.status() != .ended) {
         view.player.pause(wall);
         if (view.sound) |*s| s.pause();
     } else {
@@ -366,7 +366,7 @@ fn syncSound(view: *VideoView, wall: i64, steer: bool) void {
     snd.follow();
     const p = &view.player;
     const at_s = soundSeconds(view, p.clock.at(wall));
-    const want = view.started and p.clock.playing and p.state == .ready and !p.seekPending() and
+    const want = view.started and p.clock.playing and p.status() == .ready and !p.seekPending() and
         snd.audio.status() == .ready and at_s >= 0;
     if (snd.playing) {
         if (!want) return snd.pause();

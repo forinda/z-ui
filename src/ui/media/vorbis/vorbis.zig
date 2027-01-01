@@ -16,6 +16,8 @@
 
 const std = @import("std");
 
+/// `Malformed`: headers or packets that break the specification; `Unsupported`: floor 0 or another version;
+/// `TooLarge`: a setup past `max_setup_bytes`, or a file past its sample limit.
 pub const Error = error{ Malformed, Unsupported, TooLarge, OutOfMemory };
 
 /// The most bytes a stream's setup (codebooks, their trees and values) may take.
@@ -448,6 +450,7 @@ pub const Decoder = struct {
         return d;
     }
 
+    /// Frees all `init` allocated, with the allocator it was given.
     pub fn deinit(d: *Decoder) void {
         for (d.books) |*cb| {
             d.gpa.free(cb.tree);
@@ -691,8 +694,9 @@ fn residueVectors(res: *const Residue, books: []const Codebook, r: *Bits, vs: []
     const cbook = &books[res.classbook];
     const per = cbook.dims;
     const ch = vs.len;
-    // classes[j * stride + p]
-    const stride = parts + per;
+    // classes[j * parts + p]: a classword's values past the last partition read and dropped (review of #1108:
+    // a classbook of more dimensions than partitions needs no more room).
+    const stride = parts;
     if (stride * ch > classes.len) return;
     for (0..8) |pass| {
         var p: usize = 0;
@@ -704,7 +708,7 @@ fn residueVectors(res: *const Residue, books: []const Codebook, r: *Bits, vs: []
                     var i = per;
                     while (i > 0) {
                         i -= 1;
-                        classes[j * stride + p + i] = @intCast(temp % res.classifications);
+                        if (p + i < parts) classes[j * stride + p + i] = @intCast(temp % res.classifications);
                         temp /= res.classifications;
                     }
                 }
@@ -894,6 +898,8 @@ pub const Fft = struct {
     post: []f32 = &.{},
     rev: []u16 = &.{},
 
+    /// The tables for blocks of `n`, a power of two from 8 (Vorbis's 64 to 8192, AAC's 256 and 2048); the
+    /// caller frees them with `deinit` and the same allocator.
     pub fn init(gpa: std.mem.Allocator, n: usize) Error!Fft {
         const m = n / 2;
         const p = m / 2;
@@ -923,6 +929,7 @@ pub const Fft = struct {
         return f;
     }
 
+    /// Frees the tables, with `init`'s allocator.
     pub fn deinit(f: *Fft, gpa: std.mem.Allocator) void {
         gpa.free(f.tw);
         gpa.free(f.rot);
@@ -1158,6 +1165,25 @@ test "#991: residue 0 interleaves a partition's vectors, residue 1 lays them in 
         residueVectors(&res, &books, &r, &.{&v}, &.{false}, 4, &classes);
         try testing.expectEqualSlices(f32, &want, &v);
     }
+}
+
+test "review of #1108: a classbook of more dimensions than partitions still reads the residue" {
+    var one = [_]f32{1};
+    const books = [_]Codebook{
+        .{ .dims = 65, .entries = 1, .single = 0 },
+        .{ .dims = 1, .entries = 1, .single = 0, .values = &one },
+    };
+    var res: Residue = .{ .kind = 1, .begin = 0, .end = 32, .part_size = 1, .classifications = 1, .classbook = 0, .books = undefined };
+    for (&res.books) |*row| row.* = @splat(-1);
+    res.books[0][0] = 1;
+    // What `init` gives a mono stream of 64-sample blocks: half + 64.
+    var classes: [32 + 64]u8 = undefined;
+    const zeros: [64]u8 = @splat(0);
+    var v: [32]f32 = @splat(0);
+    var r: Bits = .{ .b = &zeros };
+    residueVectors(&res, &books, &r, &.{&v}, &.{false}, 32, &classes);
+    const want: [32]f32 = @splat(1);
+    try testing.expectEqualSlices(f32, &want, &v);
 }
 
 test "#991: floor 1 values a hostile book makes huge are held to the range, never overflowing" {

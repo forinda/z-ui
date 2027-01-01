@@ -43,6 +43,9 @@ pub const Info = struct {
     padding: ?u16 = null,
     /// Where the first audio frame starts (after tags and the Xing frame).
     start: usize = 0,
+    /// Where the first frame starts, the Xing frame when there is one: its byte count and seek table count from
+    /// there.
+    origin: usize = 0,
 };
 
 /// Whether `bytes` begin an MP3 file: an ID3v2 tag, or a Layer III frame header followed by another of the same
@@ -151,26 +154,29 @@ pub fn probe(bytes: []const u8) Error!Info {
     const tags = tagsEnd(bytes) orelse return error.Malformed;
     const first = firstFrame(bytes, tags, bytes.len) orelse return error.Unsupported;
     const h = headerAt(bytes, first).?;
-    var info: Info = .{ .rate = h.sampleRate(), .channels = h.channels(), .start = first };
+    var info: Info = .{ .rate = h.sampleRate(), .channels = h.channels(), .start = first, .origin = first };
     const fb = h.frameBytes();
     if (first + fb <= bytes.len and readTag(bytes[first..][0..fb], h, &info)) info.start = first + fb;
     return info;
 }
 
 /// The byte offset for a fraction of the stream's time, by Xing's seek table when there is one, else in
-/// proportion: where a player starts looking for the next frame (`isMp3`'s resync).
+/// proportion: where a player starts looking for the next frame (`isMp3`'s resync). Xing's count and table are
+/// of the stream from its own frame on; never before the first audio frame nor past the file.
 pub fn seekOffset(info: Info, file_len: usize, fraction: f32) usize {
     const f = if (fraction != fraction) 0 else std.math.clamp(fraction, 0, 1);
-    const audio: usize = if (info.bytes != 0) info.bytes else file_len -| info.start;
+    const from = if (info.bytes != 0 or info.toc != null) info.origin else info.start;
+    const audio: usize = if (info.bytes != 0) info.bytes else file_len -| from;
+    var share = f;
     if (info.toc) |toc| {
         const p = f * 100;
         const i: usize = @min(99, @as(usize, @intFromFloat(p)));
         const a: f32 = @floatFromInt(toc[i]);
         const b: f32 = if (i < 99) @floatFromInt(toc[i + 1]) else 256;
-        const share = (a + (b - a) * (p - @as(f32, @floatFromInt(i)))) / 256;
-        return info.start + @as(usize, @intFromFloat(share * @as(f32, @floatFromInt(audio))));
+        share = (a + (b - a) * (p - @as(f32, @floatFromInt(i)))) / 256;
     }
-    return info.start + @as(usize, @intFromFloat(f * @as(f32, @floatFromInt(audio))));
+    const at = from + @as(usize, @intFromFloat(share * @as(f32, @floatFromInt(audio))));
+    return @min(@max(at, info.start), file_len);
 }
 
 /// An MP3 file decoded whole into samples (-1..1), its encoder delay and padding trimmed. No frame: `Malformed`
@@ -232,10 +238,14 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!w
         const total = out.items.len / nch;
         const skip = @min(total, @as(usize, delay) + decoder_delay);
         var keep_end = total;
+        const pad = @as(usize, info.padding orelse 0);
         if (info.frames != 0) {
             const last = @as(usize, info.frames) * spf;
-            const pad = @as(usize, info.padding orelse 0);
             keep_end = @min(total, (last + decoder_delay) -| pad);
+        } else {
+            // No count: the padding from what was decoded.
+            keep_end = (total + decoder_delay) -| pad;
+            keep_end = @min(total, keep_end);
         }
         if (keep_end < skip) keep_end = skip;
         std.mem.copyForwards(f32, out.items[0 .. (keep_end - skip) * nch], out.items[skip * nch .. keep_end * nch]);
@@ -327,6 +337,47 @@ test "#1096: a stream from mono to stereo is stereo, its mono frames in both cha
         const r: f32 = @as(f32, @floatFromInt(std.mem.readInt(i16, mono[i * 2 ..][0..2], .little))) / 32768;
         try testing.expect(@abs(pcm.samples[2 * i] - r) <= 1.0 / 32768.0);
     }
+}
+
+test "review of #1108: a mono frame's mode extension bits select no intensity stereo" {
+    const gpa = testing.allocator;
+    var f = @embedFile("../testdata/mp3/mono44.mp3").*;
+    var at: usize = tagsEnd(&f).?;
+    while (headerAt(&f, at)) |h| : (at += h.frameBytes()) f[at + 3] |= 0x10;
+    var pcm = try decode(gpa, &f, .{});
+    defer pcm.deinit(gpa);
+    var want = try decode(gpa, @embedFile("../testdata/mp3/mono44.mp3"), .{});
+    defer want.deinit(gpa);
+    try testing.expectEqualSlices(f32, want.samples, pcm.samples);
+}
+
+test "review of #1108: Xing's byte count from its own frame, a seek held to the file" {
+    const f = @embedFile("../testdata/mp3/vbr.mp3");
+    const info = try probe(f);
+    try testing.expect(seekOffset(info, f.len, 1) <= f.len);
+    try testing.expect(seekOffset(info, f.len, 0.99) < f.len);
+    try testing.expectEqual(info.start, seekOffset(info, f.len, 0));
+}
+
+test "review of #1108: LAME's padding trimmed when the Xing frame has no frame count" {
+    const gpa = testing.allocator;
+    var f = @embedFile("../testdata/mp3/vbr.mp3").*;
+    const first = firstFrame(&f, tagsEnd(&f).?, f.len).?;
+    const h = headerAt(&f, first).?;
+    const x = first + 4 + 32;
+    try testing.expect(std.mem.eql(u8, f[x..][0..4], "Xing") or std.mem.eql(u8, f[x..][0..4], "Info"));
+    try testing.expect(f[x + 7] & 1 != 0);
+    // The count taken out, what follows moved up, the frame's length kept.
+    const end = first + h.frameBytes();
+    std.mem.copyForwards(u8, f[x + 8 .. end - 4], f[x + 12 .. end]);
+    @memset(f[end - 4 .. end], 0);
+    f[x + 7] &= ~@as(u8, 1);
+    const info = try probe(&f);
+    try testing.expectEqual(@as(u32, 0), info.frames);
+    try testing.expect(info.padding != null);
+    var pcm = try decode(gpa, &f, .{});
+    defer pcm.deinit(gpa);
+    try testing.expectEqual(@as(usize, @embedFile("../testdata/mp3/vbr.raw").len / 2), pcm.samples.len);
 }
 
 test "#1096: Layer II, free format and no frame refused; ID3 tags at either end stepped over" {

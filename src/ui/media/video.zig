@@ -850,9 +850,6 @@ pub const Player = struct {
         if (p.state == .failed) p.clock.pause(wall_ns);
     }
 
-    /// #993: follows a master clock, the sound's heard time `t_ns` at `wall_ns` (`Clock.steer`): drawn toward it a
-    /// little each call, frames held or dropped to keep within one; past `Clock.max_drift_ns` a seek there. Nothing
-    /// while paused, ended or failed.
     /// Review of #1109: whether a seek still decodes toward its time (the clock held there meanwhile).
     pub fn seekPending(p: *Player) bool {
         p.lock();
@@ -860,6 +857,16 @@ pub const Player = struct {
         return p.seeking != null;
     }
 
+    /// Review of #1108: its `state` read under the lock a decoding task writes it under (`failed` lands there).
+    pub fn status(p: *Player) State {
+        p.lock();
+        defer p.unlock();
+        return p.state;
+    }
+
+    /// #993: follows a master clock, the sound's heard time `t_ns` at `wall_ns` (`Clock.steer`): drawn toward it a
+    /// little each call, frames held or dropped to keep within one; past `Clock.max_drift_ns` a seek there. Nothing
+    /// while paused, ended or failed.
     pub fn steer(p: *Player, t_ns: i64, wall_ns: i64) void {
         p.lock();
         defer p.unlock();
@@ -1036,6 +1043,8 @@ pub const Player = struct {
     /// Whether there's a packet to decode (a seek going on, or room in the queue and packets left).
     fn hasWork(p: *const Player) bool {
         if (p.state == .failed or p.failing) return false;
+        // Review of #1108: a seek past the last packet still has its picture to finish.
+        if (p.seeking != null) return true;
         // A seek empties the queue, and the task finishes one before it stops: room is left while it goes on.
         return p.ahead < p.slots.len and (p.next < p.video.packetCount() or p.draining);
     }
@@ -1310,6 +1319,25 @@ fn settled(p: *Player, w: *Waker, wall: i64) Player.Shown {
     return s;
 }
 
+test "review of #1108: a seek to the end begun in update and left to a task still finishes" {
+    const gpa = testing.allocator;
+    // One keyframe and 31 deltas: the seek's 32 decodes spent before it reaches the packets' end.
+    const bytes = try testVideo(gpa, 32, 32);
+    defer gpa.free(bytes);
+    var v = try Video.open(gpa, bytes, .{});
+    defer v.deinit();
+    var w: Waker = .init();
+    defer w.deinit();
+    var p = try Player.init(gpa, &v, .{});
+    defer p.deinit();
+    p.seek(v.duration_ns, 0);
+    try testing.expect(p.seekPending());
+    p.useIo(testing.io, &w);
+    const s = settled(&p, &w, 0);
+    try testing.expect(!p.seekPending());
+    try testing.expectEqual(@as(u8, 31), red(s.image));
+}
+
 test "#982: decoding in a task off the caller's thread shows what decoding in update does" {
     const gpa = testing.allocator;
     const bytes = try testVideo(gpa, 40, 8);
@@ -1467,10 +1495,14 @@ test "#982: the task fails a stream with no picture as update does, and out of m
     var np = try Player.init(gpa, &nv, .{ .max_failures = 2 });
     defer np.deinit();
     np.useIo(testing.io, &w);
+    // Review of #1108: `init` failed it already, in this thread; a seek starts over, for the task to fail.
+    np.seek(0, 0);
+    try testing.expectEqual(Player.State.ready, np.state);
     np.play(0);
     _ = settled(&np, &w, 10 * ms);
     const s = np.update(10 * ms);
-    try testing.expectEqual(Player.State.failed, np.state);
+    try testing.expect(np.sync.?.started > 0);
+    try testing.expectEqual(Player.State.failed, np.status());
     try testing.expectEqual(@as(u32, 0xFF000000), s.image.pixels[0]);
     // No memory for what it shares with a task: decoded in update.
     const bytes = try testVideo(gpa, 10, 4);

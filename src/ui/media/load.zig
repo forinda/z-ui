@@ -104,7 +104,8 @@ pub const Kind = enum {
     jxl,
     /// #815: a WAV sound (`sound`): what `zui.audio` plays.
     wav,
-    /// #990: Ogg, a sound when it holds Opus (`opus/file.zig`) or (#1095) FLAC; Vorbis and Theora `Unsupported`.
+    /// #990: Ogg, a sound when it holds Opus (`opus/file.zig`), (#1095) FLAC or (#991) Vorbis and no video;
+    /// with Theora `Unsupported`.
     ogg,
     /// #1095: a native FLAC stream (`fLaC`, after an ID3v2 tag too): a sound.
     flac,
@@ -1019,6 +1020,8 @@ test "#990: Ogg Opus, and WebM, Matroska and MP4 holding only Opus, load as soun
     try testing.expect(v.value == .video);
     // An Ogg file holding a video (Theora): not a sound.
     try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/ogg/theora_vorbis.ogg"), .{}));
+    // Nor beside FLAC (review of #1108).
+    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/flac/theora_flac.ogg"), .{}));
 }
 
 test "#815: a WAV loads as a sound, its samples kept; its size none" {

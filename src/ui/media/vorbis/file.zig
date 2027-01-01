@@ -15,8 +15,10 @@ const ogg = @import("../ogg.zig");
 const mkv = @import("../mkv.zig");
 const wav = @import("../wav.zig");
 
+/// `vorbis.Error`: what the packet decoder refuses, and `TooLarge` past `Limits.max_samples`.
 pub const Error = vorbis.Error;
 
+/// What `decode` decodes at most, and whether a file with a video is read.
 pub const Limits = struct {
     /// The most samples (every channel's) decoded.
     max_samples: usize = 1 << 25,
@@ -92,6 +94,8 @@ fn run(gpa: std.mem.Allocator, dec: *vorbis.Decoder, packets: anytype, track: u6
     defer gpa.free(block);
     // Frames to drop from the start, once the first granule says so; the last granule, the end.
     var skip: usize = 0;
+    // A first granule past what was decoded through it: a stream cut from a live one, its granules that far on.
+    var ahead: u64 = 0;
     var first_seen = false;
     var end: ?u64 = null;
     var decoded: u64 = 0;
@@ -111,6 +115,7 @@ fn run(gpa: std.mem.Allocator, dec: *vorbis.Decoder, packets: anytype, track: u6
             if (!first_seen) {
                 first_seen = true;
                 if (gu < decoded and !@field(p, "eos")) skip = @intCast(decoded - gu);
+                if (gu > decoded and !@field(p, "eos")) ahead = gu - decoded;
             }
             if (@field(p, "eos")) end = gu;
         };
@@ -118,7 +123,7 @@ fn run(gpa: std.mem.Allocator, dec: *vorbis.Decoder, packets: anytype, track: u6
     var frames = out.items.len / ch;
     if (end) |e| {
         // The end granule counts from the stream's start, the skipped samples included in neither.
-        const keep = @min(frames, e + skip);
+        const keep = @min(frames, (e -| ahead) + skip);
         frames = @intCast(keep);
     }
     skip = @min(skip, frames);
@@ -282,6 +287,39 @@ test "#991: a first page's granule short of the samples decoded through it start
     var whole = try decode(gpa, @embedFile("../testdata/vorbis/stereo.ogg"), .{});
     defer whole.deinit(gpa);
     try testing.expectEqualSlices(f32, whole.samples[200..][0..64], pcm.samples[0..64]);
+}
+
+test "review of #1108: a stream cut from a live one, its granules counted from later, still trimmed at its end" {
+    const gpa = testing.allocator;
+    var d = try ogg.parse(gpa, @embedFile("../testdata/vorbis/stereo.ogg"), .{});
+    defer d.deinit();
+    const t = d.tracks[0];
+    const packets = try gpa.dupe(ogg.Packet, d.packets);
+    defer gpa.free(packets);
+    for (packets) |*p| {
+        p.granule = null;
+        p.eos = false;
+    }
+    var count = try vorbis.Decoder.init(gpa, t.head, t.setup);
+    defer count.deinit();
+    const block = try gpa.alloc(f32, @as(usize, count.block[1]) * 2);
+    defer gpa.free(block);
+    var through: u64 = 0;
+    var total: u64 = 0;
+    for (packets, 0..) |p, i| {
+        const n = count.decode(p.data, block) orelse 0;
+        total += n;
+        if (i < 4) through += n;
+    }
+    // Granules 1000 ahead of what was decoded; the last page's 50 frames of padding.
+    packets[3].granule = @intCast(through + 1000);
+    packets[packets.len - 1].granule = @intCast(total + 1000 - 50);
+    packets[packets.len - 1].eos = true;
+    var dec = try vorbis.Decoder.init(gpa, t.head, t.setup);
+    defer dec.deinit();
+    var pcm = try run(gpa, &dec, packets, 0, .{}, true);
+    defer pcm.deinit(gpa);
+    try testing.expectEqual(@as(usize, @intCast(total - 50)), pcm.frames());
 }
 
 test "#991: samples a hostile codebook makes infinite come out finite, within full scale" {

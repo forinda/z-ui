@@ -49,3 +49,6 @@ ffmpeg -v error -y -f lavfi -i anullsrc=r=44100:cl=stereo -t 0.1 -sample_fmt s16
 ffmpeg -v error -y -i st_auto.flac -c copy st_auto.oga
 ffmpeg -v error -y -i st_auto.flac -c copy st_auto.mka
 ffmpeg -v error -y -i st_auto.flac -c copy -strict -2 st_auto.mp4
+# An Ogg file with a video (Theora) beside FLAC: not a sound (review of #1108).
+ffmpeg -v error -y -bitexact -f lavfi -i testsrc=size=64x48:rate=10:duration=0.3 -f lavfi -i sine=duration=0.3:sample_rate=8000 \
+  -c:v libtheora -q:v 2 -c:a flac -ac 1 -shortest -f ogg theora_flac.ogg

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # AAC-LC fixtures for zui's decoder (#992), made by ffmpeg's own AAC encoder from its test sources; each <name>.raw
 # is ffmpeg's decode of the file (f32le, channels interleaved, in the stream's order: `-channel_layout` kept as
 # coded), the reference zui's decode is compared with. pns.aac has noise substitution on: its noise is random,
