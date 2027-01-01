@@ -705,10 +705,18 @@ fn residueVectors(res: *const Residue, books: []const Codebook, r: *Bits, vs: []
                 for (0..ch) |j| {
                     if (skip[j]) continue;
                     var temp = cbook.entry(r) orelse return;
+                    const left = @min(per, parts - p);
+                    if (res.classifications == 1) {
+                        // Every class 0, however many dimensions (only one class leaves `dims` unbounded by
+                        // `entries`): no loop over them (review of #1108).
+                        @memset(classes[j * stride + p ..][0..left], 0);
+                        continue;
+                    }
+                    // Two or more classes: `powLe` held dims to 24 or under (entries are 24 bits).
                     var i = per;
                     while (i > 0) {
                         i -= 1;
-                        if (p + i < parts) classes[j * stride + p + i] = @intCast(temp % res.classifications);
+                        if (i < left) classes[j * stride + p + i] = @intCast(temp % res.classifications);
                         temp /= res.classifications;
                     }
                 }
@@ -1184,6 +1192,29 @@ test "review of #1108: a classbook of more dimensions than partitions still read
     residueVectors(&res, &books, &r, &.{&v}, &.{false}, 32, &classes);
     const want: [32]f32 = @splat(1);
     try testing.expectEqualSlices(f32, &want, &v);
+}
+
+test "review of #1108: a one-class classbook of 65535 dimensions costs a partition's worth, not its dimensions" {
+    var one = [_]f32{1};
+    const books = [_]Codebook{
+        .{ .dims = 65535, .entries = 1, .single = 0 },
+        .{ .dims = 1, .entries = 1, .single = 0, .values = &one },
+    };
+    var res: Residue = .{ .kind = 1, .begin = 0, .end = 32, .part_size = 1, .classifications = 1, .classbook = 0, .books = undefined };
+    for (&res.books) |*row| row.* = @splat(-1);
+    res.books[0][0] = 1;
+    var classes: [255 * (32 + 64)]u8 = undefined;
+    const zeros: [2048]u8 = @splat(0);
+    var store: [255][32]f32 = undefined;
+    var vs: [255][]f32 = undefined;
+    for (&store, &vs) |*st, *v| {
+        st.* = @splat(0);
+        v.* = st;
+    }
+    const skip: [255]bool = @splat(false);
+    var r: Bits = .{ .b = &zeros };
+    residueVectors(&res, &books, &r, &vs, &skip, 32, &classes);
+    for (store) |st| for (st) |x| try testing.expectEqual(@as(f32, 1), x);
 }
 
 test "#991: floor 1 values a hostile book makes huge are held to the range, never overflowing" {
