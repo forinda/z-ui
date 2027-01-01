@@ -906,9 +906,10 @@ pub const Fft = struct {
     post: []f32 = &.{},
     rev: []u16 = &.{},
 
-    /// The tables for blocks of `n`, a power of two from 8 (Vorbis's 64 to 8192, AAC's 256 and 2048); the
-    /// caller frees them with `deinit` and the same allocator.
+    /// The tables for blocks of `n`, a power of two from 8 to 262144 (its n/4-point bit reversal 16 bits at
+    /// most; Vorbis's 64 to 8192, AAC's 256 and 2048); the caller frees them with `deinit` and the same allocator.
     pub fn init(gpa: std.mem.Allocator, n: usize) Error!Fft {
+        std.debug.assert(n >= 8 and n <= 1 << 18 and std.math.isPowerOfTwo(n));
         const m = n / 2;
         const p = m / 2;
         var f: Fft = .{ .n = n };
