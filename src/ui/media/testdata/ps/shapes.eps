@@ -1,0 +1,22 @@
+%!PS-Adobe-3.0 EPSF-3.0
+%%BoundingBox: 0 0 200 150
+%%Title: zui shapes
+%%EndComments
+% Paths, strokes, a clip, arcs, an image and a mask: no text (fonts differ).
+/box { 4 2 roll moveto dup 0 rlineto exch 0 exch rlineto neg 0 rlineto closepath } bind def
+1 1 0.9 setrgbcolor 0 0 200 150 rectfill
+0.2 0.4 0.8 setrgbcolor 10 10 60 40 box fill
+gsave 0.8 0.1 0.1 setrgbcolor 8 setlinewidth 1 setlinejoin 1 setlinecap
+  90 20 moveto 120 60 lineto 150 20 lineto stroke grestore
+gsave [6 3] 0 setdash 2 setlinewidth 0 setgray 10 60 moveto 190 60 lineto stroke grestore
+gsave newpath 100 105 35 0 360 arc clip
+  0.1 0.6 0.2 setrgbcolor 60 70 80 70 rectfill
+  1 setgray 0 1 9 { 10 mul 60 add 70 moveto 0 70 rlineto } for 3 setlinewidth stroke
+grestore
+gsave 150 70 translate 40 40 scale
+  4 4 8 [4 0 0 -4 0 4] <00406080 4080c0ff 80c0ff40 c0ff4000> image grestore
+gsave 0.9 0.5 0 setrgbcolor 150 115 translate 40 30 scale
+  8 4 true [8 0 0 -4 0 4] <81 42 24 18> imagemask grestore
+0 0 0.5 setrgbcolor 3 setlinewidth 0 setlinejoin
+  20 140 moveto 40 140 40 110 60 120 curveto 80 130 70 100 90 95 curveto stroke
+showpage
