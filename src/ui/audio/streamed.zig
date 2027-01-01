@@ -75,6 +75,11 @@ pub const Streamed = struct {
     floor: u64 = 0,
     /// `play` between letting the voice go and seeking: the callback gives silence and takes nothing.
     resuming: bool = false,
+    /// Frames the callback gave the mix, silence too, and the silence among the last of them (newest last,
+    /// those a latency old dropped): what of the server's queue is ours.
+    given: u64 = 0,
+    gaps: [max_gaps]Gap = undefined,
+    gap_len: usize = 0,
     failed: bool = false,
     voice: ?audio.Voice = null,
     sync: ?*Sync = null,
@@ -116,13 +121,15 @@ pub const Streamed = struct {
     /// back before what was heard at the last resume (`floor`).
     fn heard(s: *Streamed) u64 {
         if (s.drained) return s.taken;
-        if (s.paused) return s.heardAfter(s.played);
-        return @max(s.floor, s.taken -| s.latencyFrames());
+        return s.heardAfter(if (s.paused) s.played else 0);
     }
 
-    /// What was heard of those taken once the server played `played` frames past the pause (the lock held).
+    /// What was heard of those taken once the server played `played` frames past the pause (the lock held):
+    /// of the output it still holds, the silence it was given isn't ours.
     fn heardAfter(s: *Streamed, played: u64) u64 {
-        return @max(s.floor, s.taken -| (s.latencyFrames() -| played));
+        const window = @min(s.given, s.latencyFrames() -| played);
+        const from = s.given - window;
+        return @max(s.floor, s.taken -| (window - @min(window, s.silenceAfter(from))));
     }
 
     /// The lock taken with `played` read first: the audio's lock comes before ours (the callback holds it
@@ -138,6 +145,47 @@ pub const Streamed = struct {
         var i = s.mark_len - 1;
         while (i > 0 and s.marks[i].at > h) i -= 1;
         return s.marks[i];
+    }
+
+    const Gap = struct { start: u64, len: u64 };
+    /// ponytail: past it the oldest two merged (the silence between them counted as silence): a callback
+    /// starved that often reads a little ahead.
+    const max_gaps = 16;
+
+    /// Silence given after output frame `from` (the lock held).
+    fn silenceAfter(s: *Streamed, from: u64) u64 {
+        var n: u64 = 0;
+        for (s.gaps[0..s.gap_len]) |g| {
+            const end = g.start + g.len;
+            if (end > from) n += end - @max(g.start, from);
+        }
+        return n;
+    }
+
+    /// `len` frames of silence given (the lock held).
+    fn noteGap(s: *Streamed, len: u64) void {
+        const lat = s.latencyFrames();
+        // Those the server has played past matter no more.
+        var keep: usize = 0;
+        for (s.gaps[0..s.gap_len]) |g| {
+            if (g.start + g.len + lat > s.given) {
+                s.gaps[keep] = g;
+                keep += 1;
+            }
+        }
+        s.gap_len = keep;
+        if (s.gap_len > 0 and s.gaps[s.gap_len - 1].start + s.gaps[s.gap_len - 1].len == s.given) {
+            s.gaps[s.gap_len - 1].len += len;
+        } else {
+            if (s.gap_len == max_gaps) {
+                s.gaps[1] = .{ .start = s.gaps[0].start, .len = s.gaps[1].start + s.gaps[1].len - s.gaps[0].start };
+                std.mem.copyForwards(Gap, s.gaps[0 .. max_gaps - 1], s.gaps[1..max_gaps]);
+                s.gap_len -= 1;
+            }
+            s.gaps[s.gap_len] = .{ .start = s.given, .len = len };
+            s.gap_len += 1;
+        }
+        s.given += len;
     }
 
     fn latencyFrames(s: *Streamed) u64 {
@@ -400,6 +448,7 @@ pub const Streamed = struct {
         defer s.release();
         if (s.resuming) {
             @memset(out, 0);
+            s.noteGap(want);
             return want;
         }
         const frames = s.ring.len / channels;
@@ -410,12 +459,14 @@ pub const Streamed = struct {
             out[k * 2 + 1] = s.ring[at * 2 + 1];
         }
         s.taken += have;
+        s.given += have;
         if (have < want) {
             if (s.done and s.seek_to == null) {
                 s.drained = true;
                 return have;
             }
             @memset(out[have * channels .. want * channels], 0);
+            s.noteGap(want - have);
         }
         return want;
     }
@@ -794,4 +845,23 @@ test "#1120 review: a drain the server answered counts before a flush the same l
     try testing.expectEqual(@as(u32, 1), p.a.flushes);
     try testing.expect(p.s.play(1));
     try testing.expectEqual(taken, p.s.taken);
+}
+
+test "#1120 review: silence given while the ring ran dry isn't counted as what's still to be heard" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    // Nothing decoded: the ring runs dry, then 100 ms of silence more.
+    while (p.s.taken < p.s.written) p.a.render(&p.out);
+    for (0..10) |_| p.a.render(&p.out);
+    // Decoding again: 50 ms of ours after the silence, the server holding 50 ms of each.
+    p.mix(5);
+    const heard: f64 = @floatFromInt(p.s.taken - 2400);
+    try testing.expectApproxEqAbs(heard / 48000, p.s.position(), 1e-9);
+    // Paused beside another voice, the server playing 30 ms more: 30 ms of the silence, none of ours.
+    const v = try p.a.play(p.other, .{ .loop = true });
+    p.s.pause();
+    p.mix(3);
+    try testing.expectApproxEqAbs(heard / 48000, p.s.position(), 1e-9);
+    p.a.stop(v);
 }
