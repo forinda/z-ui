@@ -70,6 +70,9 @@ pub const Streamed = struct {
     paused: bool = false,
     /// Paused: frames of the mix the server played past the pause (`Audio.pausedPlayed`), read by `holdHeard`.
     played: u64 = 0,
+    /// Heard at the last resume without a drop. ponytail: held there until `taken` less the latency passes it
+    /// again, though the server plays the rest of the old queue first: a little behind meanwhile.
+    floor: u64 = 0,
     /// `play` between letting the voice go and seeking: the callback gives silence and takes nothing.
     resuming: bool = false,
     failed: bool = false,
@@ -109,12 +112,17 @@ pub const Streamed = struct {
         return s.marks[0];
     }
 
-    /// Frames heard of those taken (the lock held): paused, those the server played since (`played`).
+    /// Frames heard of those taken (the lock held): paused, those the server played since (`played`); never
+    /// back before what was heard at the last resume (`floor`).
     fn heard(s: *Streamed) u64 {
         if (s.drained) return s.taken;
-        const lat = s.latencyFrames();
-        const h = s.taken -| lat;
-        return if (s.paused) @min(s.taken, h + @min(lat, s.played)) else h;
+        if (s.paused) return s.heardAfter(s.played);
+        return @max(s.floor, s.taken -| s.latencyFrames());
+    }
+
+    /// What was heard of those taken once the server played `played` frames past the pause (the lock held).
+    fn heardAfter(s: *Streamed, played: u64) u64 {
+        return @max(s.floor, s.taken -| (s.latencyFrames() -| played));
     }
 
     /// The lock taken with `played` read first: the audio's lock comes before ours (the callback holds it
@@ -182,13 +190,14 @@ pub const Streamed = struct {
                     s.audio.pause(v, false);
                     return true;
                 }
-                // Let go, and told in the same breath whether the server dropped what it held since the pause.
-                const went = s.audio.resumeFrom(v);
+                // Let go, and told in the same breath what the server did with what it held since the pause.
+                const r = s.audio.resumeFrom(v);
                 s.hold();
                 s.resuming = false;
-                // What it had queued was heard up to the server's drop, or all of it (played out).
-                const h = if (went) |g| @min(s.taken, (s.taken + g) -| s.latencyFrames()) else s.taken;
-                if (h == s.taken) {
+                // What it had queued was heard up to where the server stopped playing it.
+                const h = s.heardAfter(r.played);
+                if (!r.dropped or h == s.taken) {
+                    s.floor = h;
                     s.release();
                     return true;
                 }
@@ -237,6 +246,7 @@ pub const Streamed = struct {
         s.done = false;
         s.drained = false;
         s.paused = false;
+        s.floor = 0;
         s.release();
         s.update();
     }
@@ -584,6 +594,9 @@ const Played = struct {
     out: [480 * 2]f32 = undefined,
 
     fn init(p: *Played) !void {
+        try p.initFor(100); // a second
+    }
+    fn initFor(p: *Played, blocks: usize) !void {
         const gpa = testing.allocator;
         p.st = try stream_mod.Stream.open(gpa, .{ .memory = @embedFile("../media/testdata/opus_stream/long.opus") });
         errdefer p.st.close();
@@ -593,7 +606,7 @@ const Played = struct {
         p.other = try p.a.load(.{ .rate = 48000, .channels = 1, .samples = &silence });
         p.s = try Streamed.init(gpa, &p.a, p.st, .{});
         try testing.expect(p.s.play(1));
-        p.mix(100); // a second
+        p.mix(blocks);
     }
     fn deinit(p: *Played) void {
         p.s.deinit();
@@ -627,7 +640,7 @@ test "#1120 review: a pause the server's queue was dropped after goes back to wh
     p.s.pause();
     try testing.expectApproxEqAbs(@as(f64, 0.9), p.s.position(), 1e-9);
     // The audio thread finds nothing playing and drops what the server held, before the resume.
-    _ = p.a.lookForTest(false);
+    _ = p.a.lookForTest(false, false);
     try testing.expect(p.s.play(1));
     // What was queued past what was heard is gone: decoded again from there.
     try testing.expect(p.s.taken != taken);
@@ -644,7 +657,7 @@ test "#1120 review: resumed before the audio thread looked, the queue isn't drop
     try testing.expect(p.s.play(1));
     try testing.expectEqual(taken, p.s.taken);
     // Its look comes after: the stream plays again, so nothing is dropped.
-    const now = p.a.lookForTest(false);
+    const now = p.a.lookForTest(false, false);
     try testing.expect(now.busy);
     try testing.expectEqual(@as(u32, 0), p.a.flushes);
     try p.expectFrom(48000);
@@ -657,10 +670,10 @@ test "#1120 review: paused while another voice plays the queue out, a later flus
     const v = try p.a.play(p.other, .{ .loop = true });
     const taken = p.s.taken;
     p.s.pause();
-    _ = p.a.lookForTest(false); // the other voice plays: nothing dropped
+    _ = p.a.lookForTest(false, false); // the other voice plays: nothing dropped
     p.mix(20); // 200 ms: what the stream had queued heard
     p.a.stop(v);
-    _ = p.a.lookForTest(false); // now dropped, long after
+    _ = p.a.lookForTest(false, false); // now dropped, long after
     try testing.expectEqual(@as(u32, 1), p.a.flushes);
     try testing.expect(p.s.play(1));
     try testing.expectEqual(taken, p.s.taken);
@@ -675,7 +688,7 @@ test "#1120 review: a flush partway through what was queued goes back to just wh
     p.s.pause();
     p.mix(5); // 50 ms of the 100 the server held played out
     p.a.stop(v);
-    _ = p.a.lookForTest(false);
+    _ = p.a.lookForTest(false, false);
     try testing.expect(p.s.play(1));
     try testing.expectApproxEqAbs(@as(f64, 0.95), p.s.position(), 1e-9);
     try p.expectFrom(45600);
@@ -686,14 +699,14 @@ test "#1120 review: many drops while paused keep the first: the tail it cut is d
     try p.init();
     defer p.deinit();
     p.s.pause();
-    _ = p.a.lookForTest(false); // the first drop, at the pause
+    _ = p.a.lookForTest(false, false); // the first drop, at the pause
     // Many more: another voice starting and stopping again and again.
     for (0..20) |_| {
         const v = try p.a.play(p.other, .{ .loop = true });
-        _ = p.a.lookForTest(false);
+        _ = p.a.lookForTest(false, false);
         p.mix(1);
         p.a.stop(v);
-        _ = p.a.lookForTest(false);
+        _ = p.a.lookForTest(false, false);
     }
     try testing.expect(p.a.flushes > 8);
     try testing.expect(p.s.play(1));
@@ -727,9 +740,58 @@ test "#1120 review: a drain that played the paused queue out isn't undone by a l
     try testing.expectApproxEqAbs(@as(f64, 1.0), p.s.position(), 1e-9);
     // Later the queue's dropped (the connection lost, a stop): nothing of ours was in it.
     p.a.stop(v);
-    _ = p.a.lookForTest(false);
+    _ = p.a.lookForTest(false, false);
     try testing.expectEqual(@as(u32, 1), p.a.flushes);
     try testing.expect(p.s.play(1));
     try testing.expectEqual(taken, p.s.taken);
     try p.expectFrom(48000);
+}
+
+test "#1120 review: paused with less taken than the latency, what's heard is none until the server gets to it" {
+    var p: Played = .{};
+    try p.initFor(2); // 20 ms taken, the server holding 100
+    defer p.deinit();
+    const v = try p.a.play(p.other, .{ .loop = true });
+    p.s.pause();
+    p.mix(1); // 10 ms more of the mix: still before ours
+    try testing.expectEqual(@as(f64, 0), p.s.position());
+    p.mix(8); // 90 ms in: 10 ms of ours heard
+    try testing.expectApproxEqAbs(@as(f64, 0.01), p.s.position(), 1e-9);
+    p.a.stop(v);
+}
+
+test "#1120 review: resumed with the kept queue part played, what's heard doesn't go back" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const v = try p.a.play(p.other, .{ .loop = true });
+    p.s.pause();
+    p.mix(5); // 50 ms of ours played
+    try testing.expectApproxEqAbs(@as(f64, 0.95), p.s.position(), 1e-9);
+    try testing.expect(p.s.play(1));
+    try testing.expectApproxEqAbs(@as(f64, 0.95), p.s.position(), 1e-9);
+    var last = p.s.position();
+    for (0..30) |_| {
+        p.mix(1);
+        const now = p.s.position();
+        try testing.expect(now >= last);
+        last = now;
+    }
+    p.a.stop(v);
+}
+
+test "#1120 review: a drain the server answered counts before a flush the same look decides" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const v = try p.a.play(p.other, .{ .loop = true });
+    const taken = p.s.taken;
+    p.s.pause();
+    p.mix(2);
+    // The other voice stops as the server answers its drain: one look sees both.
+    p.a.stop(v);
+    _ = p.a.lookForTest(false, true);
+    try testing.expectEqual(@as(u32, 1), p.a.flushes);
+    try testing.expect(p.s.play(1));
+    try testing.expectEqual(taken, p.s.taken);
 }

@@ -497,18 +497,21 @@ pub const Audio = struct {
         return (s.dropped_at orelse now) -| s.paused_at;
     }
 
-    /// Plays `v` again after `pauseAt`: how many frames the mix went on past the pause before what the server held
-    /// was first dropped, none (null) when it wasn't. What the voice had queued was heard up to there: all of it
-    /// once that's past the latency. Read and let go under one lock, so no flush is decided between the two.
-    pub fn resumeFrom(a: *Audio, v: Voice) ?u64 {
+    /// What the server did with a paused voice's queue (`resumeFrom`): the frames of the mix it played past the
+    /// pause (up to its first drop; `maxInt` played out), and whether it dropped the rest.
+    pub const Resumed = struct { played: u64, dropped: bool };
+
+    /// Plays `v` again after `pauseAt`, told what the server did with what it had queued. Read and let go under
+    /// one lock, so no flush is decided between the two.
+    pub fn resumeFrom(a: *Audio, v: Voice) Resumed {
         a.hold();
         defer a.release();
-        const s = a.mixer.get(v) orelse return null;
-        const went = if (s.played_out or s.dropped_at == null) null else playedOf(s, a.mixer.frames_mixed);
+        const s = a.mixer.get(v) orelse return .{ .played = std.math.maxInt(u64), .dropped = false };
+        const r: Resumed = .{ .played = playedOf(s, a.mixer.frames_mixed), .dropped = !s.played_out and s.dropped_at != null };
         s.dropped_at = null;
         s.played_out = false;
         a.mixer.pause(v, false);
-        return went;
+        return r;
     }
 
     /// The audio thread's look, for tests playing it (`look`).
@@ -605,11 +608,13 @@ pub const Audio = struct {
         a.mixer.mix(out);
     }
 
-    /// Whether anything plays, and whether a voice was paused or stopped since the last look; a flush that
-    /// calls for (nothing playing, the stream not `corked`) noted under the same lock, so a resume sees it.
-    fn look(a: *Audio, corked: bool) struct { busy: bool, cut: bool } {
+    /// Whether anything plays, and whether a voice was paused or stopped since the last look; a drain the
+    /// server answered (`drained`) noted first, then a flush that calls for (nothing playing, the stream not
+    /// `corked`), under the same lock, so a resume sees both.
+    fn look(a: *Audio, corked: bool, drained: bool) struct { busy: bool, cut: bool } {
         a.hold();
         defer a.release();
+        if (drained) a.notePlayedOut();
         const busy = a.mixer.busy();
         const cut = a.mixer.takeCut();
         if (!busy and cut and !corked) a.noteFlush();
@@ -668,7 +673,7 @@ pub const Audio = struct {
             // Corked while nothing plays: the server asks for nothing, the thread sleeps. A sound that ended by
             // itself plays out first (review of #1074: corked at once, its last samples waited in the server for
             // the next sound); one the app paused or stopped is dropped there.
-            const now = a.look(corked);
+            const now = a.look(corked, draining and c.state(s).drained);
             if (now.busy) {
                 draining = false;
                 if (corked) {
@@ -685,9 +690,6 @@ pub const Audio = struct {
                     try c.drain(s, Client.now() + 1000);
                     draining = true;
                 } else if (c.state(s).drained) {
-                    a.hold();
-                    a.notePlayedOut();
-                    a.release();
                     try c.cork(s, true, Client.now() + 1000);
                     corked = true;
                     draining = false;
