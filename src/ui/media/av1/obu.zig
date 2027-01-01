@@ -68,6 +68,12 @@ pub const Sequence = struct {
     enable_intra_edge_filter: bool,
     enable_order_hint: bool = false,
     order_hint_bits: u4 = 0,
+    enable_interintra_compound: bool = false,
+    enable_masked_compound: bool = false,
+    enable_warped_motion: bool = false,
+    enable_dual_filter: bool = false,
+    enable_jnt_comp: bool = false,
+    enable_ref_frame_mvs: bool = false,
     seq_force_screen_content_tools: u2 = t.SELECT_SCREEN_CONTENT_TOOLS,
     seq_force_integer_mv: u2 = t.SELECT_INTEGER_MV,
     enable_superres: bool,
@@ -173,12 +179,24 @@ pub fn sequenceHeader(data: []const u8) Error!Sequence {
     s.enable_intra_edge_filter = try r.flag();
     s.enable_order_hint = false;
     s.order_hint_bits = 0;
+    s.enable_interintra_compound = false;
+    s.enable_masked_compound = false;
+    s.enable_warped_motion = false;
+    s.enable_dual_filter = false;
+    s.enable_jnt_comp = false;
+    s.enable_ref_frame_mvs = false;
     s.seq_force_screen_content_tools = t.SELECT_SCREEN_CONTENT_TOOLS;
     s.seq_force_integer_mv = t.SELECT_INTEGER_MV;
     if (!reduced) {
-        _ = try r.f(4); // interintra, masked compound, warped motion, dual filter
+        s.enable_interintra_compound = try r.flag();
+        s.enable_masked_compound = try r.flag();
+        s.enable_warped_motion = try r.flag();
+        s.enable_dual_filter = try r.flag();
         s.enable_order_hint = try r.flag();
-        if (s.enable_order_hint) _ = try r.f(2); // jnt_comp, ref_frame_mvs
+        if (s.enable_order_hint) {
+            s.enable_jnt_comp = try r.flag();
+            s.enable_ref_frame_mvs = try r.flag();
+        }
         if (try r.flag()) { // seq_choose_screen_content_tools
             s.seq_force_screen_content_tools = t.SELECT_SCREEN_CONTENT_TOOLS;
         } else s.seq_force_screen_content_tools = @intCast(try r.f(1));
@@ -288,10 +306,94 @@ pub const Frame = struct {
     lr: Restoration,
     tx_mode: u2,
     reduced_tx_set: bool,
-    /// The film grain is read, not applied (`ponytail:` in av1.zig).
+    /// The film grain, applied to a shown copy by grain.zig.
     apply_grain: bool,
     /// Where the tile group starts in an OBU_FRAME's payload (bytes).
     header_bytes: usize,
+
+    // #987: inter frames.
+    /// A frame shown again (`frame_to_show_map_idx`): nothing else is read.
+    show_existing_frame: bool = false,
+    frame_to_show_map_idx: u3 = 0,
+    frame_is_intra: bool = true,
+    current_frame_id: u32 = 0,
+    primary_ref_frame: u3 = t.PRIMARY_REF_NONE,
+    /// The slot each of LAST_FRAME..ALTREF_FRAME is read from.
+    ref_frame_idx: [t.REFS_PER_FRAME]u3 = @splat(0),
+    allow_high_precision_mv: bool = false,
+    interpolation_filter: u3 = t.EIGHTTAP,
+    is_motion_mode_switchable: bool = false,
+    use_ref_frame_mvs: bool = false,
+    /// Per reference frame (INTRA_FRAME..ALTREF_FRAME): its order hint and whether it's later than this one.
+    order_hints: [t.TOTAL_REFS_PER_FRAME]u32 = @splat(0),
+    ref_frame_sign_bias: [t.TOTAL_REFS_PER_FRAME]bool = @splat(false),
+    reference_select: bool = false,
+    skip_mode_present: bool = false,
+    skip_mode_frame: [2]u8 = .{ 0, 0 },
+    allow_warped_motion: bool = false,
+    gm_type: [t.TOTAL_REFS_PER_FRAME]u8 = @splat(t.IDENTITY),
+    gm_params: [t.TOTAL_REFS_PER_FRAME][6]i32 = @splat(identity_gm),
+    grain: Grain = .{},
+    /// Slots this header found stale (ref_order_hint or frame ids): no longer valid unless refreshed.
+    invalidated: u8 = 0,
+};
+
+/// A global motion model's identity parameters.
+pub const identity_gm: [6]i32 = .{ 0, 0, 1 << t.WARPEDMODEL_PREC_BITS, 0, 0, 1 << t.WARPEDMODEL_PREC_BITS };
+
+/// Film grain parameters (§5.9.30), applied by the output process.
+pub const Grain = struct {
+    apply: bool = false,
+    seed: u16 = 0,
+    update: bool = true,
+    num_y_points: u4 = 0,
+    point_y_value: [16]u8 = @splat(0),
+    point_y_scaling: [16]u8 = @splat(0),
+    chroma_scaling_from_luma: bool = false,
+    num_cb_points: u4 = 0,
+    point_cb_value: [16]u8 = @splat(0),
+    point_cb_scaling: [16]u8 = @splat(0),
+    num_cr_points: u4 = 0,
+    point_cr_value: [16]u8 = @splat(0),
+    point_cr_scaling: [16]u8 = @splat(0),
+    grain_scaling_minus_8: u2 = 0,
+    ar_coeff_lag: u2 = 0,
+    ar_coeffs_y_plus_128: [24]u8 = @splat(0),
+    ar_coeffs_cb_plus_128: [25]u8 = @splat(0),
+    ar_coeffs_cr_plus_128: [25]u8 = @splat(0),
+    ar_coeff_shift_minus_6: u2 = 0,
+    grain_scale_shift: u2 = 0,
+    cb_mult: u8 = 0,
+    cb_luma_mult: u8 = 0,
+    cb_offset: u9 = 0,
+    cr_mult: u8 = 0,
+    cr_luma_mult: u8 = 0,
+    cr_offset: u9 = 0,
+    overlap_flag: bool = false,
+    clip_to_restricted_range: bool = false,
+};
+
+/// #987: what the reference slots hold that a frame header reads (§7.20): their validity, ids, types, order hints,
+/// sizes, and the state a frame loads from its primary reference (global motion, loop filter deltas, segmentation,
+/// film grain). The decoder keeps it, the pictures beside it.
+pub const Refs = struct {
+    valid: [t.NUM_REF_FRAMES]bool = @splat(false),
+    frame_id: [t.NUM_REF_FRAMES]u32 = @splat(0),
+    frame_type: [t.NUM_REF_FRAMES]u2 = @splat(0),
+    order_hint: [t.NUM_REF_FRAMES]u32 = @splat(0),
+    upscaled_width: [t.NUM_REF_FRAMES]u32 = @splat(0),
+    frame_width: [t.NUM_REF_FRAMES]u32 = @splat(0),
+    frame_height: [t.NUM_REF_FRAMES]u32 = @splat(0),
+    render_width: [t.NUM_REF_FRAMES]u32 = @splat(0),
+    render_height: [t.NUM_REF_FRAMES]u32 = @splat(0),
+    gm_params: [t.NUM_REF_FRAMES][t.TOTAL_REFS_PER_FRAME][6]i32 = @splat(@splat(identity_gm)),
+    lf_ref_deltas: [t.NUM_REF_FRAMES][t.TOTAL_REFS_PER_FRAME]i32 = @splat(.{ 1, 0, 0, 0, -1, 0, -1, -1 }),
+    lf_mode_deltas: [t.NUM_REF_FRAMES][2]i32 = @splat(.{ 0, 0 }),
+    seg_enabled: [t.NUM_REF_FRAMES][t.MAX_SEGMENTS][t.SEG_LVL_MAX]bool = @splat(@splat(@splat(false))),
+    seg_data: [t.NUM_REF_FRAMES][t.MAX_SEGMENTS][t.SEG_LVL_MAX]i32 = @splat(@splat(@splat(0))),
+    grain: [t.NUM_REF_FRAMES]Grain = @splat(.{}),
+
+    pub const empty: Refs = .{};
 };
 
 pub const Tiles = struct {
@@ -326,6 +428,7 @@ pub const Segmentation = struct {
     feature_data: [t.MAX_SEGMENTS][t.SEG_LVL_MAX]i32,
     seg_id_pre_skip: bool,
     last_active_seg_id: u3,
+    update_data: bool = false,
 };
 
 pub const LoopFilter = struct {
@@ -352,12 +455,23 @@ pub const Restoration = struct {
     unit_size: [3]u32,
 };
 
-/// The uncompressed header of a frame (§5.9.2), read from `data` (an
-/// OBU_FRAME_HEADER's or OBU_FRAME's payload). `max_pixels` bounds the
-/// frame's coded and upscaled size before anything is made of it.
+/// The uncompressed header of a key or intra-only frame alone (§5.9.2): a still image's, no references.
 pub fn frameHeader(s: *const Sequence, data: []const u8, temporal_id: u3, spatial_id: u2) Error!Frame {
+    return frameHeaderWith(s, data, temporal_id, spatial_id, &Refs.empty);
+}
+
+/// The uncompressed header of any frame (§5.9.2), read from `data` (an OBU_FRAME_HEADER's or OBU_FRAME's
+/// payload) against what the reference slots hold. A frame naming a slot that holds nothing valid is
+/// `Malformed` (#987: skipped, as a stream joined mid-way).
+pub fn frameHeaderWith(s: *const Sequence, data: []const u8, temporal_id: u3, spatial_id: u2, refs: *const Refs) Error!Frame {
     var r: bits.Reader = .init(data);
     var h: Frame = undefined;
+    h.show_existing_frame = false;
+    h.frame_to_show_map_idx = 0;
+    h.invalidated = 0;
+    h.current_frame_id = 0;
+    var valid = refs.valid;
+    var ref_hint = refs.order_hint;
     const id_len: u6 = if (s.frame_id_numbers_present) @intCast(@as(u32, s.additional_frame_id_length) + s.delta_frame_id_length) else 0;
     if (s.reduced_still_picture_header) {
         h.frame_type = t.KEY_FRAME;
@@ -365,22 +479,58 @@ pub fn frameHeader(s: *const Sequence, data: []const u8, temporal_id: u3, spatia
         h.showable_frame = false;
         h.error_resilient_mode = true;
     } else {
-        if (try r.flag()) return error.Unsupported; // show_existing_frame
+        if (try r.flag()) {
+            h.show_existing_frame = true;
+            h.frame_to_show_map_idx = @intCast(try r.f(3));
+            if (s.decoder_model_info_present and !s.equal_picture_interval) _ = try r.f(s.frame_presentation_time_length);
+            h.refresh_frame_flags = 0;
+            if (s.frame_id_numbers_present) _ = try r.f(id_len);
+            if (!valid[h.frame_to_show_map_idx]) return error.Malformed;
+            h.frame_type = refs.frame_type[h.frame_to_show_map_idx];
+            if (h.frame_type == t.KEY_FRAME) h.refresh_frame_flags = 0xff;
+            h.grain = refs.grain[h.frame_to_show_map_idx];
+            h.show_frame = true;
+            h.header_bytes = r.bytePos();
+            return h;
+        }
         h.frame_type = @intCast(try r.f(2));
-        if (h.frame_type != t.KEY_FRAME and h.frame_type != t.INTRA_ONLY_FRAME) return error.Unsupported;
         h.show_frame = try r.flag();
         if (h.show_frame and s.decoder_model_info_present and !s.equal_picture_interval) _ = try r.f(s.frame_presentation_time_length);
         h.showable_frame = if (h.show_frame) h.frame_type != t.KEY_FRAME else try r.flag();
-        h.error_resilient_mode = if (h.frame_type == t.KEY_FRAME and h.show_frame) true else try r.flag();
+        h.error_resilient_mode = if (h.frame_type == t.SWITCH_FRAME or (h.frame_type == t.KEY_FRAME and h.show_frame)) true else try r.flag();
+    }
+    h.frame_is_intra = h.frame_type == t.KEY_FRAME or h.frame_type == t.INTRA_ONLY_FRAME;
+    if (h.frame_type == t.KEY_FRAME and h.show_frame) {
+        valid = @splat(false);
+        ref_hint = @splat(0);
     }
     h.disable_cdf_update = try r.flag();
     h.allow_screen_content_tools = if (s.seq_force_screen_content_tools == t.SELECT_SCREEN_CONTENT_TOOLS) try r.flag() else s.seq_force_screen_content_tools == 1;
-    if (h.allow_screen_content_tools and s.seq_force_integer_mv == t.SELECT_INTEGER_MV) _ = try r.f(1);
-    h.force_integer_mv = true; // FrameIsIntra
-    if (s.frame_id_numbers_present) _ = try r.f(id_len);
-    h.frame_size_override = if (s.reduced_still_picture_header) false else try r.flag();
+    h.force_integer_mv = false;
+    if (h.allow_screen_content_tools) {
+        h.force_integer_mv = if (s.seq_force_integer_mv == t.SELECT_INTEGER_MV) try r.flag() else s.seq_force_integer_mv == 1;
+    }
+    if (h.frame_is_intra) h.force_integer_mv = true;
+    if (s.frame_id_numbers_present) {
+        h.current_frame_id = try r.f(id_len);
+        // mark_ref_frames
+        const diff_len: u6 = s.delta_frame_id_length;
+        const cur = h.current_frame_id;
+        for (0..t.NUM_REF_FRAMES) |i| {
+            const id = refs.frame_id[i];
+            const stale = if (cur > (@as(u32, 1) << @intCast(diff_len)))
+                id > cur or id < cur - (@as(u32, 1) << @intCast(diff_len))
+            else
+                id > cur and id < (@as(u32, 1) << @intCast(id_len)) + cur - (@as(u32, 1) << @intCast(diff_len));
+            if (stale and valid[i]) {
+                valid[i] = false;
+                h.invalidated |= @as(u8, 1) << @intCast(i);
+            }
+        }
+    }
+    h.frame_size_override = if (h.frame_type == t.SWITCH_FRAME) true else if (s.reduced_still_picture_header) false else try r.flag();
     h.order_hint = try r.f(s.order_hint_bits);
-    // primary_ref_frame: PRIMARY_REF_NONE for intra frames.
+    h.primary_ref_frame = if (h.frame_is_intra or h.error_resilient_mode) t.PRIMARY_REF_NONE else @intCast(try r.f(3));
     if (s.decoder_model_info_present) {
         if (try r.flag()) { // buffer_removal_time_present_flag
             for (0..s.op_count) |op| if (s.op_model[op]) {
@@ -391,27 +541,103 @@ pub fn frameHeader(s: *const Sequence, data: []const u8, temporal_id: u3, spatia
             };
         }
     }
+    h.allow_high_precision_mv = false;
+    h.use_ref_frame_mvs = false;
     h.allow_intrabc = false;
     const all_frames: u8 = 0xff;
-    h.refresh_frame_flags = if (h.frame_type == t.KEY_FRAME and h.show_frame) all_frames else @intCast(try r.f(8));
+    h.refresh_frame_flags = if (h.frame_type == t.SWITCH_FRAME or (h.frame_type == t.KEY_FRAME and h.show_frame)) all_frames else @intCast(try r.f(8));
     if (h.frame_type == t.INTRA_ONLY_FRAME and h.refresh_frame_flags == all_frames) return error.Malformed;
-    if (h.refresh_frame_flags != all_frames and h.error_resilient_mode and s.enable_order_hint) {
-        for (0..t.NUM_REF_FRAMES) |_| _ = try r.f(s.order_hint_bits);
+    if (!h.frame_is_intra or h.refresh_frame_flags != all_frames) {
+        if (h.error_resilient_mode and s.enable_order_hint) {
+            for (0..t.NUM_REF_FRAMES) |i| {
+                const hint = try r.f(s.order_hint_bits);
+                if (hint != ref_hint[i] and valid[i]) {
+                    valid[i] = false;
+                    h.invalidated |= @as(u8, 1) << @intCast(i);
+                }
+            }
+        }
     }
-    try frameSize(&r, s, &h);
-    // render_size
-    if (try r.flag()) {
-        h.render_width = try r.f(16) + 1;
-        h.render_height = try r.f(16) + 1;
+    h.ref_frame_idx = @splat(0);
+    h.interpolation_filter = t.EIGHTTAP;
+    h.is_motion_mode_switchable = false;
+    h.order_hints = @splat(0);
+    h.ref_frame_sign_bias = @splat(false);
+    if (h.frame_is_intra) {
+        try frameSize(&r, s, &h);
+        try renderSize(&r, &h);
+        if (h.allow_screen_content_tools and h.upscaled_width == h.frame_width) h.allow_intrabc = try r.flag();
     } else {
-        h.render_width = h.upscaled_width;
-        h.render_height = h.frame_height;
+        var short = false;
+        if (s.enable_order_hint) {
+            short = try r.flag();
+            if (short) {
+                const last: u3 = @intCast(try r.f(3));
+                const gold: u3 = @intCast(try r.f(3));
+                setFrameRefs(s, &h, &ref_hint, last, gold);
+            }
+        }
+        for (0..t.REFS_PER_FRAME) |i| {
+            if (!short) h.ref_frame_idx[i] = @intCast(try r.f(3));
+            if (s.frame_id_numbers_present) _ = try r.f(s.delta_frame_id_length);
+        }
+        // #987: a reference that holds nothing: the frame is skipped.
+        for (h.ref_frame_idx) |i| if (!valid[i]) return error.Malformed;
+        if (h.frame_size_override and !h.error_resilient_mode) {
+            var found = false;
+            for (0..t.REFS_PER_FRAME) |i| {
+                if (try r.flag()) {
+                    const idx = h.ref_frame_idx[i];
+                    h.upscaled_width = refs.upscaled_width[idx];
+                    h.frame_width = h.upscaled_width;
+                    h.frame_height = refs.frame_height[idx];
+                    h.render_width = refs.render_width[idx];
+                    h.render_height = refs.render_height[idx];
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
+                if (h.frame_width == 0 or h.frame_height == 0 or h.frame_width > s.max_frame_width or h.frame_height > s.max_frame_height) return error.Malformed;
+                try superres(&r, s, &h);
+            } else {
+                try frameSize(&r, s, &h);
+                try renderSize(&r, &h);
+            }
+        } else {
+            try frameSize(&r, s, &h);
+            try renderSize(&r, &h);
+        }
+        h.allow_high_precision_mv = if (h.force_integer_mv) false else try r.flag();
+        h.interpolation_filter = if (try r.flag()) t.SWITCHABLE else @intCast(try r.f(2));
+        h.is_motion_mode_switchable = try r.flag();
+        h.use_ref_frame_mvs = if (h.error_resilient_mode or !s.enable_ref_frame_mvs) false else try r.flag();
+        for (0..t.REFS_PER_FRAME) |i| {
+            const rf = t.LAST_FRAME + i;
+            const hint = ref_hint[h.ref_frame_idx[i]];
+            h.order_hints[rf] = hint;
+            h.ref_frame_sign_bias[rf] = s.enable_order_hint and relDist(s, hint, h.order_hint) > 0;
+        }
     }
-    if (h.allow_screen_content_tools and h.upscaled_width == h.frame_width) h.allow_intrabc = try r.flag();
     h.disable_frame_end_update_cdf = if (s.reduced_still_picture_header or h.disable_cdf_update) true else try r.flag();
+    // load_previous: what the primary reference left.
+    var prev_gm: [t.TOTAL_REFS_PER_FRAME][6]i32 = @splat(identity_gm);
+    if (h.primary_ref_frame != t.PRIMARY_REF_NONE) {
+        const prev = h.ref_frame_idx[h.primary_ref_frame];
+        prev_gm = refs.gm_params[prev];
+        h.lf.ref_deltas = refs.lf_ref_deltas[prev];
+        h.lf.mode_deltas = refs.lf_mode_deltas[prev];
+        h.seg.feature_enabled = refs.seg_enabled[prev];
+        h.seg.feature_data = refs.seg_data[prev];
+    } else {
+        h.lf.ref_deltas = .{ 1, 0, 0, 0, -1, 0, -1, -1 };
+        h.lf.mode_deltas = .{ 0, 0 };
+        h.seg.feature_enabled = @splat(@splat(false));
+        h.seg.feature_data = @splat(@splat(0));
+    }
     try tileInfo(&r, s, &h);
     try quantization(&r, s, &h.quant);
-    try segmentation(&r, &h.seg);
+    try segmentation(&r, &h.seg, h.primary_ref_frame);
     h.delta_q_res = 0;
     h.delta_q_present = false;
     if (h.quant.base_q_idx > 0) h.delta_q_present = try r.flag();
@@ -448,15 +674,237 @@ pub fn frameHeader(s: *const Sequence, data: []const u8, temporal_id: u3, spatia
     try restoration(&r, s, &h);
     // read_tx_mode
     h.tx_mode = if (h.coded_lossless) t.ONLY_4X4 else if (try r.flag()) t.TX_MODE_SELECT else t.TX_MODE_LARGEST;
-    // frame_reference_mode, skip_mode_params: nothing for intra frames;
-    // allow_warped_motion 0.
+    h.reference_select = if (h.frame_is_intra) false else try r.flag();
+    try skipModeParams(&r, s, &h, &ref_hint);
+    h.allow_warped_motion = if (h.frame_is_intra or h.error_resilient_mode or !s.enable_warped_motion) false else try r.flag();
     h.reduced_tx_set = try r.flag();
-    // global_motion_params: nothing for intra frames.
+    try globalMotion(&r, &h, &prev_gm);
     h.apply_grain = false;
-    if (s.film_grain_params_present and (h.show_frame or h.showable_frame)) try filmGrain(&r, s, &h);
+    h.grain = .{};
+    if (s.film_grain_params_present and (h.show_frame or h.showable_frame)) try filmGrain(&r, s, &h, refs, &valid);
     try r.alignByte();
     h.header_bytes = r.bytePos();
     return h;
+}
+
+/// get_relative_dist (§5.9.3).
+pub fn relDist(s: *const Sequence, a: u32, b: u32) i32 {
+    if (!s.enable_order_hint) return 0;
+    const bits_: u5 = s.order_hint_bits;
+    const diff: i64 = @as(i64, a) - @as(i64, b);
+    const m: i64 = @as(i64, 1) << (bits_ - 1);
+    return @intCast((diff & (m - 1)) - (diff & m));
+}
+
+/// set_frame_refs (§7.8).
+fn setFrameRefs(s: *const Sequence, h: *Frame, ref_hint: *const [t.NUM_REF_FRAMES]u32, last: u3, gold: u3) void {
+    var idx: [t.REFS_PER_FRAME]i8 = @splat(-1);
+    idx[t.LAST_FRAME - t.LAST_FRAME] = last;
+    idx[t.GOLDEN_FRAME - t.LAST_FRAME] = gold;
+    var used: [t.NUM_REF_FRAMES]bool = @splat(false);
+    used[last] = true;
+    used[gold] = true;
+    const cur: i32 = @as(i32, 1) << (s.order_hint_bits - 1);
+    var shifted: [t.NUM_REF_FRAMES]i32 = undefined;
+    for (0..t.NUM_REF_FRAMES) |i| shifted[i] = cur + relDist(s, ref_hint[i], h.order_hint);
+    const F = struct {
+        fn latestBackward(sh: []const i32, u: []const bool, c: i32) i8 {
+            var ref: i8 = -1;
+            var best: i32 = 0;
+            for (0..t.NUM_REF_FRAMES) |i| if (!u[i] and sh[i] >= c and (ref < 0 or sh[i] >= best)) {
+                ref = @intCast(i);
+                best = sh[i];
+            };
+            return ref;
+        }
+        fn earliestBackward(sh: []const i32, u: []const bool, c: i32) i8 {
+            var ref: i8 = -1;
+            var best: i32 = 0;
+            for (0..t.NUM_REF_FRAMES) |i| if (!u[i] and sh[i] >= c and (ref < 0 or sh[i] < best)) {
+                ref = @intCast(i);
+                best = sh[i];
+            };
+            return ref;
+        }
+        fn latestForward(sh: []const i32, u: []const bool, c: i32) i8 {
+            var ref: i8 = -1;
+            var best: i32 = 0;
+            for (0..t.NUM_REF_FRAMES) |i| if (!u[i] and sh[i] < c and (ref < 0 or sh[i] >= best)) {
+                ref = @intCast(i);
+                best = sh[i];
+            };
+            return ref;
+        }
+    };
+    var ref = F.latestBackward(&shifted, &used, cur);
+    if (ref >= 0) {
+        idx[t.ALTREF_FRAME - t.LAST_FRAME] = ref;
+        used[@intCast(ref)] = true;
+    }
+    ref = F.earliestBackward(&shifted, &used, cur);
+    if (ref >= 0) {
+        idx[t.BWDREF_FRAME - t.LAST_FRAME] = ref;
+        used[@intCast(ref)] = true;
+    }
+    ref = F.earliestBackward(&shifted, &used, cur);
+    if (ref >= 0) {
+        idx[t.ALTREF2_FRAME - t.LAST_FRAME] = ref;
+        used[@intCast(ref)] = true;
+    }
+    for (0..t.REFS_PER_FRAME - 2) |i| {
+        const rf: usize = t.Ref_Frame_List[i];
+        if (idx[rf - t.LAST_FRAME] < 0) {
+            ref = F.latestForward(&shifted, &used, cur);
+            if (ref >= 0) {
+                idx[rf - t.LAST_FRAME] = ref;
+                used[@intCast(ref)] = true;
+            }
+        }
+    }
+    var earliest: u3 = 0;
+    for (1..t.NUM_REF_FRAMES) |i| if (shifted[i] < shifted[earliest]) {
+        earliest = @intCast(i);
+    };
+    for (0..t.REFS_PER_FRAME) |i| h.ref_frame_idx[i] = if (idx[i] < 0) earliest else @intCast(idx[i]);
+}
+
+fn renderSize(r: *bits.Reader, h: *Frame) Error!void {
+    if (try r.flag()) {
+        h.render_width = try r.f(16) + 1;
+        h.render_height = try r.f(16) + 1;
+    } else {
+        h.render_width = h.upscaled_width;
+        h.render_height = h.frame_height;
+    }
+}
+
+/// skip_mode_params (§5.9.22).
+fn skipModeParams(r: *bits.Reader, s: *const Sequence, h: *Frame, ref_hint: *const [t.NUM_REF_FRAMES]u32) Error!void {
+    h.skip_mode_present = false;
+    h.skip_mode_frame = .{ 0, 0 };
+    if (h.frame_is_intra or !h.reference_select or !s.enable_order_hint) return;
+    var fwd: i32 = -1;
+    var bwd: i32 = -1;
+    var fwd_hint: u32 = 0;
+    var bwd_hint: u32 = 0;
+    for (0..t.REFS_PER_FRAME) |i| {
+        const hint = ref_hint[h.ref_frame_idx[i]];
+        if (relDist(s, hint, h.order_hint) < 0) {
+            if (fwd < 0 or relDist(s, hint, fwd_hint) > 0) {
+                fwd = @intCast(i);
+                fwd_hint = hint;
+            }
+        } else if (relDist(s, hint, h.order_hint) > 0) {
+            if (bwd < 0 or relDist(s, hint, bwd_hint) < 0) {
+                bwd = @intCast(i);
+                bwd_hint = hint;
+            }
+        }
+    }
+    var allowed = false;
+    if (fwd < 0) {
+        allowed = false;
+    } else if (bwd >= 0) {
+        allowed = true;
+        h.skip_mode_frame = .{ @intCast(t.LAST_FRAME + @min(fwd, bwd)), @intCast(t.LAST_FRAME + @max(fwd, bwd)) };
+    } else {
+        var second: i32 = -1;
+        var second_hint: u32 = 0;
+        for (0..t.REFS_PER_FRAME) |i| {
+            const hint = ref_hint[h.ref_frame_idx[i]];
+            if (relDist(s, hint, fwd_hint) < 0) {
+                if (second < 0 or relDist(s, hint, second_hint) > 0) {
+                    second = @intCast(i);
+                    second_hint = hint;
+                }
+            }
+        }
+        if (second >= 0) {
+            allowed = true;
+            h.skip_mode_frame = .{ @intCast(t.LAST_FRAME + @min(fwd, second)), @intCast(t.LAST_FRAME + @max(fwd, second)) };
+        }
+    }
+    if (allowed) h.skip_mode_present = try r.flag();
+}
+
+/// global_motion_params (§5.9.24).
+fn globalMotion(r: *bits.Reader, h: *Frame, prev: *const [t.TOTAL_REFS_PER_FRAME][6]i32) Error!void {
+    h.gm_type = @splat(t.IDENTITY);
+    h.gm_params = @splat(identity_gm);
+    if (h.frame_is_intra) return;
+    for (t.LAST_FRAME..t.ALTREF_FRAME + 1) |ref| {
+        var ty: u8 = t.IDENTITY;
+        if (try r.flag()) {
+            ty = if (try r.flag()) t.ROTZOOM else if (try r.flag()) t.TRANSLATION else t.AFFINE;
+        }
+        h.gm_type[ref] = ty;
+        if (ty >= t.ROTZOOM) {
+            h.gm_params[ref][2] = try globalParam(r, h, prev, ty, ref, 2);
+            h.gm_params[ref][3] = try globalParam(r, h, prev, ty, ref, 3);
+            if (ty == t.AFFINE) {
+                h.gm_params[ref][4] = try globalParam(r, h, prev, ty, ref, 4);
+                h.gm_params[ref][5] = try globalParam(r, h, prev, ty, ref, 5);
+            } else {
+                h.gm_params[ref][4] = -h.gm_params[ref][3];
+                h.gm_params[ref][5] = h.gm_params[ref][2];
+            }
+        }
+        if (ty >= t.TRANSLATION) {
+            h.gm_params[ref][0] = try globalParam(r, h, prev, ty, ref, 0);
+            h.gm_params[ref][1] = try globalParam(r, h, prev, ty, ref, 1);
+        }
+    }
+}
+
+fn globalParam(r: *bits.Reader, h: *const Frame, prev: *const [t.TOTAL_REFS_PER_FRAME][6]i32, ty: u8, ref: usize, idx: usize) Error!i32 {
+    var abs_bits: u5 = t.GM_ABS_ALPHA_BITS;
+    var prec_bits: u5 = t.GM_ALPHA_PREC_BITS;
+    if (idx < 2) {
+        if (ty == t.TRANSLATION) {
+            const hp: u5 = @intFromBool(!h.allow_high_precision_mv);
+            abs_bits = t.GM_ABS_TRANS_ONLY_BITS - hp;
+            prec_bits = t.GM_TRANS_ONLY_PREC_BITS - hp;
+        } else {
+            abs_bits = t.GM_ABS_TRANS_BITS;
+            prec_bits = t.GM_TRANS_PREC_BITS;
+        }
+    }
+    const prec_diff: u5 = t.WARPEDMODEL_PREC_BITS - prec_bits;
+    const round: i32 = if (idx % 3 == 2) 1 << t.WARPEDMODEL_PREC_BITS else 0;
+    const sub: i32 = if (idx % 3 == 2) @as(i32, 1) << prec_bits else 0;
+    const mx: i32 = @as(i32, 1) << abs_bits;
+    const ref_v = (prev[ref][idx] >> prec_diff) - sub;
+    return ((try signedSubexpWithRef(r, -mx, mx + 1, ref_v)) << prec_diff) + round;
+}
+
+fn signedSubexpWithRef(r: *bits.Reader, low: i32, high: i32, ref: i32) Error!i32 {
+    const mx = high - low;
+    const rr = ref - low;
+    const v = try subexp(r, @intCast(mx));
+    const x = if ((rr << 1) <= mx) inverseRecenter(rr, v) else mx - 1 - inverseRecenter(mx - 1 - rr, v);
+    return x + low;
+}
+
+fn subexp(r: *bits.Reader, num: u32) Error!i32 {
+    var i: u5 = 0;
+    var mk: u32 = 0;
+    const k: u5 = 3;
+    while (true) {
+        const b2: u5 = if (i > 0) k + i - 1 else k;
+        const a = @as(u32, 1) << b2;
+        if (num <= mk + 3 * a) return @intCast(try r.ns(num - mk) + mk);
+        if (try r.flag()) {
+            i += 1;
+            mk += a;
+            if (i > 20) return error.Malformed;
+        } else return @intCast(try r.f(b2) + mk);
+    }
+}
+
+fn inverseRecenter(r: i32, v: i32) i32 {
+    if (v > 2 * r) return v;
+    if (v & 1 == 1) return r - ((v + 1) >> 1);
+    return r + (v >> 1);
 }
 
 fn frameSize(r: *bits.Reader, s: *const Sequence, h: *Frame) Error!void {
@@ -468,7 +916,11 @@ fn frameSize(r: *bits.Reader, s: *const Sequence, h: *Frame) Error!void {
         h.frame_width = s.max_frame_width;
         h.frame_height = s.max_frame_height;
     }
-    // superres_params
+    try superres(r, s, h);
+}
+
+/// superres_params and compute_image_size (§5.9.8, §5.9.9).
+fn superres(r: *bits.Reader, s: *const Sequence, h: *Frame) Error!void {
     h.use_superres = if (s.enable_superres) try r.flag() else false;
     h.superres_denom = if (h.use_superres) try r.f(t.SUPERRES_DENOM_BITS) + t.SUPERRES_DENOM_MIN else t.SUPERRES_NUM;
     h.upscaled_width = h.frame_width;
@@ -599,14 +1051,21 @@ fn quantization(r: *bits.Reader, s: *const Sequence, q: *Quant) Error!void {
     }
 }
 
-fn segmentation(r: *bits.Reader, g: *Segmentation) Error!void {
+/// segmentation_params (§5.9.14): with a primary reference the features it left stand unless updated.
+fn segmentation(r: *bits.Reader, g: *Segmentation, primary_ref_frame: u3) Error!void {
     g.enabled = try r.flag();
-    g.feature_enabled = @splat(@splat(false));
-    g.feature_data = @splat(@splat(0));
     g.update_map = g.enabled;
     g.temporal_update = false;
-    if (g.enabled) {
-        // primary_ref_frame is none: update map and data.
+    g.update_data = g.enabled;
+    if (!g.enabled) {
+        g.feature_enabled = @splat(@splat(false));
+        g.feature_data = @splat(@splat(0));
+    } else if (primary_ref_frame != t.PRIMARY_REF_NONE) {
+        g.update_map = try r.flag();
+        if (g.update_map) g.temporal_update = try r.flag();
+        g.update_data = try r.flag();
+    }
+    if (g.enabled and g.update_data) {
         for (0..t.MAX_SEGMENTS) |i| for (0..t.SEG_LVL_MAX) |j| {
             const on = try r.flag();
             g.feature_enabled[i][j] = on;
@@ -647,9 +1106,12 @@ fn loopFilter(r: *bits.Reader, s: *const Sequence, h: *Frame) Error!void {
     lf.level = @splat(0);
     lf.sharpness = 0;
     lf.delta_enabled = false;
-    lf.ref_deltas = .{ 1, 0, 0, 0, -1, 0, -1, -1 };
-    lf.mode_deltas = .{ 0, 0 };
-    if (h.coded_lossless or h.allow_intrabc) return;
+    // The deltas a primary reference left (load_previous) stand unless updated.
+    if (h.coded_lossless or h.allow_intrabc) {
+        lf.ref_deltas = .{ 1, 0, 0, 0, -1, 0, -1, -1 };
+        lf.mode_deltas = .{ 0, 0 };
+        return;
+    }
     lf.level[0] = @intCast(try r.f(6));
     lf.level[1] = @intCast(try r.f(6));
     if (s.color.num_planes > 1 and (lf.level[0] != 0 or lf.level[1] != 0)) {
@@ -716,42 +1178,85 @@ fn restoration(r: *bits.Reader, s: *const Sequence, h: *Frame) Error!void {
     lr.unit_size[2] = lr.unit_size[0] >> uv;
 }
 
-fn filmGrain(r: *bits.Reader, s: *const Sequence, h: *Frame) Error!void {
-    h.apply_grain = try r.flag();
-    if (!h.apply_grain) return;
-    _ = try r.f(16); // grain_seed; update_grain is 1 for intra frames
-    const y_points = try r.f(4);
-    if (y_points > 14) return error.Malformed;
-    for (0..y_points) |_| _ = try r.f(16);
-    const from_luma = if (s.color.mono_chrome) false else try r.flag();
-    var cb_points: u32 = 0;
-    var cr_points: u32 = 0;
-    if (!(s.color.mono_chrome or from_luma or (s.color.subsampling_x == 1 and s.color.subsampling_y == 1 and y_points == 0))) {
-        cb_points = try r.f(4);
-        if (cb_points > 10) return error.Malformed;
-        for (0..cb_points) |_| _ = try r.f(16);
-        cr_points = try r.f(4);
-        if (cr_points > 10) return error.Malformed;
-        for (0..cr_points) |_| _ = try r.f(16);
+/// film_grain_params (§5.9.30): read in full, or loaded from a reference's (all but the seed).
+fn filmGrain(r: *bits.Reader, s: *const Sequence, h: *Frame, refs: *const Refs, valid: *const [t.NUM_REF_FRAMES]bool) Error!void {
+    var g: Grain = .{};
+    g.apply = try r.flag();
+    h.apply_grain = g.apply;
+    if (!g.apply) {
+        h.grain = .{};
+        return;
     }
-    _ = try r.f(2); // grain_scaling_minus_8
-    const lag = try r.f(2);
-    const pos_luma = 2 * lag * (lag + 1);
+    g.seed = @intCast(try r.f(16));
+    g.update = if (h.frame_type == t.INTER_FRAME) try r.flag() else true;
+    if (!g.update) {
+        const idx: u3 = @intCast(try r.f(3));
+        // It must be one of this frame's references.
+        var ok = false;
+        for (h.ref_frame_idx) |x| if (x == idx) {
+            ok = true;
+        };
+        if (!ok or !valid[idx]) return error.Malformed;
+        const seed = g.seed;
+        g = refs.grain[idx];
+        g.seed = seed;
+        g.apply = true;
+        h.grain = g;
+        return;
+    }
+    g.num_y_points = @intCast(try r.f(4));
+    if (g.num_y_points > 14) return error.Malformed;
+    for (0..g.num_y_points) |i| {
+        g.point_y_value[i] = @intCast(try r.f(8));
+        g.point_y_scaling[i] = @intCast(try r.f(8));
+        if (i > 0 and g.point_y_value[i] <= g.point_y_value[i - 1]) return error.Malformed;
+    }
+    g.chroma_scaling_from_luma = if (s.color.mono_chrome) false else try r.flag();
+    if (!(s.color.mono_chrome or g.chroma_scaling_from_luma or (s.color.subsampling_x == 1 and s.color.subsampling_y == 1 and g.num_y_points == 0))) {
+        g.num_cb_points = @intCast(try r.f(4));
+        if (g.num_cb_points > 10) return error.Malformed;
+        for (0..g.num_cb_points) |i| {
+            g.point_cb_value[i] = @intCast(try r.f(8));
+            g.point_cb_scaling[i] = @intCast(try r.f(8));
+            if (i > 0 and g.point_cb_value[i] <= g.point_cb_value[i - 1]) return error.Malformed;
+        }
+        g.num_cr_points = @intCast(try r.f(4));
+        if (g.num_cr_points > 10) return error.Malformed;
+        for (0..g.num_cr_points) |i| {
+            g.point_cr_value[i] = @intCast(try r.f(8));
+            g.point_cr_scaling[i] = @intCast(try r.f(8));
+            if (i > 0 and g.point_cr_value[i] <= g.point_cr_value[i - 1]) return error.Malformed;
+        }
+    }
+    g.grain_scaling_minus_8 = @intCast(try r.f(2));
+    g.ar_coeff_lag = @intCast(try r.f(2));
+    const pos_luma: usize = 2 * @as(usize, g.ar_coeff_lag) * (@as(usize, g.ar_coeff_lag) + 1);
     var pos_chroma = pos_luma;
-    if (y_points > 0) {
+    if (g.num_y_points > 0) {
         pos_chroma += 1;
-        for (0..pos_luma) |_| _ = try r.f(8);
+        for (0..pos_luma) |i| g.ar_coeffs_y_plus_128[i] = @intCast(try r.f(8));
     }
-    if (from_luma or cb_points > 0) for (0..pos_chroma) |_| {
-        _ = try r.f(8);
+    if (g.chroma_scaling_from_luma or g.num_cb_points > 0) for (0..pos_chroma) |i| {
+        g.ar_coeffs_cb_plus_128[i] = @intCast(try r.f(8));
     };
-    if (from_luma or cr_points > 0) for (0..pos_chroma) |_| {
-        _ = try r.f(8);
+    if (g.chroma_scaling_from_luma or g.num_cr_points > 0) for (0..pos_chroma) |i| {
+        g.ar_coeffs_cr_plus_128[i] = @intCast(try r.f(8));
     };
-    _ = try r.f(4); // ar_coeff_shift_minus_6, grain_scale_shift
-    if (cb_points > 0) _ = try r.f(25);
-    if (cr_points > 0) _ = try r.f(25);
-    _ = try r.f(2); // overlap_flag, clip_to_restricted_range
+    g.ar_coeff_shift_minus_6 = @intCast(try r.f(2));
+    g.grain_scale_shift = @intCast(try r.f(2));
+    if (g.num_cb_points > 0) {
+        g.cb_mult = @intCast(try r.f(8));
+        g.cb_luma_mult = @intCast(try r.f(8));
+        g.cb_offset = @intCast(try r.f(9));
+    }
+    if (g.num_cr_points > 0) {
+        g.cr_mult = @intCast(try r.f(8));
+        g.cr_luma_mult = @intCast(try r.f(8));
+        g.cr_offset = @intCast(try r.f(9));
+    }
+    g.overlap_flag = try r.flag();
+    g.clip_to_restricted_range = try r.flag();
+    h.grain = g;
 }
 
 test "OBUs with size fields are walked one at a time; a size past the end is Truncated" {

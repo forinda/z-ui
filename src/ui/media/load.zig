@@ -26,6 +26,8 @@ const ico = @import("ico.zig");
 const icns = @import("icns.zig");
 const heif = @import("heif.zig");
 const xps = @import("xps/xps.zig");
+const djvu = @import("djvu/djvu.zig");
+const ps = @import("ps/ps.zig");
 const qoi = @import("qoi.zig");
 const wav = @import("wav.zig");
 const opus_file = @import("opus/file.zig");
@@ -91,6 +93,13 @@ pub const Kind = enum {
     avif,
     /// #979: XPS and OpenXPS documents, paged as a PDF's (`document`).
     xps,
+    /// #980: DjVu documents, a page or a bundle, paged as a PDF's (`document`).
+    djvu,
+    /// #978: EPS: its preview (a DOS EPS's TIFF, an EPSI's) an `image`, else
+    /// its program run onto a page (`document`).
+    eps,
+    /// #978: PostScript: its first page (`document`).
+    postscript,
     /// #974: JPEG XL, a bare codestream or in its container.
     jxl,
     /// #815: a WAV sound (`sound`): what `zui.audio` plays.
@@ -141,6 +150,9 @@ pub const Kind = enum {
             .heif => "HEIF",
             .avif => "AVIF",
             .xps => "XPS",
+            .djvu => "DjVu",
+            .eps => "EPS",
+            .postscript => "PostScript",
             .jxl => "JPEG XL",
             .wav => "WAV",
             .ogg => "Ogg",
@@ -167,7 +179,8 @@ pub const mimes = [_][]const u8{
     "image/x-xbm",             "image/apng",               "image/tiff",                "image/vnd.radiance",             "image/x-hdr",
     "image/vnd-ms.dds",        "image/x-dds",              "image/vnd.adobe.photoshop", "image/x-photoshop",              "image/x-exr",
     "image/icns",              "image/x-icns",             "image/heif",                "application/vnd.ms-xpsdocument", "application/oxps",
-    "image/avif",              "image/jxl",
+    "image/avif",              "image/jxl",                "image/heic",                "image/vnd.djvu",                 "image/x-djvu",
+    "application/postscript",  "image/x-eps",              "application/eps",           "image/eps",                      "application/x-eps",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
@@ -182,6 +195,8 @@ pub const globs = [_][]const u8{
     "*.tif",  "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic",  "*.HDR",  "*.PIC",  "*.dds",  "*.DDS",
     "*.psd",  "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR",  "*.icns", "*.ICNS", "*.heif", "*.hif",
     "*.HEIF", "*.HIF",  "*.xps",  "*.oxps", "*.XPS",  "*.OXPS", "*.avif", "*.AVIF", "*.jxl",  "*.JXL",
+    "*.heic", "*.HEIC", "*.djvu", "*.djv",  "*.DJVU", "*.DJV",  "*.ps",   "*.eps",  "*.epsf", "*.epsi",
+    "*.PS",   "*.EPS",  "*.EPSF", "*.EPSI",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -321,6 +336,11 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (heif.isAvif(bytes)) return .avif;
     if (heif.isHeif(bytes)) return .heif;
     if (xps.isXps(bytes)) return .xps;
+    if (djvu.isDjvu(bytes)) return .djvu;
+    if (ps.sniff(bytes)) |k| return switch (k) {
+        .eps => .eps,
+        .postscript => .postscript,
+    };
     // After HEIF: its brands are an ISOBMFF file's too.
     if (mp4.sniff(bytes)) |f| return switch (f) {
         .mp4 => .mp4,
@@ -408,6 +428,9 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
         .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
         .xps => .{ .document = try openXps(gpa, bytes, opts) },
+        .djvu => .{ .document = try openDjvu(gpa, bytes, opts) },
+        .eps => try loadEps(gpa, bytes, opts),
+        .postscript => .{ .document = try openPs(gpa, bytes, opts) },
         .jpeg2000 => .{ .image = try jpeg2000.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_bytes = jpeg2000Bytes(opts.max_pixels) }) },
         .qoi => .{ .image = try qoi.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .pnm => .{ .image = try pnm.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
@@ -492,6 +515,70 @@ fn openXps(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.D
     };
     if (!opts.borrow) doc.owned = kept;
     return doc;
+}
+
+/// An EPS's preview first (a DOS header's TIFF, an EPSI's), else its program.
+fn loadEps(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Media.Value {
+    const p = ps.parts(bytes) catch return error.Malformed;
+    if (p.tiff) |t| if (tiff.decode(gpa, t, .{ .max_pixels = opts.max_pixels })) |img| return .{ .image = img } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    };
+    if (ps.epsiPreview(gpa, p.program, opts.max_pixels)) |img| {
+        if (img) |i| return .{ .image = i };
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+    return .{ .document = try openPs(gpa, bytes, opts) };
+}
+
+fn openPs(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.Document {
+    const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
+    errdefer if (!opts.borrow) gpa.free(kept);
+    var doc = pdf.Document.openPs(gpa, kept, .{ .limits = .{ .image = .{ .max_pixels = opts.max_pixels } } }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Malformed,
+    };
+    if (!opts.borrow) doc.owned = kept;
+    return doc;
+}
+
+fn openDjvu(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.Document {
+    const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
+    errdefer if (!opts.borrow) gpa.free(kept);
+    var doc = pdf.Document.openDjvu(gpa, kept, .{ .limits = .{ .image = .{ .max_pixels = opts.max_pixels } } }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLarge => error.TooLarge,
+        error.Unsupported => error.Unsupported,
+        else => error.Malformed,
+    };
+    if (!opts.borrow) doc.owned = kept;
+    return doc;
+}
+
+test "load (#980): a DjVu page or bundle a document, its pages a PDF's; sniffed by its FORM, not its name" {
+    const gpa = testing.allocator;
+    const file = @embedFile("testdata/djvu/bundle.djvu");
+    try testing.expectEqual(Kind.djvu, sniff(file).?);
+    try testing.expectEqual(Kind.djvu, sniff(@embedFile("testdata/djvu/photo.djvu")).?);
+    try testing.expectEqualStrings("DjVu", Kind.djvu.name());
+    var m = try load(gpa, file, .{});
+    defer m.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), m.value.document.pageCount());
+    var page = try m.value.document.page(gpa, 1);
+    defer page.deinit();
+    try testing.expect(page.items.len == 1 and page.items[0] == .image);
+    // A FORM:DJVI alone (a shared dictionary) is no document; an indirect bundle is unsupported.
+    try testing.expect(sniff("AT&TFORM\x00\x00\x00\x0cDJVIDjbz\x00\x00\x00\x00") != .djvu);
+    const ind = try gpa.dupe(u8, file);
+    defer gpa.free(ind);
+    ind[std.mem.indexOf(u8, ind, "DIRM").? + 8] &= 0x7f;
+    try testing.expectError(error.Unsupported, load(gpa, ind, .{}));
+    // Past the caller's pixel cap: a page asked for is TooLarge.
+    var small = try load(gpa, file, .{ .max_pixels = 96 * 64 - 1 });
+    defer small.deinit(gpa);
+    try testing.expectError(error.TooLarge, small.value.document.page(gpa, 1));
 }
 
 test "load (#979): an XPS package a document, its pages a PDF's; a plain ZIP not one" {
@@ -863,10 +950,16 @@ fn contains(list: []const []const u8, item: []const u8) bool {
 
 /// A container's sound: its Opus, else (#1095) its FLAC, else (#991) its Vorbis, else (#992) its AAC.
 fn containerSound(gpa: std.mem.Allocator, bytes: []const u8) !wav.Pcm {
-    return opus_file.decode(gpa, bytes, .{}) catch |e| switch (e) {
-        error.Unsupported => flac.decodeContainer(gpa, bytes, .{}) catch |f| switch (f) {
-            error.Unsupported => vorbis_file.decode(gpa, bytes, .{}) catch |v| switch (v) {
-                error.Unsupported => aac.decode(gpa, bytes, .{}),
+    return soundIn(gpa, bytes, false);
+}
+
+/// #993: the first audio track zui decodes of an Ogg, WebM, Matroska or MP4 file (Opus, FLAC, Vorbis, then AAC),
+/// decoded whole; `with_video` reads one beside a video too. `Unsupported` when none decodes.
+pub fn soundIn(gpa: std.mem.Allocator, bytes: []const u8, with_video: bool) !wav.Pcm {
+    return opus_file.decode(gpa, bytes, .{ .with_video = with_video }) catch |e| switch (e) {
+        error.Unsupported => flac.decodeContainer(gpa, bytes, .{ .with_video = with_video }) catch |f| switch (f) {
+            error.Unsupported => vorbis_file.decode(gpa, bytes, .{ .with_video = with_video }) catch |v| switch (v) {
+                error.Unsupported => aac.decode(gpa, bytes, .{ .with_video = with_video }),
                 else => v,
             },
             else => f,
@@ -961,10 +1054,40 @@ test "#984: WebM and Matroska known by their DocType; #985: a WebM's VP8 loaded 
     try testing.expectEqual(Media.Size{ .w = 64, .h = 48 }, m.size());
 }
 
-test "#983: MP4 and QuickTime known by their brands, HEIF's left to HEIF; H.264 not decoded yet" {
+test "#983: MP4 and QuickTime known by their brands, HEIF's left to HEIF" {
     try testing.expectEqual(Kind.mp4, sniff(@embedFile("testdata/mp4/h264_aac.mp4")).?);
     try testing.expectEqual(Kind.mp4, sniff(@embedFile("testdata/mp4/frag.mp4")).?);
     try testing.expectEqual(Kind.quicktime, sniff(@embedFile("testdata/mp4/rot.mov")).?);
     try testing.expectEqual(Kind.avif, sniff(@embedFile("testdata/heif/basic.avif")).?);
-    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/mp4/av1.mp4"), .{}));
+    // #988: H.264 plays.
+    {
+        var h = try load(testing.allocator, @embedFile("testdata/mp4/h264_aac.mp4"), .{});
+        defer h.deinit(testing.allocator);
+        try testing.expect(h.value == .video);
+    }
+    // #987: AV1 plays.
+    var m = try load(testing.allocator, @embedFile("testdata/mp4/av1.mp4"), .{});
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(Media.Size{ .w = 64, .h = 48 }, m.size());
+}
+
+test "load (#978): an EPS's preview an image (a DOS header's TIFF, an EPSI's), else its page; PostScript a document" {
+    const gpa = testing.allocator;
+    var dos = try load(gpa, @embedFile("testdata/ps/dos.eps"), .{});
+    defer dos.deinit(gpa);
+    try testing.expectEqual(Kind.eps, dos.kind);
+    try testing.expectEqual(@as(u32, 100), dos.value.image.width); // 200 pt at 36 dpi
+    var epsi = try load(gpa, @embedFile("testdata/ps/shapes.epsi"), .{});
+    defer epsi.deinit(gpa);
+    try testing.expectEqual(@as(u32, 200), epsi.value.image.width);
+    var plain = try load(gpa, @embedFile("testdata/ps/shapes.eps"), .{});
+    defer plain.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), plain.value.document.pageCount());
+    var doc = try load(gpa, "%!PS-Adobe-3.0\n%%BoundingBox: 0 0 10 10\n0 0 10 10 rectfill showpage\n", .{});
+    defer doc.deinit(gpa);
+    try testing.expectEqual(Kind.postscript, doc.kind);
+    try testing.expectEqualStrings("PostScript", Kind.postscript.name());
+    var page = try doc.value.document.page(gpa, 0);
+    defer page.deinit();
+    try testing.expectEqual(@as(usize, 1), page.items.len);
 }

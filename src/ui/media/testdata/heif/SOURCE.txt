@@ -27,3 +27,13 @@ straight RGBA:
 - grid_av1: a 2 x 2 grid of four 32 x 24 AV1 tiles, each a quarter of one picture, the reference
   ffmpeg's decode of each tile placed by make_avif.py.
 Matched within 2 a channel: the chroma filters' rounding. The pictures are ffmpeg's test patterns.
+
+HEIC (#977), made by make_heic.sh (sh make_heic.sh in this folder; it runs python3 -I make_heic.py):
+HEVC stills encoded by ffmpeg 8.0.1's libx265 (all intra: x265's Main Intra profile), each put in an
+hvc1 item by make_heic.py (hvcC: the stream's VPS, SPS and PPS; the item: its other NAL units with
+4-byte lengths), each <name>.rgba ffmpeg's reading of the stream (its HEVC decoder, then swscale
+with bilinear chroma, accurate rounding, full chroma interpolation), straight RGBA; ffmpeg's own
+HEIF reader gives the same bytes from the .heic files:
+- basic_hevc: 80 x 56, 4:2:0, 8 bits. odd_hevc: 70 x 46 (a conformance window). hbd10_hevc: 72 x 40,
+  10 bits.
+Matched within 2 a channel. The pictures are ffmpeg's test patterns.
