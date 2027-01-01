@@ -42,6 +42,10 @@ pub const max_bisect_steps = 64;
 pub const max_tags = 256;
 /// Streams of a chain whose start is kept for `seekIn` (those past it seek only while played).
 pub const max_links = 4096;
+/// Serials whose last granule in the file's tail is kept (`linkFrames`).
+pub const max_tail = 64;
+/// Streams of a chain begun in a row with no audio before it's taken as ended (a hostile file of empty ones).
+pub const max_empty_links = 64;
 
 /// A stream's `OpusTags` (RFC 7845 §5.2): its vendor and `NAME=value` comments.
 pub const Tags = struct {
@@ -78,8 +82,10 @@ const Link = struct {
     skip: i64 = 0,
     /// Its BOS page's offset: where its pages begin.
     bos: u64 = 0,
-    /// Its length in frames, from the file's last page of its serial (null: not in the file's tail, or no length).
+    /// Its length in frames, once worked out (`linkFrames`): from the file's last page of its serial (null: not
+    /// in the file's tail, or no length).
     frames: ?u64 = null,
+    frames_known: bool = false,
     /// The sequence number of its last page read: a gap is a page lost.
     seq: ?u32 = null,
 };
@@ -129,6 +135,11 @@ pub const Stream = struct {
     position: u64 = 0,
     /// Each stream's BOS offset by its `chain` index, as they were begun (at most `max_links`).
     links: std.ArrayList(u64) = .empty,
+    /// The last granule of each serial in the file's tail, read once at `open`.
+    tail: [max_tail]struct { serial: u32, granule: i64 } = undefined,
+    tail_len: usize = 0,
+    /// Streams begun in a row with no audio handed out.
+    empty_links: u32 = 0,
     /// The first stream's length in frames, from the file's last page of its serial; null unknown.
     frames: ?u64 = null,
     ended: bool = false,
@@ -153,7 +164,8 @@ pub const Stream = struct {
         _ = first;
         errdefer s.link.streams.deinit(gpa);
         s.channels = s.link.head.channels;
-        s.frames = s.link.frames;
+        try s.scanTail();
+        s.frames = try s.linkFrames();
         // Its tags, so the app has them before it plays.
         try s.readHeaders();
         return s;
@@ -204,7 +216,8 @@ pub const Stream = struct {
                 // The next stream of a chain: begun at a read of its own, so `chain` and `tags` are what was read.
                 if (n > 0) break;
                 s.at_eos = false;
-                if ((try s.beginLink(s.next)) == null) {
+                s.empty_links += 1;
+                if (s.empty_links > max_empty_links or (try s.beginLink(s.next)) == null) {
                     s.ended = true;
                     break;
                 }
@@ -239,7 +252,7 @@ pub const Stream = struct {
             l.start = fa.start;
         };
         const first_page = l.first_page orelse return; // no audio page: nothing to seek to
-        const t: i64 = @intCast(@min(frame, if (l.frames) |f| f else std.math.maxInt(i32)));
+        const t: i64 = @intCast(@min(frame, if (try s.linkFrames()) |f| f else std.math.maxInt(i32)));
         const want = l.start +| l.head.pre_skip +| t;
         const target = want -| preroll;
         // The last page of the stream ending at or before `target`: its offset and granule.
@@ -354,6 +367,7 @@ pub const Stream = struct {
         };
         s.pcm_at = 0;
         s.pcm_len = n;
+        if (n > 0) s.empty_links = 0;
     }
 
     /// The stream's next packet (its bytes valid until the next call); null at its end.
@@ -498,10 +512,7 @@ pub const Stream = struct {
                 else => error.Malformed,
             };
             errdefer streams.deinit(s.gpa);
-            var nl: Link = .{ .serial = p.serial, .head = head, .streams = streams, .skip = head.pre_skip, .bos = p.offset };
-            const at = s.next;
-            nl.frames = try s.lengthOf(&nl);
-            s.next = at;
+            const nl: Link = .{ .serial = p.serial, .head = head, .streams = streams, .skip = head.pre_skip, .bos = p.offset };
             try s.links.ensureUnusedCapacity(s.gpa, 1);
             // Nothing fails past here.
             if (s.channels != 0) {
@@ -627,22 +638,49 @@ pub const Stream = struct {
         return .{ .offset = offset, .len = len, .flags = p.flags, .granule = p.granule, .serial = p.serial, .seq = p.seq, .lacing = segs, .body = 27 + segs, .at = 27 + segs };
     }
 
-    /// The stream begun's length in frames, from the last page of its serial in the file's tail (the page buffer
-    /// used; `next` kept).
-    fn lengthOf(s: *Stream, l: *const Link) Error!?u64 {
-        const total = s.src.len() orelse return null;
-        var at: u64 = @max(l.bos, total -| max_resync);
-        var last: ?i64 = null;
+    /// The stream being played's length in frames, worked out once: its serial's last granule in the file's tail
+    /// less its start (the page buffer used then; `next` kept). Null: unknown.
+    pub fn linkFrames(s: *Stream) Error!?u64 {
+        const l = &s.link;
+        if (l.frames_known) return l.frames;
         const saved = s.next;
         defer s.next = saved;
-        while (try s.pageFrom(at, total, l.serial)) |h| {
-            last = h.granule;
-            at = h.offset + h.len;
+        const g = for (s.tail[0..s.tail_len]) |t| {
+            if (t.serial == l.serial) break t.granule;
+        } else null;
+        l.frames = if (g) |last| blk: {
+            const start = if (l.first_page != null) l.start else if (try s.firstAudio(l)) |fa| fa.start else 0;
+            const n = last -| start -| l.head.pre_skip;
+            break :blk if (n <= 0) 0 else @intCast(n);
+        } else null;
+        l.frames_known = true;
+        return l.frames;
+    }
+
+    /// Each serial's last granule in the file's last `max_resync` bytes, at most `max_tail` serials.
+    fn scanTail(s: *Stream) Error!void {
+        const total = s.src.len() orelse return;
+        const saved = s.next;
+        defer s.next = saved;
+        var at = total -| max_resync;
+        while (at < total) {
+            const o = try s.find(at, total) orelse break;
+            const h = try s.readPage(o) orelse {
+                at = o + 1;
+                continue;
+            };
+            at = o + h.len;
+            if (h.granule < 0) continue;
+            for (s.tail[0..s.tail_len]) |*t| {
+                if (t.serial == h.serial) {
+                    t.granule = h.granule;
+                    break;
+                }
+            } else if (s.tail_len < max_tail) {
+                s.tail[s.tail_len] = .{ .serial = h.serial, .granule = h.granule };
+                s.tail_len += 1;
+            }
         }
-        const g = last orelse return null;
-        const start = if (try s.firstAudio(l)) |fa| fa.start else 0;
-        const n = g -| start -| l.head.pre_skip;
-        return if (n <= 0) 0 else @intCast(n);
     }
 };
 
@@ -929,7 +967,7 @@ test "#1120 review: a read stops where a chain's next stream begins; each seeks 
     try testing.expectEqual(@as(usize, 72000), first);
     // The second stream: 1 s, its own length, not the first's 1.5 s.
     try testing.expectEqual(@as(u32, 1), s.chain);
-    try testing.expectEqual(@as(?u64, 48000), s.link.frames);
+    try testing.expectEqual(@as(?u64, 48000), try s.linkFrames());
     try testing.expectEqualStrings("Second", s.tags.get("TITLE") orelse "");
     try s.seek(1 << 30);
     try testing.expectEqual(@as(u64, 48000), s.position);
@@ -1012,6 +1050,27 @@ test "#1120 review: a first audio packet carried across pages counts in the stre
     defer gpa.free(got);
     try testing.expectEqual(whole.samples.len, got.len);
     try testing.expectEqual(@as(i64, 0), s.link.start);
+}
+
+test "#1120 review: a chain of streams with no audio ends after max_empty_links, its work bounded" {
+    const gpa = testing.allocator;
+    var pages = try testPages(mono, gpa);
+    defer pages.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // The first stream whole, then empty ones: a BOS and its tags ending it, each a serial of its own.
+    try out.appendSlice(gpa, mono);
+    for (0..max_empty_links * 3) |i| {
+        const serial: u32 = @intCast(0x1000 + i);
+        try testPage(&out, gpa, serial, 0, 2, 0, &.{@intCast(pages.items[0].body.len)}, pages.items[0].body);
+        try testPage(&out, gpa, serial, 1, 4, 0, &.{@intCast(pages.items[1].body.len)}, pages.items[1].body);
+    }
+    const s = try Stream.open(gpa, .{ .memory = out.items });
+    defer s.close();
+    const got = try readAll(s, gpa);
+    defer gpa.free(got);
+    try testing.expect(s.ended);
+    try testing.expect(s.chain <= max_empty_links + 1);
 }
 
 test "#1100: a packet past max_packet (tags with a huge picture) is dropped, never held whole" {

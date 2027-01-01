@@ -93,6 +93,7 @@ pub fn sniff(bytes: []const u8) bool {
 }
 
 /// A page as `pageAt` reads it (#1100: the streamed reader's too).
+/// `lacing` and `body` are slices of the bytes given to `pageAt`: valid while those are, unchanged.
 pub const Page = struct {
     flags: u8,
     granule: i64,

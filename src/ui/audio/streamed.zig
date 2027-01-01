@@ -83,7 +83,7 @@ pub const Streamed = struct {
         errdefer gpa.destroy(s);
         const frames = @max(@as(usize, 960), @as(usize, opts.ring_ms) * rate / 1000);
         s.* = .{ .gpa = gpa, .audio = a, .stream = stream, .ring = try gpa.alloc(f32, frames * channels) };
-        s.marks[0] = .{ .at = 0, .chain = stream.chain, .base = stream.position, .frames = stream.link.frames };
+        s.marks[0] = .{ .at = 0, .chain = stream.chain, .base = stream.position, .frames = stream.linkFrames() catch null };
         return s;
     }
 
@@ -200,6 +200,11 @@ pub const Streamed = struct {
         return s.audible().chain;
     }
 
+    /// How often `update` should run, in ms: a quarter of the ring, so it's refilled before it runs dry.
+    pub fn refillMs(s: *const Streamed) u32 {
+        return @intCast(@max(1, s.ring.len / channels * 1000 / rate / 4));
+    }
+
     /// Whether it played to its end (its voice gone).
     pub fn ended(s: *Streamed) bool {
         const v = s.voice orelse return false;
@@ -261,7 +266,7 @@ pub const Streamed = struct {
             if (asked != null) {
                 // Where the seek landed (held to the song's length).
                 s.hold();
-                if (s.gen == gen) s.marks[0] = .{ .at = 0, .chain = s.stream.chain, .base = s.stream.position, .frames = s.stream.link.frames };
+                if (s.gen == gen) s.marks[0] = .{ .at = 0, .chain = s.stream.chain, .base = s.stream.position, .frames = s.stream.linkFrames() catch null };
                 s.release();
             }
             if (asked == null and (done or room < 960)) return;
@@ -286,7 +291,7 @@ pub const Streamed = struct {
                 // The next song of a chain: a read holds one song's frames.
                 _ = s.audible();
                 if (s.mark_len == max_marks) s.mark_len -= 1;
-                s.marks[s.mark_len] = .{ .at = s.written, .chain = s.stream.chain, .base = s.stream.position -| n, .frames = s.stream.link.frames };
+                s.marks[s.mark_len] = .{ .at = s.written, .chain = s.stream.chain, .base = s.stream.position -| n, .frames = s.stream.linkFrames() catch null };
                 s.mark_len += 1;
             }
             const frames = s.ring.len / channels;
@@ -434,6 +439,7 @@ test "#1120 review: a seek past the end is held to the length; the volume's set 
     for (out) |v| try testing.expectEqual(@as(f32, 0), v);
     s.seek(30);
     try testing.expectApproxEqAbs(@as(f64, 12), s.position(), 1e-9);
+    try testing.expectEqual(@as(u32, 500), s.refillMs());
 }
 
 test "#1120 review: a chain's songs heard in turn, each its own position, length and seeks" {

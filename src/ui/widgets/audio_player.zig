@@ -257,7 +257,8 @@ pub fn audioPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     });
     defer f.endNode();
     // The time moves while it plays: a frame each quarter second.
-    if (view.playing) f.redrawIn(250);
+    // A streamed one refilled by `follow` a frame: asked often enough that a short ring never runs dry.
+    if (view.playing) f.redrawIn(if (view.streamed) |st| @min(250, st.refillMs()) else 250);
 
     const s = f.scale;
     const t = f.theme;
