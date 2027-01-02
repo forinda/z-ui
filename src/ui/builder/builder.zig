@@ -42,6 +42,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const comp_contract = @import("component.zig");
 const Ui_ = @import("../core/Ui.zig");
 const Frame = Ui_.Frame;
 const layout = @import("../core/layout.zig");
@@ -82,6 +83,9 @@ pub const LoadError = file.LoadError;
 pub const shallow = file.shallow;
 /// A screen file read again when it changes (#725): `live.zig`.
 pub const Live = @import("live.zig").Live;
+/// #1133: the component contract `Ui(App).component` checks (`Component`), and `hear`.
+pub const component = @import("component.zig");
+pub const Component = component.Component;
 
 /// Spacing: a theme step (`Theme.Spacing`) or logical pixels.
 pub const Space = union(enum) {
@@ -146,6 +150,7 @@ pub const Kind = enum {
     dialog,
     tabs,
     custom,
+    component,
     // #862: simple controls.
     radio_group,
     toggle_button,
@@ -426,6 +431,7 @@ pub fn Props(comptime k: Kind) type {
         .dialog => Merge(&.{ Common, Container, w.DialogOptions }),
         .tabs => Merge(&.{ Common, w.TabsOptions }),
         .custom => Common,
+        .component => Common,
         .radio_group => Merge(&.{ Common, RadioGroup }),
         .toggle_button => Merge(&.{ Common, w.ToggleOptions, Checked, Badged }),
         .toggle_group => Merge(&.{ Common, w.SegmentedOptions }),
@@ -614,6 +620,8 @@ pub fn Ui(comptime App: type) type {
             msgs: [2]?Msg = .{ null, null },
             kids: std.ArrayList(*Any) = .empty,
             custom: ?Custom = null,
+            /// A component's (#1133): its state and how it's built.
+            comp: ?Comp = null,
             dead: bool = false,
             /// Set by `render`.
             node: layout.Node = .none,
@@ -627,6 +635,11 @@ pub fn Ui(comptime App: type) type {
         const Custom = struct {
             ctx: *const anyopaque,
             draw: *const fn (*const anyopaque, *Frame, Rect) anyerror!void,
+        };
+
+        const Comp = struct {
+            ctx: *anyopaque,
+            build: *const fn (*anyopaque, *Self, Rect, u64) anyerror!void,
         };
 
         /// A node of any kind: what components return and `mount` takes.
@@ -1857,6 +1870,63 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// #1133: mounts `c`, a component (`component.zig`: a struct with
+        /// `name`, `Msg`, `Event`, `update` and `view`), growing unless
+        /// sized: its `view` built in its rect, its widgets' ids under
+        /// this node's, its messages to its own `update`, and the events
+        /// that returns to `App.update` as `App.Msg`'s `tag` (checked at
+        /// compile time). Its state is `c.*`, the app's field: two
+        /// components of one type are two fields, kept apart.
+        pub fn component(ui: *Self, c: anytype, comptime tag: @EnumLiteral()) Of(.component) {
+            const P = @typeInfo(@TypeOf(c));
+            if (P != .pointer or P.pointer.size != .one or P.pointer.attrs.@"const") @compileError("builder: component takes a pointer to the component's state: ui.component(&app.field, ." ++ @tagName(tag) ++ ")");
+            const C = P.pointer.child;
+            const K = comp_contract.Component(C, Ui);
+            comptime comp_contract.check(App, C, tag);
+            if (C.Event != void and !sends) @compileError("builder: " ++ @typeName(App) ++ " hears " ++ @typeName(C) ++ "'s events: declare App.Msg and App.update");
+            const n = Of(.component).make(ui);
+            if (n.any.dead) return n;
+            n.any.text = K.name;
+            n.any.comp = .{
+                .ctx = @ptrCast(c),
+                .build = struct {
+                    fn build(ctx: *anyopaque, parent: *Self, r: Rect, path: u64) anyerror!void {
+                        const state: *C = @ptrCast(@alignCast(ctx));
+                        const f = parent.f;
+                        var sub: Ui(C) = .{ .f = f, .app = state };
+                        const top = C.view(state, &sub);
+                        if (sub.failed) |e| return e;
+                        if (top.any.dead) return;
+                        try f.beginNode(.{ .role = .group, .label = K.name, .bounds = r });
+                        defer f.endNode();
+                        try sub.collect(top.any, false);
+                        var l: layout.Layout = .init(f.arena);
+                        l.direction = f.direction;
+                        const room_node = try l.node(.none, .{ .dir = .column, .cross_align = .stretch, .width = .fixed(r.w), .height = .fixed(r.h) });
+                        try sub.place(&l, top.any, room_node, childPath(path, null, .component, 0), .{});
+                        l.solve(r);
+                        if (sub.failed) |e| return e;
+                        try sub.build(&l, top.any);
+                        for (sub.dialogs.items) |d| try sub.buildDialog(d);
+                        if (sub.failed) |e| return e;
+                        // Its messages to its own update, in the order of the
+                        // events behind them; its events on to the parent's at
+                        // the same place.
+                        std.sort.insertion(Ui(C).Sent, sub.sent.items, {}, struct {
+                            fn lt(_: void, x: Ui(C).Sent, y: Ui(C).Sent) bool {
+                                return x.at < y.at;
+                            }
+                        }.lt);
+                        for (sub.sent.items) |m| {
+                            const ev = try K.update(state, m.msg);
+                            if (comptime C.Event != void and sends) if (ev) |e| try parent.sent.append(f.arena, .{ .at = m.at, .msg = comp_contract.hear(App, C, tag, e) });
+                        }
+                    }
+                }.build,
+            };
+            return n;
+        }
+
         /// `format` with `args` in the frame's arena.
         pub fn fmt(ui: *Self, comptime format: []const u8, args: anytype) []const u8 {
             return std.fmt.allocPrint(ui.f.arena, format, args) catch {
@@ -1996,6 +2066,10 @@ pub fn Ui(comptime App: type) type {
                         // ponytail: a field's fit width is fixed; size it with `width`.
                         .text_field => st.content = try w.fixedContent(f, @round(200 * s), ch),
                         .custom => {},
+                        .component => {
+                            if (p.width.kind == .fit) st.width = .grow;
+                            if (p.height.kind == .fit) st.height = .grow;
+                        },
                         .radio_group => {
                             var wide: f32 = 0;
                             var sum: f32 = 0;
@@ -2245,7 +2319,7 @@ pub fn Ui(comptime App: type) type {
             if (builtin.mode == .debug and (r.w < 1 or r.h < 1)) switch (a.kind) {
                 // #1141: a widget its parent left no room: drawn nowhere,
                 // taking no click, with nothing said of why.
-                .row, .column, .grid, .dialog, .separator, .custom => {},
+                .row, .column, .grid, .dialog, .separator, .custom, .component => {},
                 .label => if (a.text.len > 0) f.devWarn(a.path, "builder: a label (\"{s}\") is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.text, r.w, r.h }),
                 else => f.devWarn(a.path, "builder: a {t} is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.kind, r.w, r.h }),
             };
@@ -2324,6 +2398,7 @@ pub fn Ui(comptime App: type) type {
                             defer f.endNode();
                             try ui.build(l, page);
                         },
+                        .component => if (a.comp) |c| try c.build(c.ctx, ui, r, a.path),
                         .custom => if (a.custom) |c| {
                             // Its widgets' ids under its own: one draw function, many nodes.
                             try f.pushId(f.id(@src(), a.path));
@@ -5612,4 +5687,83 @@ test "#1141: a builder widget its parent leaves no room is warned of in Debug, o
         try f.end();
     }
     try testing.expectEqual(1, t.ui.dev_warnings);
+}
+
+const semantics = @import("../core/semantics.zig");
+
+/// #1133: a component of its own state, messages and events.
+const Counter1133 = struct {
+    count: u32 = 0,
+    pub const name = "Counter";
+    pub const Msg = enum { add, reset };
+    pub const Event = union(enum) { reached: u32 };
+    pub fn update(self: *Counter1133, msg: Counter1133.Msg) ?Counter1133.Event {
+        switch (msg) {
+            .add => {
+                self.count += 1;
+                if (self.count == 2) return .{ .reached = 2 };
+            },
+            .reset => self.count = 0,
+        }
+        return null;
+    }
+    pub fn view(self: *const Counter1133, ui: *Ui(Counter1133)) Ui(Counter1133).Node {
+        return ui.column().mount(.{
+            ui.label(ui.fmt("{d}", .{self.count})),
+            ui.button("Add").on(.click, .add),
+        }).node();
+    }
+};
+
+const Host1133 = struct {
+    left: Counter1133 = .{},
+    right: Counter1133 = .{},
+    heard: std.ArrayList(u32) = .empty,
+    pub const Msg = union(enum) { left: Counter1133.Event, right: Counter1133.Event };
+    pub fn update(app: *Host1133, msg: Msg) !void {
+        switch (msg) {
+            .left => |e| try app.heard.append(testing.allocator, e.reached),
+            .right => |e| try app.heard.append(testing.allocator, e.reached + 100),
+        }
+    }
+    fn screen(app: *const Host1133, ui: *Ui(Host1133)) void {
+        const a: *Host1133 = @constCast(app);
+        _ = ui.root().mount(.{ui.row().set(.width, .grow).set(.height, .grow).mount(.{
+            ui.component(&a.left, .left),
+            ui.component(&a.right, .right),
+        })});
+    }
+};
+
+fn buttonsNamed(f: *Frame, label: []const u8, out: []semantics.Node) usize {
+    var n: usize = 0;
+    for (f.semantics.nodes.items) |x| if (x.role == .button and std.mem.eql(u8, x.label, label) and n < out.len) {
+        out[n] = x;
+        n += 1;
+    };
+    return n;
+}
+
+test "#1133: components keep their own state and ids; their messages go to their own update, their events to the parent's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Host1133 = .{};
+    defer app.heard.deinit(testing.allocator);
+    var f = try t.frame(400, 200, 1);
+    try render(&f, &app, Host1133.screen);
+    var adds: [2]semantics.Node = undefined;
+    try testing.expectEqual(2, buttonsNamed(&f, "Add", &adds));
+    try testing.expect(adds[0].id != adds[1].id); // two instances, two ids
+    try testing.expect(nodeOf(&f, .group, "Counter") != null); // named for screen readers
+    // The right one clicked twice: its count only, its event heard as .right.
+    for (0..2) |_| {
+        const c = center(adds[1].bounds);
+        t_ui.click(&t.ui, c[0], c[1]);
+        f = try t.frame(400, 200, 1);
+        try render(&f, &app, Host1133.screen);
+    }
+    try testing.expectEqual(0, app.left.count);
+    try testing.expectEqual(2, app.right.count);
+    try testing.expectEqualSlices(u32, &.{102}, app.heard.items);
 }

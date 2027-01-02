@@ -191,6 +191,11 @@ pub fn build(b: *std.Build) void {
         .{ "index_on_dock", "builder: a dock sends no index" },
         .{ "dock_layout_mount", "builder: a dock_layout has no children" },
         .{ "strip_actions_on_layout", "builder: a dock_layout has no strip actions" },
+        .{ "component_no_view", "is not a component: it has no view. Add pub fn view(self: *const compile_errors.NoView" },
+        .{ "component_near_miss", ".Update: did you mean update? A component's names are case-sensitive" },
+        .{ "component_bad_update", ".update's parameter 2 is u8, not " },
+        .{ "component_unheard", "compile_errors.Host.Msg has no .pane to hear " },
+        .{ "component_not_pointer", "builder: component takes a pointer to the component's state: ui.component(&app.field, .pane)" },
     }) |c| {
         if (test_filters.len > 0) break; // a filtered run is about some tests
         const opts = b.addOptions();
@@ -766,4 +771,4 @@ const khmer_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansK
 /// test/myanmar's files `text/myanmar.zig`'s tests read (#824).
 const myanmar_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansMyanmar-Regular.ttf" };
 
-const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase", "custom", "focus" };
+const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase", "custom", "focus", "notes" };
