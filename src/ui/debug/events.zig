@@ -191,6 +191,7 @@ fn input(w: *std.Io.Writer, e: Event) std.Io.Writer.Error!void {
             try num(w, "dx", s.x);
             try num(w, "dy", s.y);
             try field(w, "source", @tagName(s.source));
+            try mods(w, s.mods);
         },
         .touch => |t| {
             try w.print(",\"id\":{d}", .{t.id});

@@ -59,6 +59,9 @@ pub const usage =
     \\  profile start, profile stop <out.json> [--budget ms]
     \\  perf [--budget ms]            why the last frames are slow
     \\  inspect <on|off|x,y> [-w id]  pick mode; what's at a point: node, style, state
+    \\  record [-w id]                its input from now on, as JSON lines (> session.jsonl)
+    \\  replay <file>                 a recorded session's input sent again
+    \\  tap and scroll wait for their target (in view, enabled, still, on top): --timeout ms
     \\                                a Chrome trace (Perfetto); past the budget exits 1
     \\  action [-w id] <name>         fires one of its actions
     \\  get <name>, set <name> <value>  its values
@@ -120,11 +123,14 @@ const Opts = struct {
     mods: ?[]const []const u8 = null,
     /// `--budget ms`: `profile stop` exits 1 when a frame took longer.
     budget: ?f64 = null,
+    /// `--timeout ms` (#1147): how long `tap` and `scroll` wait for their
+    /// target; 0 looks once.
+    timeout_ms: ?i64 = null,
     help: bool = false,
     pos: []const []const u8 = &.{},
 };
 
-const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, profile, perf, inspect, action, get, set, methods, call };
+const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, profile, perf, inspect, record, replay, action, get, set, methods, call };
 
 fn Cli(comptime Fwd: type) type {
     return struct {
@@ -149,11 +155,12 @@ fn Cli(comptime Fwd: type) type {
             const cmd = std.meta.stringToEnum(Command, c.o.pos[0]) orelse return c.usageError("unknown command {s}", .{c.o.pos[0]});
             const rest = c.o.pos[1..];
             const want: [2]usize = switch (cmd) {
-                .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events, .frames, .perf, .methods => .{ 0, 0 },
+                .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events, .frames, .perf, .record, .methods => .{ 0, 0 },
                 .call => .{ 1, 2 },
                 .counts => .{ 0, 1 },
                 .overlay => .{ 1, 1 },
                 .inspect => .{ 1, 1 },
+                .replay => .{ 1, 1 },
                 .profile => .{ 1, 2 },
                 .shot, .tap, .key, .action, .get => .{ 1, 1 },
                 .scroll => .{ 2, 3 },
@@ -204,7 +211,8 @@ fn Cli(comptime Fwd: type) type {
                     try c.json(.{ .x = point(rest[0]).?[0], .y = point(rest[0]).?[1], .window = c.o.window }), showPretty),
                 .perf => c.show("perf", if (c.o.budget) |b| try c.json(.{ .budget_ms = b }) else "{}", showPretty),
                 .profile => if (rest.len == 1) c.quiet("profile", "{\"action\":\"start\"}") else c.profileStop(rest[1]),
-                .logs, .events, .frames => c.follow(cmd),
+                .logs, .events, .frames, .record => c.follow(cmd),
+                .replay => c.replay(rest[0]),
             };
         }
 
@@ -232,7 +240,7 @@ fn Cli(comptime Fwd: type) type {
                     c.o.help = true;
                     continue;
                 }
-                const valued = [_][]const u8{ "-a", "-w", "-l", "-s", "-m", "--kinds", "--budget" };
+                const valued = [_][]const u8{ "-a", "-w", "-l", "-s", "-m", "--kinds", "--budget", "--timeout" };
                 for (valued) |v| {
                     if (std.mem.eql(u8, a, v)) break;
                 } else {
@@ -245,6 +253,15 @@ fn Cli(comptime Fwd: type) type {
                 }
                 i += 1;
                 const v = args[i];
+                if (std.mem.eql(u8, a, "--timeout")) {
+                    const ms = std.fmt.parseInt(i64, v, 10) catch -1;
+                    if (ms < 0 or ms > 600_000) {
+                        _ = try c.usageError("--timeout: ms from 0 to 600000, not {s}", .{v});
+                        return false;
+                    }
+                    c.o.timeout_ms = ms;
+                    continue;
+                }
                 if (std.mem.eql(u8, a, "--budget")) {
                     const ms = finite(v) orelse 0;
                     if (!(ms >= 1 and ms <= 10_000)) {
@@ -515,6 +532,37 @@ fn Cli(comptime Fwd: type) type {
             return if (c.o.budget != null and over > 0) 1 else 0;
         }
 
+        /// #1147: `replay <file>`: a `record`ed session's input sent
+        /// again as the debug server's requests in order (a release a
+        /// click where it was, a wheel where the pointer last was, a key
+        /// press, text), a frame's wait after each. Lines that aren't
+        /// recorded input are passed over.
+        fn replay(c: *C, file: []const u8) Error!u8 {
+            if (!@hasDecl(@TypeOf(c.fwd.*), "load")) return c.usageError("replay: no files here", .{});
+            const bytes = c.fwd.load(c.arena, file) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                try c.err.print("zui: can't read {s}: {s}\n", .{ file, @errorName(e) });
+                return 1;
+            };
+            var sent: usize = 0;
+            var x: f64 = 0;
+            var y: f64 = 0;
+            var lines = std.mem.splitScalar(u8, bytes, '\n');
+            while (lines.next()) |line| {
+                const step = replayStep(c.arena, line, &x, &y) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                } orelse continue;
+                var code: u8 = 0;
+                _ = try c.call(step.method, step.params, &code) orelse return code;
+                sent += 1;
+                try c.settle();
+            }
+            if (c.o.json) {
+                try c.out.print("{s}\n", .{try c.json(.{ .file = file, .sent = sent })});
+            } else try c.out.print("{s}: {d} steps replayed\n", .{ file, sent });
+            return 0;
+        }
+
         fn badPng(c: *C) Error!u8 {
             try c.err.writeAll("zui: screenshot: the app sent something that isn't a PNG\n");
             return 1;
@@ -523,6 +571,75 @@ fn Cli(comptime Fwd: type) type {
         /// Where a target is: its own x,y, else the centre of the one
         /// node it names in the tree; null once exiting is told.
         fn locate(c: *C, target: []const u8, code: *u8) Error!?[2]f64 {
+            return c.locateAs(target, code, false);
+        }
+
+        /// #1147: `locate`, waiting (Playwright's actionability): the one
+        /// node named, in view, enabled, at the same place on two looks a
+        /// frame apart and on top at its centre, looked for again until
+        /// `--timeout` (ms, 5000 by default; 0 once) runs out; what
+        /// stopped it said once then.
+        fn locateWaiting(c: *C, target: []const u8, code: *u8) Error!?[2]f64 {
+            if (point(target)) |p| return p;
+            const timeout: i64 = c.o.timeout_ms orelse default_timeout_ms;
+            if (timeout <= 0) return c.locate(target, code);
+            const tries: usize = @intCast(@max(1, @divTrunc(timeout, retry_ms)));
+            var last: ?[2]f64 = null;
+            for (0..tries) |i| {
+                const final = i + 1 == tries;
+                code.* = 0;
+                const at = try c.locateAs(target, code, !final) orelse {
+                    if (code.* != 4 or final) return null; // the app gone, or out of time
+                    last = null;
+                    try c.settle();
+                    continue;
+                };
+                if (last) |l| if (l[0] == at[0] and l[1] == at[1]) {
+                    if (try c.onTop(target, at)) return at;
+                    if (final) {
+                        try c.err.writeAll("zui: ");
+                        try writeString(c.err, target);
+                        try c.err.writeAll(" is covered at its centre\n");
+                        code.* = 4;
+                        return null;
+                    }
+                };
+                last = at;
+                if (final) {
+                    try c.err.writeAll("zui: ");
+                    try writeString(c.err, target);
+                    try c.err.writeAll(" kept moving\n");
+                    code.* = 4;
+                    return null;
+                }
+                try c.settle();
+            }
+            return null;
+        }
+
+        /// A frame's wait between looks: `wait_idle`, then the
+        /// forwarder's pause where it has one.
+        fn settle(c: *C) Error!void {
+            var code: u8 = 0;
+            _ = try c.call("wait_idle", "{}", &code);
+            if (@hasDecl(@TypeOf(c.fwd.*), "sleepMs")) c.fwd.sleepMs(retry_ms);
+        }
+
+        /// Whether the node at `at` (the topmost, the deepest) is the one
+        /// named: nothing lies over it.
+        fn onTop(c: *C, target: []const u8, at: [2]f64) Error!bool {
+            var code: u8 = 0;
+            const result = try c.call("inspect", try c.json(.{ .x = at[0], .y = at[1], .window = c.o.window }), &code) orelse return true;
+            const v = try c.parsed(result) orelse return true;
+            const sem = if (v == .object) v.object.get("semantic") orelse return true else return true;
+            if (sem != .object) return true;
+            const label = if (std.mem.indexOfScalar(u8, target, ':')) |colon| if (std.meta.stringToEnum(semantics.Role, target[0..colon]) != null) target[colon + 1 ..] else target else target;
+            const l = field(sem, "label", .string) orelse return true;
+            // The node itself, or a child of it with no name of its own.
+            return l.len == 0 or std.mem.eql(u8, l, label);
+        }
+
+        fn locateAs(c: *C, target: []const u8, code: *u8, quiet_: bool) Error!?[2]f64 {
             if (point(target)) |p| return p;
             var role: ?[]const u8 = null;
             var label = target;
@@ -549,9 +666,11 @@ fn Cli(comptime Fwd: type) type {
                 }
                 count += 1;
                 found = centre(n);
+                if (quiet_ and (field(n.object.get("state") orelse .null, "disabled", .bool) orelse false)) found = null; // not yet enabled
             };
             if (count == 1 and found != null) return found;
             code.* = 4;
+            if (quiet_) return null;
             if (count == 0) {
                 try c.err.print("zui: no node in view is {s}{s}", .{ role orelse "", if (role != null) " " else "" });
                 try writeString(c.err, label);
@@ -578,13 +697,13 @@ fn Cli(comptime Fwd: type) type {
 
         fn tap(c: *C, target: []const u8) Error!u8 {
             var code: u8 = 0;
-            const at = try c.locate(target, &code) orelse return code;
+            const at = try c.locateWaiting(target, &code) orelse return code;
             return c.quiet("click", try c.json(.{ .x = at[0], .y = at[1], .window = c.o.window }));
         }
 
         fn scroll(c: *C, rest: []const []const u8) Error!u8 {
             var code: u8 = 0;
-            const at = try c.locate(rest[0], &code) orelse return code;
+            const at = try c.locateWaiting(rest[0], &code) orelse return code;
             const dy = number(rest[1]).?;
             const dx = if (rest.len > 2) number(rest[2]).? else 0;
             return c.quiet("scroll", try c.json(.{ .x = at[0], .y = at[1], .dx = dx, .dy = dy, .mods = c.o.mods, .window = c.o.window }));
@@ -673,10 +792,12 @@ fn Cli(comptime Fwd: type) type {
                 try c.json(.{ .follow = true, .level = c.o.level, .scopes = c.o.scopes })
             else if (cmd == .frames)
                 try c.json(.{ .follow = true, .window = c.o.window })
+            else if (cmd == .record)
+                try c.json(.{ .follow = true, .kinds = &[_][]const u8{ "pointer", "scroll", "key", "text" }, .window = c.o.window })
             else
                 try c.json(.{ .follow = true, .kinds = c.o.kinds, .window = c.o.window });
-            var sink: Sink = .{ .gpa = c.gpa, .out = c.out, .err = c.err, .json = c.o.json, .events = cmd != .logs };
-            c.fwd.follow(c.path, @tagName(cmd), params, &sink) catch |e| switch (e) {
+            var sink: Sink = .{ .gpa = c.gpa, .out = c.out, .err = c.err, .json = c.o.json or cmd == .record, .events = cmd != .logs, .live_only = cmd == .record };
+            c.fwd.follow(c.path, if (cmd == .record) "events" else @tagName(cmd), params, &sink) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.WriteFailed => return error.WriteFailed,
                 error.Refused => {
@@ -703,6 +824,8 @@ const Sink = struct {
     err: *Writer,
     json: bool,
     events: bool,
+    /// #1147 (`record`): what comes from now on, the backlog left out.
+    live_only: bool = false,
     started: bool = false,
     refusal: [256]u8 = undefined,
     refusal_len: usize = 0,
@@ -727,6 +850,7 @@ const Sink = struct {
             return error.Refused;
         };
         if (s.json) {
+            if (s.live_only and v.object.get("result") != null) return;
             try writeJson(s.out, text);
             return s.out.flush();
         }
@@ -794,6 +918,55 @@ fn overlayParams(word: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, word, "off")) return "{\"damage\":false,\"widgets\":false}";
     return null;
 }
+
+/// #1147: a `record`ed line as the request replaying it, or null: a
+/// notification `{"method":"event","params":{kind, type, ...}}`. A
+/// pointer's place is kept in `x`, `y` for the wheel.
+fn replayStep(arena: std.mem.Allocator, line: []const u8, x: *f64, y: *f64) error{OutOfMemory}!?struct { method: []const u8, params: []const u8 } {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (!std.mem.eql(u8, field(v, "method", .string) orelse "", "event")) return null;
+    const p = if (v == .object) v.object.get("params") orelse return null else return null;
+    const kind = field(p, "kind", .string) orelse return null;
+    const typ = field(p, "type", .string) orelse "";
+    const window = field(p, "window", .integer) orelse 0;
+    const mods = if (p == .object) p.object.get("mods") orelse std.json.Value{ .array = .init(arena) } else return null;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var w: std.json.Stringify = .{ .writer = &out.writer };
+    if (std.mem.eql(u8, kind, "pointer")) {
+        if (p.object.get("x")) |_| {
+            x.* = numberOf(p, "x");
+            y.* = numberOf(p, "y");
+        }
+        if (!std.mem.eql(u8, typ, "pointer_button") or (field(p, "pressed", .bool) orelse true)) return null;
+        w.write(.{ .x = x.*, .y = y.*, .button = field(p, "button", .string) orelse "left", .window = window }) catch return error.OutOfMemory;
+        return .{ .method = "click", .params = out.written() };
+    }
+    if (std.mem.eql(u8, kind, "scroll")) {
+        w.write(.{ .x = x.*, .y = y.*, .dx = numberOf(p, "dx"), .dy = numberOf(p, "dy"), .mods = mods, .window = window }) catch return error.OutOfMemory;
+        return .{ .method = "scroll", .params = out.written() };
+    }
+    if (std.mem.eql(u8, kind, "key") or (std.mem.eql(u8, kind, "text") and std.mem.eql(u8, typ, "key"))) {
+        if (!(field(p, "pressed", .bool) orelse false)) return null;
+        w.write(.{ .key = field(p, "key", .string) orelse return null, .mods = mods, .window = window }) catch return error.OutOfMemory;
+        return .{ .method = "key", .params = out.written() };
+    }
+    if (std.mem.eql(u8, kind, "text") and std.mem.eql(u8, typ, "text")) {
+        w.write(.{ .text = field(p, "text", .string) orelse return null, .window = window }) catch return error.OutOfMemory;
+        return .{ .method = "type", .params = out.written() };
+    }
+    return null;
+}
+
+/// At most what `replay` reads.
+pub const max_replay = 16 << 20;
+
+/// #1147: how long `tap` waits for its target by default, and between
+/// looks.
+const default_timeout_ms = 5000;
+const retry_ms = 50;
 
 /// How deep a reply `stats` or `get` pretty-prints may nest (std.json's
 /// writer asserts 256 levels at most).
@@ -1154,7 +1327,43 @@ pub const Real = struct {
         return v.value.object.contains("result") or v.value.object.contains("error");
     }
 
+    /// #1147: a file `replay` reads, at most `max_replay` bytes.
+    pub fn load(r: *Real, arena: std.mem.Allocator, path: []const u8) ![]u8 {
+        return std.Io.Dir.cwd().readFileAlloc(r.io, path, arena, .limited(max_replay));
+    }
+
+    /// #1147: a pause between `tap`'s looks.
+    pub fn sleepMs(r: *Real, ms: i64) void {
+        r.io.sleep(.fromMilliseconds(ms), .awake) catch {};
+    }
+
     pub fn save(r: *Real, path: []const u8, bytes: []const u8) !void {
         try std.Io.Dir.cwd().writeFile(r.io, .{ .sub_path = path, .data = bytes });
     }
 };
+
+test "#1147: a recorded session's lines as the requests replaying them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var x: f64 = 0;
+    var y: f64 = 0;
+    const press = "{\"method\":\"event\",\"params\":{\"kind\":\"pointer\",\"window\":0,\"type\":\"pointer_button\",\"button\":\"left\",\"pressed\":true,\"x\":10,\"y\":20,\"mods\":[]}}";
+    const release = "{\"method\":\"event\",\"params\":{\"kind\":\"pointer\",\"window\":0,\"type\":\"pointer_button\",\"button\":\"left\",\"pressed\":false,\"x\":10,\"y\":20,\"mods\":[]}}";
+    try std.testing.expect(try replayStep(arena, press, &x, &y) == null);
+    const click = (try replayStep(arena, release, &x, &y)).?;
+    try std.testing.expectEqualStrings("click", click.method);
+    try std.testing.expect(std.mem.indexOf(u8, click.params, "\"x\":10") != null);
+    const wheel = (try replayStep(arena, "{\"method\":\"event\",\"params\":{\"kind\":\"scroll\",\"window\":0,\"type\":\"scroll\",\"dx\":0,\"dy\":15,\"mods\":[\"shift\"]}}", &x, &y)).?;
+    try std.testing.expectEqualStrings("scroll", wheel.method);
+    try std.testing.expect(std.mem.indexOf(u8, wheel.params, "\"y\":20") != null and std.mem.indexOf(u8, wheel.params, "shift") != null);
+    const key = (try replayStep(arena, "{\"method\":\"event\",\"params\":{\"kind\":\"key\",\"window\":0,\"type\":\"key\",\"key\":\"enter\",\"pressed\":true,\"mods\":[\"ctrl\"]}}", &x, &y)).?;
+    try std.testing.expectEqualStrings("key", key.method);
+    try std.testing.expect(try replayStep(arena, "{\"method\":\"event\",\"params\":{\"kind\":\"key\",\"type\":\"key\",\"key\":\"enter\",\"pressed\":false}}", &x, &y) == null);
+    const typed = (try replayStep(arena, "{\"method\":\"event\",\"params\":{\"kind\":\"text\",\"window\":0,\"type\":\"text\",\"text\":\"hi\"}}", &x, &y)).?;
+    try std.testing.expectEqualStrings("type", typed.method);
+    // Not recorded input: passed over.
+    for ([_][]const u8{ "", "not json", "{\"result\":[]}", "{\"method\":\"event\",\"params\":{\"kind\":\"frame\"}}", "{\"method\":\"event\",\"params\":3}" }) |l| {
+        try std.testing.expect(try replayStep(arena, l, &x, &y) == null);
+    }
+}
