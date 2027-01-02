@@ -48,7 +48,7 @@ pub const usage =
     \\  shot [-w id] <out.png>        a screenshot
     \\  wait                          until it has handled everything
     \\  tap [-w id] <target>          a click at the target's centre
-    \\  scroll [-w id] <target> <dy> [dx]
+    \\  scroll [-w id] [-m ctrl+..] <target> <dy> [dx]
     \\  type [-w id] <text>           text, as typed
     \\  key [-w id] <ctrl+shift+s>    a key and its modifiers
     \\  logs [-l level] [-s scope,..] its log, followed
@@ -109,6 +109,8 @@ const Opts = struct {
     level: ?[]const u8 = null,
     scopes: ?[]const []const u8 = null,
     kinds: ?[]const []const u8 = null,
+    /// `-m ctrl+shift`: the modifiers a scroll is held with.
+    mods: ?[]const []const u8 = null,
     help: bool = false,
     pos: []const []const u8 = &.{},
 };
@@ -205,7 +207,7 @@ fn Cli(comptime Fwd: type) type {
                     c.o.help = true;
                     continue;
                 }
-                const valued = [_][]const u8{ "-a", "-w", "-l", "-s", "--kinds" };
+                const valued = [_][]const u8{ "-a", "-w", "-l", "-s", "-m", "--kinds" };
                 for (valued) |v| {
                     if (std.mem.eql(u8, a, v)) break;
                 } else {
@@ -235,6 +237,21 @@ fn Cli(comptime Fwd: type) type {
                         c.o.level = if (std.mem.eql(u8, v, "warn")) "warning" else v;
                     },
                     's' => c.o.scopes = try list(c.arena, v),
+                    'm' => {
+                        var mods: std.ArrayList([]const u8) = .empty;
+                        var parts = std.mem.splitScalar(u8, try std.ascii.allocLowerString(c.arena, v), '+');
+                        while (parts.next()) |m| {
+                            const known = [_][]const u8{ "ctrl", "shift", "alt", "super" };
+                            for (known) |k| {
+                                if (std.mem.eql(u8, m, k)) break;
+                            } else {
+                                _ = try c.usageError("-m: not a modifier: {s} (ctrl, shift, alt, super)", .{m});
+                                return false;
+                            }
+                            try mods.append(c.arena, m);
+                        }
+                        c.o.mods = mods.items;
+                    },
                     else => c.o.kinds = try list(c.arena, v), // --kinds
                 }
             }
@@ -512,7 +529,7 @@ fn Cli(comptime Fwd: type) type {
             const at = try c.locate(rest[0], &code) orelse return code;
             const dy = number(rest[1]).?;
             const dx = if (rest.len > 2) number(rest[2]).? else 0;
-            return c.quiet("scroll", try c.json(.{ .x = at[0], .y = at[1], .dx = dx, .dy = dy, .window = c.o.window }));
+            return c.quiet("scroll", try c.json(.{ .x = at[0], .y = at[1], .dx = dx, .dy = dy, .mods = c.o.mods, .window = c.o.window }));
         }
 
         /// #1027: an app's method called; its result printed as the

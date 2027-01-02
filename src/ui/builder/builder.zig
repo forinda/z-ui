@@ -525,8 +525,16 @@ pub fn Ui(comptime App: type) type {
     if (has_msg and !@hasDecl(App, "update")) @compileError("builder: App.Msg needs App.update(app: *App, msg: App.Msg)");
     return struct {
         const Self = @This();
-        /// What `on` sends.
-        pub const Msg = if (has_msg) App.Msg else enum { @"declare App.Msg and App.update to send messages" };
+        /// What `on` sends. An app with no messages yet (`enum {}`) sends
+        /// none: a stand-in nothing uses, as the queue can't hold a type
+        /// with no values (#1119).
+        pub const Msg = if (sends) App.Msg else enum { @"declare App.Msg and App.update to send messages" };
+        /// `App.Msg` there and with a value: messages are queued and sent.
+        const sends = has_msg and switch (@typeInfo(App.Msg)) {
+            .@"enum" => |e| e.field_names.len > 0,
+            .@"union" => |u| u.field_names.len > 0,
+            else => true,
+        };
         const Field = std.meta.FieldEnum(App);
 
         f: *Frame,
@@ -2739,14 +2747,14 @@ pub fn renderFrom(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
     try ui.build(&l, top);
     for (ui.dialogs.items) |d| try ui.buildDialog(d);
     if (ui.failed) |e| return e;
-    if (comptime @hasDecl(App, "Msg") and @typeInfo(App.Msg) == .@"union" and @hasField(App.Msg, "action")) if (ui.heard.items.len > 0) {
+    if (comptime Ui(App).sends and @typeInfo(App.Msg) == .@"union" and @hasField(App.Msg, "action")) if (ui.heard.items.len > 0) {
         // After the widgets: the actions they fired, and shortcuts.
         // A shortcut at its key's place among the frame's events; what
         // fired without one (a toolbar, a menu) after them.
         for (try @import("../core/action.zig").dispatchAt(f, ui.heard.items)) |t|
             try ui.sent.append(f.arena, .{ .at = t.event orelse f.events.len, .msg = .{ .action = ui.heard.items[t.action].name }, .from_action = true });
     };
-    if (comptime @hasDecl(App, "Msg")) {
+    if (comptime Ui(App).sends) {
         // In the order of the events behind them; a frame's own order
         // (the tree's) where they share one.
         std.sort.insertion(Ui(App).Sent, ui.sent.items, {}, struct {
@@ -3050,6 +3058,31 @@ test "#1046: a label's role makes it a heading, its level set or the role's" {
     try render(&f, &app, App.screen);
     try testing.expectEqual(1, (nodeOf(&f, .heading, "Tasks") orelse return error.NoHeading).level);
     try testing.expectEqual(3, (nodeOf(&f, .heading, "Network") orelse return error.NoHeading).level);
+}
+
+test "#1119: an app with no messages yet (an empty enum or union Msg) builds, draws and takes input" {
+    inline for (.{ enum {}, union(enum) {} }) |M| {
+        const App = struct {
+            pub const Msg = M;
+            pub fn update(_: *@This(), msg: Msg) void {
+                switch (msg) {}
+            }
+            fn screen(_: *const @This(), ui: *Ui(@This())) void {
+                _ = ui.root().mount(.{ ui.label("melocal").set(.role, .title), ui.button("Nothing yet") });
+            }
+        };
+        var t: t_ui.TestUi = undefined;
+        try t.init();
+        defer t.deinit();
+        var app: App = .{};
+        var f = try t.frame(400, 200, 1);
+        try render(&f, &app, App.screen);
+        const c = center((nodeOf(&f, .button, "Nothing yet") orelse return error.NoButton).bounds);
+        t_ui.click(&t.ui, c[0], c[1]);
+        f = try t.frame(400, 200, 1);
+        try render(&f, &app, App.screen);
+        _ = nodeOf(&f, .heading, "melocal") orelse return error.NoLabel;
+    }
 }
 
 test "#1024: a builder screen drawn off any window into a bitmap of its own, at 2x, and encoded as PNG" {
@@ -5458,4 +5491,57 @@ test "#957: a panel sized by its content measures it in its style's tokens: a li
     try testing.expect(words.h > 3 * 2 * f.theme.text_sizes.body - 1); // lines 2× apart, wrapped
     try testing.expect(words.y + words.h <= box.y + box.h);
     try f.end();
+}
+
+const Spill = struct {
+    gpa: std.mem.Allocator,
+    picked: usize = 0,
+    pub const Msg = union(enum) { none };
+    pub fn update(_: *Spill, _: Msg) void {}
+    fn row(_: *const Spill, ui: *Ui(Spill), i: usize) Ui(Spill).Node {
+        return ui.label(ui.fmt("row {d}", .{i})).node();
+    }
+    fn screen(_: *const Spill, ui: *Ui(Spill)) void {
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.list(200, .picked, row).set(.label, "the list").set(.height, .grow),
+            ui.separator(),
+            ui.label("under the list"),
+        });
+    }
+    fn build(app: *Spill, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+test "#1124: a list's last row, partly in view, is drawn, described and hit only inside the list" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Spill = .{ .gpa = testing.allocator };
+    // A list ending halfway down a row's label (the fifteenth, from 358).
+    var win: Headless = try .open(testing.allocator, 400, 404, 1);
+    defer win.close();
+    try t.ui.run(testing.io, &win, &app, Spill.build);
+    const nodes = t.ui.semantics;
+    const list = try nodeIn(nodes, .list, "the list");
+    const bottom = list.bounds.y + list.bounds.h;
+    const last = try nodeIn(nodes, .list_item, "row 14");
+    try testing.expect(last.bounds.y < bottom and last.bounds.y + last.bounds.h > bottom);
+    // What screen readers are told of it: its part inside the list.
+    for (nodes) |n| if (n.role == .list_item or std.mem.startsWith(u8, n.label, "row ")) {
+        const r = n.shown orelse n.bounds;
+        try testing.expect(r.y + r.h <= bottom);
+    };
+    // Nothing of it drawn below the list: the gap above the separator is the background.
+    const bg = t.ui.theme.colors.background;
+    const bm = win.bitmap();
+    const y0: usize = @intFromFloat(bottom);
+    for (y0..y0 + 3) |y| for (8..60) |x| {
+        const px = bm.pixels[y * @as(usize, @intCast(bm.width)) + x];
+        try testing.expectEqual(@as(u32, 0xff000000) | (@as(u32, bg.r) << 16) | (@as(u32, bg.g) << 8) | bg.b, px);
+    };
+    // Nor does it take the pointer there: the row's region is cut at the list's edge.
+    const in = t.ui.input.regions.items;
+    for (in) |r| if (r.rect.y < bottom and r.rect.y + r.rect.h > bottom and r.rect.y >= list.bounds.y) return error.RowRegionPastTheList;
 }

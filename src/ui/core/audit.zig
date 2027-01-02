@@ -11,8 +11,11 @@
 //! the pixels it was drawn into, as Flutter's `meetsGuideline`, XCUITest's
 //! `performAccessibilityAudit` and axe do. Each `Finding` names its node,
 //! its `Rule` and the WCAG 2.2 criterion:
-//! - `name` (4.1.2): an interactive node with no name (no label and no
-//!   `labelled_by`);
+//! - `name` (4.1.2): an interactive node, or one read as one item (a list's
+//!   or tree's item, a row, a cell), with no name as `semantics.accessibleName`
+//!   works it out: no label, no `labelled_by`, and for roles named by their
+//!   contents (`semantics.namedByContent`) no words described inside;
+//! - `heading` (2.4.6): a heading with no words, its own or inside it;
 //! - `target_size` (2.5.8): an enabled interactive node under 24 × 24
 //!   logical pixels (links, inline in text, are the criterion's
 //!   exception);
@@ -169,14 +172,25 @@ pub fn audit(gpa: std.mem.Allocator, in: Input) error{OutOfMemory}!Findings {
     errdefer fs.deinit();
     const a = fs.arena.allocator();
     var out: std.ArrayList(Finding) = .empty;
-    for (in.nodes) |n| {
-        // A tree's or a list's item is read as one: it needs a name too
-        // (#1018), not a target of its own.
-        if ((interactive(n.role) or n.role == .treeitem or n.role == .list_item) and n.label.len == 0 and n.labelled_by == .none)
-            try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "no name: give it a label" });
+    var name_buf: [64]u8 = undefined;
+    for (in.nodes, 0..) |n, k| {
+        // Named as a screen reader names it (#1125): its label, its
+        // labelling node's, or for a role named by its contents (a cell, a
+        // row, a button of child widgets) the words inside it. A tree's or a
+        // list's item is read as one: it needs a name too (#1018).
+        const by_content = semantics.namedByContent(n.role);
+        if ((interactive(n.role) or by_content) and n.role != .heading and n.role != .tooltip and
+            semantics.accessibleName(in.nodes, k, &name_buf).len == 0)
+        {
+            const detail = if (by_content)
+                "no name: nothing inside it is described and it has no label: describe what it holds, or give it a label"
+            else
+                "no name: give it a label";
+            try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = detail });
+        }
         // A heading with no words heads nothing a screen reader can say
-        // (#1046; WCAG 2.4.6).
-        if (n.role == .heading and !hasWords(in.nodes, n))
+        // (#1046; WCAG 2.4.6), its own or those it wraps (#1125).
+        if (n.role == .heading and semantics.accessibleName(in.nodes, k, &name_buf).len == 0)
             try out.append(a, .{ .rule = .heading, .node = n, .bounds = n.bounds, .detail = "an empty heading: say what it heads" });
         if (interactive(n.role)) {
             // Through a transform its sides as drawn at their least (#954).
@@ -387,16 +401,6 @@ fn count(fs: Findings, rule: Rule) usize {
 
 fn background(f: *Ui.Frame) !void {
     try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
-}
-
-/// Whether a heading says something: its own label, or the label of
-/// the node it's labelled by, with more than white space.
-fn hasWords(nodes: []const Node, n: Node) bool {
-    const blank = " \t\r\n";
-    if (std.mem.trim(u8, n.label, blank).len > 0) return true;
-    if (n.labelled_by == .none) return false;
-    for (nodes) |m| if (m.id == n.labelled_by) return std.mem.trim(u8, m.label, blank).len > 0;
-    return false;
 }
 
 test "#1046: an empty heading is found (white space, labelled by an empty label); one with words isn't" {
@@ -817,4 +821,41 @@ test "review of #953: text in a group drawn at an opacity is read as drawn: fade
     }{});
     defer fs.deinit();
     try testing.expectEqual(1, count(fs, .contrast));
+}
+
+test "#1125: name: a cell nothing inside describes is found, with advice to describe its contents; one named by what's inside isn't" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 200, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            const cell: Rect = .{ .x = 0, .y = 0, .w = 100, .h = 30 };
+            try f.beginNode(.{ .role = .grid, .label = "Files", .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 100 } });
+            try f.beginNode(.{ .role = .row, .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 30 } });
+            // Drawn by the app with nothing described: nameless.
+            try f.beginNode(.{ .role = .gridcell, .bounds = cell });
+            f.endNode();
+            // Named by the label inside it.
+            try f.beginNode(.{ .role = .gridcell, .bounds = .{ .x = 100, .y = 0, .w = 100, .h = 30 } });
+            try f.describe(.{ .role = .label, .label = "12 KiB", .bounds = .{ .x = 100, .y = 0, .w = 100, .h = 30 } });
+            f.endNode();
+            f.endNode();
+            // A button of child widgets, named by them; a heading wrapping its words.
+            try f.beginNode(.{ .id = f.id(@src(), 0), .role = .button, .bounds = .{ .x = 0, .y = 40, .w = 100, .h = 30 } });
+            try f.describe(.{ .role = .label, .label = "Open", .bounds = .{ .x = 0, .y = 40, .w = 100, .h = 30 } });
+            f.endNode();
+            try f.beginNode(.{ .role = .heading, .level = 2, .bounds = .{ .x = 0, .y = 70, .w = 100, .h = 20 } });
+            try f.describe(.{ .role = .label, .label = "Recent", .bounds = .{ .x = 0, .y = 70, .w = 100, .h = 20 } });
+            f.endNode();
+            f.endNode();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .name));
+    try testing.expectEqual(0, count(fs, .heading));
+    for (fs.items) |it| if (it.rule == .name) {
+        try testing.expectEqual(Role.gridcell, it.node.?.role);
+        try testing.expect(std.mem.indexOf(u8, it.detail, "describe what it holds") != null);
+    };
 }
