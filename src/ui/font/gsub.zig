@@ -149,6 +149,9 @@ pub const Options = struct {
     /// `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2` and `init` to the
     /// glyphs of its `Item.form` only.
     joining: bool = false,
+    /// #1151: more features (OpenType tags: `tnum`, `ss01`, `smcp`...),
+    /// applied after the default ones (not in the joining stages).
+    features: []const [4]u8 = &.{},
 };
 
 /// Lookups the chosen features may name: a real font names a few
@@ -160,7 +163,8 @@ const max_context = otl.max_context;
 
 /// Applies `f`'s substitutions to `items` in place.
 pub fn apply(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), options: Options) error{OutOfMemory}!void {
-    const stages: []const Stage = if (options.joining) &joining_stages else &default_stages;
+    const more = [_]Stage{ default_stages[0], .{ .tags = options.features } };
+    const stages: []const Stage = if (options.joining) &joining_stages else if (options.features.len > 0) &more else &default_stages;
     _ = try applyWork(gpa, f, items, options.script, stages, .{ .ligatures = options.ligatures });
 }
 

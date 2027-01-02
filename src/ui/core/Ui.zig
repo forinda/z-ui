@@ -3407,6 +3407,12 @@ pub const Frame = struct {
         return f.runs.?.getStyled(faces, text, size, base, spans);
     }
 
+    /// #1151: `textRunStyled` with letter spacing and OpenType features
+    /// (`text_run.Shaping`).
+    pub fn textRunWith(f: *Frame, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction, spans: []const text_run.Colored, shaping: text_run.Shaping) error{OutOfMemory}!*const text_run.Run {
+        return f.runs.?.getWith(faces, text, size, base, spans, shaping);
+    }
+
     /// Icon path data `d` (`zui.icons.Shape.d`) as segments: decoded
     /// once and kept while frames draw it. Valid until the next frame.
     pub fn iconPath(f: *Frame, d: []const u8) icons.Error![]const @import("../render/path.zig").Segment {

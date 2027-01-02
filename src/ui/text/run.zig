@@ -276,6 +276,48 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
 // FT_GlyphSlot_Embolden does: proportional text in it is a little tight.
 // Add size/24 to such glyphs' advances if that shows outside code.
 pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored) error{OutOfMemory}!Run {
+    return shapeWith(gpa, faces, all, size, base, spans, .{});
+}
+
+/// #1151: what else shapes a run: letter spacing and OpenType features.
+pub const Shaping = struct {
+    /// Added after each glyph that moves the pen, in ems (CSS's
+    /// `letter-spacing` in `em`; negative tightens). Caret places and
+    /// widths follow it.
+    tracking: f32 = 0,
+    /// Features beside the default ones (`tnum` for figures of one
+    /// width, `ss01`, `smcp`...), the default shaper's only, at most
+    /// `max_features`.
+    features: []const [4]u8 = &.{},
+
+    pub const max_features = 8;
+
+    pub fn none(s: Shaping) bool {
+        return s.tracking == 0 and s.features.len == 0;
+    }
+};
+
+/// `shapeStyled` with `shaping` (#1151).
+pub fn shapeWith(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored, shaping: Shaping) error{OutOfMemory}!Run {
+    var r = try shapeInner(gpa, faces, all, size, base, spans, shaping.features[0..@min(shaping.features.len, Shaping.max_features)]);
+    const t = if (std.math.isFinite(shaping.tracking)) std.math.clamp(shaping.tracking, -1, 1) * size else 0;
+    if (t != 0 and r.glyphs.len > 0) {
+        // In visual order: each glyph moved by the spacing added before it.
+        const glyphs: []Glyph = @constCast(r.glyphs);
+        var added: f32 = 0;
+        for (glyphs) |*g| {
+            g.x += added;
+            if (g.advance > 0) {
+                g.advance += t;
+                added += t;
+            }
+        }
+        r.width += added;
+    }
+    return r;
+}
+
+fn shapeInner(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored, features: []const [4]u8) error{OutOfMemory}!Run {
     const text = all[0..@min(all.len, std.math.maxInt(u32))];
     // No face to draw from (a `Ui` without `faces`): nothing drawn.
     if (faces.len == 0) return .{ .glyphs = &.{}, .width = 0, .size = size, .len = @intCast(text.len) };
@@ -411,7 +453,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
             // A USE script's text in a font made for no script (`DFLT`):
             // the default shaper, marks still in the cluster before them.
             if (use.shapes(script_run.script)) markClusters(text, stretch.items);
-            try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins });
+            try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins, .features = features });
         }
         if (hides) for (stretch.items) |*it| {
             const cp = utf8.decode(text[it.origin..]).cp;
@@ -1270,7 +1312,17 @@ pub const Cache = struct {
     /// apart by the spans' styles (not their colors) and the faces'
     /// style faces (and their `ligatures`).
     pub fn getStyled(c: *Cache, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored) error{OutOfMemory}!*const Run {
+        return c.getWith(faces, text, size, base, spans, .{});
+    }
+
+    /// `getStyled` with `shaping` (#1151), kept apart by it.
+    pub fn getWith(c: *Cache, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored, shaping: Shaping) error{OutOfMemory}!*const Run {
         var ids = std.hash.Wyhash.init(0);
+        if (!shaping.none()) {
+            ids.update(std.mem.asBytes(&shaping.tracking));
+            for (shaping.features) |ft| ids.update(&ft);
+            ids.update(std.mem.asBytes(&shaping.features.len));
+        }
         ids.update(&.{if (base) |d| @as(u8, @backingInt(d)) + 1 else 0});
         for (faces) |f| {
             ids.update(std.mem.asBytes(&f.id));
@@ -1301,7 +1353,7 @@ pub const Cache = struct {
         errdefer c.gpa.destroy(e);
         const copy = try c.gpa.dupe(u8, text);
         errdefer c.gpa.free(copy);
-        e.* = .{ .text = copy, .run = try shapeStyled(c.gpa, faces, text, size, base, spans), .used = true };
+        e.* = .{ .text = copy, .run = try shapeWith(c.gpa, faces, text, size, base, spans, shaping), .used = true };
         // The key points at the cache's copy, not the caller's text.
         slot.key_ptr.text = copy;
         slot.value_ptr.* = e;
@@ -2805,4 +2857,34 @@ test "#796: shaping a vertical line runs out of memory cleanly" {
             gpa.free(r.glyphs);
         }
     }.run, .{&faces});
+}
+
+test "#1151: tracking widens a run by its glyphs and moves its carets; tnum gives Inter's figures one width" {
+    const inter = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &inter, .id = 0 }};
+    const plain = try shape(testing.allocator, &faces, "AVA", 20, null);
+    defer testing.allocator.free(plain.glyphs);
+    const wide = try shapeWith(testing.allocator, &faces, "AVA", 20, null, &.{}, .{ .tracking = 0.1 });
+    defer testing.allocator.free(wide.glyphs);
+    try testing.expectApproxEqAbs(plain.width + 3 * 2, wide.width, 1e-3);
+    try testing.expectApproxEqAbs(plain.glyphs[2].x + 2 * 2, wide.glyphs[2].x, 1e-3);
+    try testing.expectApproxEqAbs(@import("hit.zig").caretX(&plain, "AVA", 2) + 4, @import("hit.zig").caretX(&wide, "AVA", 2), 1e-3);
+    // Hostile spacing held to ±1 em.
+    const mad = try shapeWith(testing.allocator, &faces, "A", 20, null, &.{}, .{ .tracking = std.math.inf(f32) });
+    defer testing.allocator.free(mad.glyphs);
+    const one = try shape(testing.allocator, &faces, "A", 20, null);
+    defer testing.allocator.free(one.glyphs);
+    try testing.expectEqual(one.glyphs[0].advance, mad.glyphs[0].advance);
+    // Proportional ones and eights differ; tabular ones don't.
+    const ones = try shape(testing.allocator, &faces, "111", 20, null);
+    defer testing.allocator.free(ones.glyphs);
+    const eights = try shape(testing.allocator, &faces, "888", 20, null);
+    defer testing.allocator.free(eights.glyphs);
+    try testing.expect(ones.width != eights.width);
+    const tnum = [_][4]u8{"tnum".*};
+    const t1 = try shapeWith(testing.allocator, &faces, "111", 20, null, &.{}, .{ .features = &tnum });
+    defer testing.allocator.free(t1.glyphs);
+    const t8 = try shapeWith(testing.allocator, &faces, "888", 20, null, &.{}, .{ .features = &tnum });
+    defer testing.allocator.free(t8.glyphs);
+    try testing.expectApproxEqAbs(t1.width, t8.width, 1e-3);
 }

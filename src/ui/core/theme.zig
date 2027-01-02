@@ -62,6 +62,9 @@ pub const Theme = struct {
     /// `line-height`, #959); null, the default, the font's own line.
     /// Inherited: a style's `line_height` sets it for what it holds.
     line_height: ?f32 = null,
+    /// #1151: letter spacing by size (`Tracking`); `none`, the default,
+    /// the font's own.
+    tracking: Tracking = .none,
     /// How code is colored, by what each token is (`Syntax`). The
     /// presets' colors are held to 4.5:1 on `colors.background` only.
     // ponytail: selected code keeps its colors, some under 4.5:1 on
@@ -159,35 +162,78 @@ pub const Theme = struct {
     pub const Radii = struct { sm: f32 = 2, md: f32 = 4, lg: f32 = 8, full: f32 = 9999 };
 
     /// Text sizes: captions, body text, code, section headings, titles.
-    pub const TextSizes = struct { caption: f32 = 12, body: f32 = 14, code: f32 = 14, heading: f32 = 15, title: f32 = 20 };
+    /// #1151: the scale's eight steps, largest first: display 36,
+    /// headline 28, title 20, subtitle 17, heading 15, body 14, caption
+    /// 12, overline 11 (and code 14).
+    pub const TextSizes = struct { overline: f32 = 11, caption: f32 = 12, body: f32 = 14, code: f32 = 14, heading: f32 = 15, subtitle: f32 = 17, title: f32 = 20, headline: f32 = 28, display: f32 = 36 };
+
+    /// #1151: how letters are spaced by size: `none` (the font's), or
+    /// `inter`: Inter's dynamic metrics (rsms.me/inter/dynmetrics:
+    /// -0.0223 + 0.185·e^(-0.1745·size) em), tighter as text grows, for
+    /// the bundled sans.
+    pub const Tracking = enum { none, inter };
 
     /// The type scale: what a piece of text is, for its size, weight and
     /// color (`textStyle`; `widgets.label`'s `role`).
     pub const TextRole = enum {
+        /// #1151: the largest: a hero number, a welcome.
+        display,
+        /// #1151: a screen's big title: a profile's name, a page's banner.
+        headline,
         /// A page's or dialog's title.
         title,
+        /// #1151: under a title, larger than body: a card's title.
+        subtitle,
         /// A section's heading: a group of settings, a sidebar's part.
         heading,
         body,
         /// Secondary text under or beside something: a hint, a subtitle.
         caption,
+        /// #1151: small capitals over a heading (an eyebrow): uppercase,
+        /// spaced out.
+        overline,
     };
+
+    /// #1151: how a role's text is transformed before shaping.
+    pub const TextTransform = enum { none, uppercase };
 
     /// A role's text: size in logical pixels, weight and color, and its
     /// lines' spacing as a multiple of its size (`Theme.line_height`; null
     /// the font's line).
-    pub const TextStyle = struct { size: f32, weight: Weight, color: Color, line_height: ?f32 = null };
+    pub const TextStyle = struct {
+        size: f32,
+        weight: Weight,
+        color: Color,
+        line_height: ?f32 = null,
+        /// #1151: letter spacing in ems (`text_run.Shaping.tracking`).
+        tracking: f32 = 0,
+        transform: TextTransform = .none,
+    };
 
     /// `role`'s style in this theme: a title bold at `text_sizes.title`, a
     /// heading semibold at `text_sizes.heading`, body text regular, a caption
     /// at `text_sizes.caption` in `text_muted` (libadwaita's `.title-2`,
     /// `.heading`, `.caption`).
     pub fn textStyle(t: Theme, role: TextRole) TextStyle {
-        return switch (role) {
+        var st: TextStyle = switch (role) {
+            .display => .{ .size = t.text_sizes.display, .weight = .bold, .color = t.colors.text, .line_height = t.line_height },
+            .headline => .{ .size = t.text_sizes.headline, .weight = .bold, .color = t.colors.text, .line_height = t.line_height },
             .title => .{ .size = t.text_sizes.title, .weight = .bold, .color = t.colors.text, .line_height = t.line_height },
+            .subtitle => .{ .size = t.text_sizes.subtitle, .weight = .semibold, .color = t.colors.text, .line_height = t.line_height },
             .heading => .{ .size = t.text_sizes.heading, .weight = .semibold, .color = t.colors.text, .line_height = t.line_height },
             .body => .{ .size = t.text_sizes.body, .weight = .regular, .color = t.colors.text, .line_height = t.line_height },
             .caption => .{ .size = t.text_sizes.caption, .weight = .regular, .color = t.colors.text_muted, .line_height = t.line_height },
+            .overline => .{ .size = t.text_sizes.overline, .weight = .semibold, .color = t.colors.text_muted, .line_height = t.line_height, .tracking = 0.08, .transform = .uppercase },
+        };
+        st.tracking += trackingAt(t.tracking, st.size);
+        return st;
+    }
+
+    /// #1151: `tracking`'s spacing at `size` px, in ems.
+    pub fn trackingAt(tracking: Tracking, size: f32) f32 {
+        return switch (tracking) {
+            .none => 0,
+            .inter => -0.0223 + 0.185 * @exp(-0.1745 * size),
         };
     }
 
@@ -2024,4 +2070,16 @@ test "review of #953: a checked paint that's the mark is read against the paint 
     const far: Style = .{ .background = .{ .solid = .hex(0xffffff) }, .colors = .{ .text = .hex(0x000000) }, .states = .{ .checked = .{ .background = .{ .solid = t.colors.accent }, .colors = .{ .text = t.colors.on_accent } } } };
     try testing.expectEqual(0, t.auditStyle(far, .{ .mark = .accent, .checked_mark = true }, &buf).len);
     try testing.expectEqual(1, t.auditStyle(far, .{ .mark = .accent }, &buf).len);
+}
+
+test "#1151: eight roles, largest first; Inter's tracking tighter as text grows; an overline uppercase and spaced" {
+    const t = Theme.dark;
+    const order = [_]Theme.TextRole{ .display, .headline, .title, .subtitle, .heading, .body, .caption, .overline };
+    for (order[0 .. order.len - 1], order[1..]) |a, b| try std.testing.expect(t.textStyle(a).size > t.textStyle(b).size);
+    try std.testing.expectEqual(Theme.TextTransform.uppercase, t.textStyle(.overline).transform);
+    try std.testing.expectEqual(@as(f32, 0), t.textStyle(.body).tracking);
+    var i = t;
+    i.tracking = .inter;
+    try std.testing.expect(i.textStyle(.display).tracking < i.textStyle(.body).tracking);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.0223 + 0.185 * @exp(-0.1745 * 14.0)), i.textStyle(.body).tracking, 1e-5);
 }

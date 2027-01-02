@@ -153,7 +153,7 @@ pub const Style = DrawList.FontStyle;
 /// How heavy a widget's text is (`widgets.label`'s `weight`): drawn in
 /// the family's face of that weight (`Styles`), else, for semibold, its
 /// bold; bold without a bold face is made up (`Glyph.synthetic`).
-pub const Weight = enum { regular, semibold, bold };
+pub const Weight = enum { regular, medium, semibold, bold };
 
 /// A face's bold, italic and bold italic siblings (`Face.styles`), each
 /// registered in the GlyphCache like any face. Their own `styles` are
@@ -162,6 +162,9 @@ pub const Styles = struct {
     /// A weight between regular and bold (600): headings
     /// (`Weight.semibold`); without it, bold stands in.
     semibold: ?Face = null,
+    /// #1151: a weight just past regular (500, `Weight.medium`); without
+    /// it, regular stands in (never a made-up bold).
+    medium: ?Face = null,
     bold: ?Face = null,
     italic: ?Face = null,
     bold_italic: ?Face = null,
