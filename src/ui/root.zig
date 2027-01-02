@@ -480,6 +480,9 @@ pub const Settings = @import("core/Settings.zig");
 pub const Persisted = @import("core/Persisted.zig").Persisted;
 /// #1135: an app's typed back stack of screens (`core/router.zig`).
 pub const Router = @import("core/router.zig").Router;
+/// #1140: what zui tells an app author is wrong, one record (`core/diagnostic.zig`).
+pub const Diagnostic = @import("core/diagnostic.zig").Diagnostic;
+pub const diagnostic = @import("core/diagnostic.zig");
 pub const Routes = @import("core/router.zig").Routes;
 /// Undo and redo of an app's own changes, as commands grouped into
 /// steps; the Edit menu and Ctrl+Z go to a focused text widget first
@@ -640,6 +643,7 @@ test {
     _ = @import("core/Resource.zig");
     _ = @import("core/asset_cache.zig");
     _ = @import("core/router.zig");
+    _ = @import("core/diagnostic.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");

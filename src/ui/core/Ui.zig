@@ -225,6 +225,7 @@ pub const Style = @import("theme.zig").Style;
 const Id = @import("id.zig").Id;
 const keys = @import("../platform/key.zig");
 const Store = @import("store.zig").Store;
+const diagnostic = @import("diagnostic.zig");
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
 /// Focus groups: one Tab stop, arrows inside (`Frame.beginFocusGroup`).
@@ -486,6 +487,9 @@ style_missing: Missing = .{},
 /// `dev_warnings` counts them (a test's way to see one).
 dev_warned: Missing = .{},
 dev_warnings: u32 = 0,
+/// #1140: the diagnostics raised lately (the Debug checks'), for the
+/// debug server's `diagnostics`.
+diagnostics: diagnostic.Recent = .{},
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
@@ -1170,7 +1174,7 @@ pub const Frame = struct {
     /// built by hand, which don't warn.
     style_missing: ?*Missing = null,
     /// `Ui.dev_warned` and its count; null in frames built by hand.
-    dev: ?struct { warned: *Missing, count: *u32 } = null,
+    dev: ?struct { warned: *Missing, count: *u32, recent: *diagnostic.Recent } = null,
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
     system: *const System = &.{},
@@ -1670,7 +1674,7 @@ pub const Frame = struct {
         if (builtin.mode == .debug and cmd == .path) {
             // #1141: what it still borrows, on the caller's stack, is gone
             // once the caller returns: the render reads garbage.
-            if (onStack(cmd.path.segments.ptr)) f.devWarn(0x5e9, "a path's segments are on the stack: they're read when the frame is rendered, after the function that drew them returns. Copy them into the frame: `f.arena.dupe(Segment, &segments)`", .{});
+            if (onStack(cmd.path.segments.ptr)) f.devWarn(.stack_borrow, 0x5e9, "", "a path's segments", .{});
         }
         try f.list.add(f.arena, cmd);
         switch (c) {
@@ -1691,7 +1695,7 @@ pub const Frame = struct {
         for (f.semantics.nodes.items) |n| {
             if (n.id == .none) continue;
             const got = seen.getOrPut(f.arena, n.id) catch return;
-            if (got.found_existing) f.devWarn(@backingInt(n.id), "two widgets share one id (\"{s}\", a {t}): built twice from one call with the same key, their state and focus are one. Give each a key of its own (`.key = i`, or `ui.row().set(.key, i)` in the builder)", .{ n.label, n.role });
+            if (got.found_existing) f.devWarn(.duplicate_id, @backingInt(n.id), n.label, "a {t}", .{n.role});
         }
     }
 
@@ -1708,14 +1712,19 @@ pub const Frame = struct {
     /// #1141: a development check's message, once per `key` a run, in
     /// Debug builds only (`core`, warn): what the type system can't see,
     /// worded to say the fix. Nothing in other builds.
-    pub fn devWarn(f: *Frame, key: u64, comptime fmt: []const u8, args: anytype) void {
+    pub fn devWarn(f: *Frame, code: diagnostic.Code, key: u64, node: []const u8, comptime fmt: []const u8, args: anytype) void {
         if (builtin.mode != .debug) return;
         const d = f.dev orelse return;
         var k: [8]u8 = undefined;
-        std.mem.writeInt(u64, &k, key, .little);
+        std.mem.writeInt(u64, &k, key ^ @backingInt(code), .little);
         if (!d.warned.first(&k)) return;
         d.count.* += 1;
-        log.warn(fmt, args);
+        var buf: [diagnostic.Recent.max_text]u8 = undefined;
+        const message = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+        // #1140: one record, a line in the log, kept for tools.
+        const dg: diagnostic.Diagnostic = .{ .code = code, .message = message, .where = .{ .node = node, .window = @backingInt(f.window_id) } };
+        d.recent.add(dg);
+        log.warn("{f}", .{dg});
     }
 
     /// Slices a path command borrows, at most this long, copied by `draw`.
@@ -3136,7 +3145,11 @@ pub const Frame = struct {
     /// of that name, warned of once a name (`core`).
     pub fn style(f: *Frame, name: []const u8) ?Style {
         if (f.styles) |set| if (set.get(name)) |st| return st;
-        if (builtin.mode == .debug) if (f.style_missing) |m| if (m.first(name)) log.warn("no style named \"{s}\"", .{name});
+        if (builtin.mode == .debug) if (f.style_missing) |m| if (m.first(name)) {
+            const dg: diagnostic.Diagnostic = .{ .code = .unknown_style, .message = name, .where = .{ .window = @backingInt(f.window_id) } };
+            if (f.dev) |d| d.recent.add(dg);
+            log.warn("{f}", .{dg});
+        };
         return null;
     }
 
@@ -4728,6 +4741,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (ui.debug) |d| {
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
             d.values = &ui.values;
+            d.diagnostics = &ui.diagnostics;
             d.methods = &ui.methods;
             d.read_only = ui.debug_read_only;
             d.read_only_from = &ui.debug_read_only; // read at each request
@@ -6368,7 +6382,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .styles = ui.styles,
         .styles_slot = &ui.styles,
         .style_missing = &ui.style_missing,
-        .dev = .{ .warned = &ui.dev_warned, .count = &ui.dev_warnings },
+        .dev = .{ .warned = &ui.dev_warned, .count = &ui.dev_warnings, .recent = &ui.diagnostics },
         .high_contrast = ui.high_contrast orelse (ui.system.contrast == .high),
         .accent = if (ui.follow_system) ui.system.accent else null,
         .contrast_warned = &ui.contrast_warned,

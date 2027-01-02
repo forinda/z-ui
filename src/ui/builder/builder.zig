@@ -2585,8 +2585,8 @@ pub fn Ui(comptime App: type) type {
                 // #1141: a widget its parent left no room: drawn nowhere,
                 // taking no click, with nothing said of why.
                 .row, .column, .grid, .dialog, .separator, .custom, .component, .navigation, .navigation_split => {},
-                .label => if (a.text.len > 0) f.devWarn(a.path, "builder: a label (\"{s}\") is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.text, r.w, r.h }),
-                else => f.devWarn(a.path, "builder: a {t} is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.kind, r.w, r.h }),
+                .label => if (a.text.len > 0) f.devWarn(.no_room, a.path, a.text, "a label {d}x{d} px", .{ r.w, r.h }),
+                else => f.devWarn(.no_room, a.path, a.text, "a {t} {d}x{d} px", .{ a.kind, r.w, r.h }),
             };
             switch (a.kind) {
                 inline else => |k| {

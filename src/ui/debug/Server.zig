@@ -192,6 +192,9 @@ pid: i32 = 0,
 /// The app's values the console reads and sets (#946, `Ui.values`):
 /// `run` sets it before each poll.
 values: ?*Values = null,
+/// #1140: the diagnostics the app raised lately (`Ui.diagnostics`), for
+/// `diagnostics`; set by `Ui.run` before each poll.
+diagnostics: ?*const @import("../core/diagnostic.zig").Recent = null,
 /// The app's own methods (#1027, `Ui.methods`): `run` sets it before
 /// each poll.
 methods: ?*Methods = null,
@@ -1390,6 +1393,10 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyResult(client, id, About{ .app_id = s.appId(), .pid = s.pid, .title = title, .windows = targets.len });
         return false;
     }
+    if (std.mem.eql(u8, m, "diagnostics")) {
+        try s.replyResult(client, id, DiagnosticList{ .recent = s.diagnostics });
+        return false;
+    }
     if (std.mem.eql(u8, m, "values")) {
         try s.replyResult(client, id, ValueList{ .values = s.values });
         return false;
@@ -1643,6 +1650,26 @@ const ValueJson = struct {
             try w.objectField("cut");
             try w.write(true);
         }
+        try w.endObject();
+    }
+};
+
+/// #1140: `diagnostics`' answer: `{total, items: [diagnostic JSON]}`.
+const DiagnosticList = struct {
+    recent: ?*const @import("../core/diagnostic.zig").Recent,
+
+    pub fn jsonStringify(x: DiagnosticList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("total");
+        try w.write(if (x.recent) |r| r.total else 0);
+        try w.objectField("items");
+        try w.beginArray();
+        if (x.recent) |r| for (r.slice()) |*st| {
+            try w.beginWriteRaw();
+            st.diagnostic().writeJson(w.writer) catch return error.WriteFailed;
+            w.endWriteRaw();
+        };
+        try w.endArray();
         try w.endObject();
     }
 };
