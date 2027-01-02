@@ -117,6 +117,10 @@ pub const preview = @import("preview.zig").preview;
 pub const Preview = @import("preview.zig").Preview;
 pub const PreviewOptions = @import("preview.zig").Options;
 pub const mediaPlayer = @import("media_player.zig").mediaPlayer;
+/// #1137: what an app shows before its document (`start_screen.zig`).
+pub const startScreen = @import("start_screen.zig").startScreen;
+pub const StartScreenOptions = @import("start_screen.zig").Options;
+pub const StartEntry = @import("start_screen.zig").Entry;
 pub const MediaPlayer = @import("media_player.zig").MediaPlayer;
 pub const MediaPlayerOptions = @import("media_player.zig").Options;
 pub const Pixels = image_mod.Pixels;

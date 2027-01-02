@@ -896,6 +896,7 @@ test {
     _ = @import("widgets/pdf_view.zig");
     _ = @import("widgets/preview.zig");
     _ = @import("widgets/media_player.zig");
+    _ = @import("widgets/start_screen.zig");
     _ = @import("widgets/gutter.zig");
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/step_indicator.zig");

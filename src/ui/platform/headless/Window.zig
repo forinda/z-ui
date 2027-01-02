@@ -130,6 +130,8 @@ export_handle: ?[]const u8 = null,
 /// The window it is a dialog of (`setDialog`), and whether modal to it.
 dialog_of: ?*Window = null,
 modal: bool = false,
+/// #1137: `setSplash` asked.
+splash: bool = false,
 /// The wall-clock timer (`setWallTimer`), in ns since 1970; null when
 /// disarmed.
 wall_timer: ?i96 = null,
@@ -575,6 +577,11 @@ pub fn activateLaunch(w: *Window, token: []const u8, startup_id: []const u8) Err
 
 /// Keeps what a Wayland window would tell the compositor: a dialog of
 /// `parent` (`dialog_of`), `modal` to it.
+/// #1137: a splash screen, recorded.
+pub fn setSplash(w: *Window) Error!void {
+    w.splash = true;
+}
+
 pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
     w.dialog_of = parent;
     w.modal = modal;

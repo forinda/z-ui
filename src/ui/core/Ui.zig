@@ -584,6 +584,9 @@ zoom: f32 = 1,
 /// (`WindowOptions.zoom`), else null: the main window's. Set it for that
 /// window from its frames.
 window_zoom: ?f32 = null,
+/// #1137: the window whose frame is being built is a splash screen
+/// (`WindowOptions.splash`): no title bar or borders of zui's.
+splash: bool = false,
 /// What the focused widget took in the last frame (`Frame.canEdit`).
 edit_caps: EditCaps = .empty,
 
@@ -707,6 +710,13 @@ pub const WindowOptions = struct {
     /// system has none it doesn't open (`Frame.windowOpen` false). Its
     /// strings are copied.
     layer: ?platform_frame.Layer = null,
+    /// #1137: a splash screen while the app loads: fixed at its size,
+    /// undecorated (no title bar of the system's or zui's), never taking
+    /// the focus where the system can say so (X11's
+    /// `_NET_WM_WINDOW_TYPE_SPLASH`); closed by `run` as soon as another
+    /// window (not a splash) shows a frame. A fast first frame stays the
+    /// better start: open one only when loading takes seconds.
+    splash: bool = false,
 };
 
 /// The app's windows besides the main one (`Ui.windows`): those asked
@@ -921,6 +931,7 @@ const PerWindow = struct {
     keep_awake: Inhibit = .{},
     awake_reason: []const u8 = "",
     window_zoom: ?f32 = null,
+    splash: bool = false,
     edit_caps: EditCaps = .empty,
     debug_focus: Id = .none,
     debug_focus_found: bool = false,
@@ -3777,7 +3788,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         f.popup_native = true;
         f.popup_places = try window.popupPlaces(f.arena);
     };
-    const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
+    const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen and !ui.splash;
     // zui's own frame (title bar, borders) at the window's scale: the
     // zoom is the app's content, as browsers and GNOME apps keep theirs.
     const zoomed = f.scale;
@@ -4999,6 +5010,12 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             continue;
         };
         x.loop.window_frame = windowFrameOf(w);
+        if (o.splash and o.layer == null) {
+            x.state.splash = true;
+            if (@hasDecl(W, "setDecorations")) w.setDecorations(.client) catch {};
+            if (@hasDecl(W, "setLimits")) w.setLimits(.{ .min_width = o.width, .min_height = o.height, .max_width = o.width, .max_height = o.height }) catch {};
+            if (@hasDecl(W, "setSplash")) w.setSplash() catch |err| log.info("a splash screen's type not set: {t}", .{err});
+        }
         // A dialog of another window: the main one (`window`) or one open.
         if (@hasDecl(W, "setDialog")) if (o.layer == null) if (o.parent) |pid| {
             const parent: ?*W = if (pid == .main) window else if (ws.find(pid)) |px| (if (px.kind == kindOf(W)) @as(*W, @ptrCast(@alignCast(px.window))) else null) else null;
@@ -5628,6 +5645,10 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         const t3: std.Io.Timestamp = .now(io, .awake);
         if (area != null) { // shown: a frame that changed nothing wasn't
             ui.frames_shown += 1;
+            // #1137: another window shows: the splash screens go.
+            if (!ui.splash) for (ui.windows.open.items) |x| if (x.state.splash) {
+                x.close_now = true;
+            };
             ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3) };
             ui.frame_times.add(ui.last_frame);
             if (ui.debug) |d| d.note(.{ .frame = .{
@@ -14517,4 +14538,21 @@ test "#1141: Debug checks: a path's segments on the stack, and one widget's id b
     try Drawn.twice(&f);
     try f.end();
     try testing.expectEqual(2, t.ui.dev_warnings);
+}
+
+test "#1137: a splash window opens fixed, undecorated, marked a splash; it goes once another window shows a frame" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    const splash = try ui.openWindow(.{ .title = "Loading", .width = 6, .height = 3, .splash = true });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    // The main window showed its first frame on that turn: the splash is
+    // closed on the next.
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expect(!ui.windows.isOpen(splash));
 }
