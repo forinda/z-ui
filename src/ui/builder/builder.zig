@@ -253,6 +253,14 @@ pub const Common = struct {
     cell_cross_align: layout.Align = .stretch,
     /// Shown by the node's widget on hover or focus (`widgets.tooltip`).
     tooltip: []const u8 = "",
+    /// #1153: space outside it, logical px (negative overlaps what's
+    /// beside it).
+    margin: layout.Padding = .{},
+    /// #1153: over its parent, out of its flow (`layout.Overlay`; offsets
+    /// logical px): an avatar over a cover, a badge over a tile.
+    overlay: ?layout.Overlay = null,
+    /// #1153: its height its width over this (16.0 / 9.0).
+    aspect: ?f32 = null,
 };
 
 /// What every container has. `cut`: children not wholly inside it
@@ -276,6 +284,10 @@ pub const SplitNav = struct {
 pub const Flex = struct {
     main_align: layout.Align = .start,
     cross_align: layout.Align = .start,
+    /// #1153: children of one length, sharing it (tabs).
+    equal: bool = false,
+    /// #1153: narrower than this (logical px), stacked as a column.
+    switch_below: ?f32 = null,
 };
 
 /// Columns' own (and what lays its children in one: scroll views,
@@ -2229,7 +2241,9 @@ pub fn Ui(comptime App: type) type {
                     if (k == .tabs and a.labels.len != a.kids.items.len) return error.TabsWithoutPages;
                     if (comptime @hasField(Props(k), "style")) try f.pushStyle(p.style);
                     defer if (comptime @hasField(Props(k), "style")) f.pop();
-                    var st: layout.Style = .{ .width = scaled(p.width, s), .height = scaled(p.height, s), .cell = cell };
+                    var st: layout.Style = .{ .width = scaled(p.width, s), .height = scaled(p.height, s), .cell = cell, .aspect = p.aspect };
+                    st.margin = .{ .left = p.margin.left * s, .top = p.margin.top * s, .right = p.margin.right * s, .bottom = p.margin.bottom * s };
+                    if (p.overlay) |o| st.overlay = .{ .h = o.h, .v = o.v, .x = o.x * s, .y = o.y * s };
                     st.cell.main_align = p.cell_main_align;
                     st.cell.cross_align = p.cell_cross_align;
                     const ch = w.controlHeight(f);
@@ -2243,7 +2257,11 @@ pub fn Ui(comptime App: type) type {
                             st.dir = if (k == .row) .row else .column;
                             st.main_align = p.main_align;
                             st.cross_align = p.cross_align;
-                            if (k == .row) st.wrap = p.wrap;
+                            if (k == .row) {
+                                st.wrap = p.wrap;
+                                st.equal = p.equal;
+                                if (p.switch_below) |b| st.switch_below = b * s;
+                            }
                         },
                         .dialog, .tabs => st.dir = .column,
                         .field => {
