@@ -1038,6 +1038,9 @@ pub const Style = struct {
     transition: ?Transition = null,
     /// What's behind the box blurred and tinted through it (#956).
     backdrop: ?Backdrop = null,
+    /// #1154: the whole box's opacity (0..1) before any state's: 0 with
+    /// a `group_hover` of 1 is an overlay shown on its group's hover.
+    opacity: ?f32 = null,
 
     /// Gradient stops a paint draws at most; past it left out.
     pub const max_stops = 8;
@@ -1105,6 +1108,12 @@ pub const Style = struct {
         /// Checked, chosen, selected: a tab shown, a row picked, a
         /// segment on.
         checked: ?Variant = null,
+        /// #1154: while the group around it (a card, a tile) is hovered
+        /// (Tailwind's `group-hover`): a tile's overlay shown.
+        group_hover: ?Variant = null,
+        /// #1154: while the keyboard's focus is anywhere in its group
+        /// (CSS's `:focus-within` on the group): the same shown by keys.
+        group_focus: ?Variant = null,
     };
 
     /// CSS's transform as one shape (#954): about `origin` (fractions of
@@ -1130,7 +1139,11 @@ pub const Style = struct {
         disabled: bool = false,
         /// Checked, chosen, selected, on.
         checked: bool = false,
-        _: u3 = 0,
+        /// #1154: the group it's in (`Frame.beginGroup`) is hovered.
+        group_hover: bool = false,
+        /// #1154: the keyboard's focus is in its group (focus within).
+        group_focus: bool = false,
+        _: u1 = 0,
     };
 
     /// A style in a state (`resolve`).
@@ -1161,9 +1174,9 @@ pub const Style = struct {
     /// checked variant's, else none, so the widget's own selection fill
     /// shows.
     pub fn resolve(s: Style, st: State) Resolved {
-        var out: Resolved = .{ .style = s };
+        var out: Resolved = .{ .style = s, .opacity = s.opacity orelse 1 };
         out.style.states = .{};
-        inline for (.{ "checked", "focused", "hover", "pressed", "disabled" }) |name| if (@field(st, name)) if (@field(s.states, name)) |v| {
+        inline for (.{ "checked", "group_hover", "group_focus", "focused", "hover", "pressed", "disabled" }) |name| if (@field(st, name)) if (@field(s.states, name)) |v| {
             inline for (@typeInfo(ColorOverrides).@"struct".field_names) |c|
                 if (@field(v.colors, c)) |col| {
                     @field(out.style.colors, c) = col;
@@ -1221,7 +1234,7 @@ pub const Style = struct {
     /// `std.meta.eql` compares slices by their address.
     pub fn isEmpty(s: Style) bool {
         if (s.hasTokens() or s.shadows.len > 0) return false;
-        if (s.background != null or s.border != null or s.outline != null or s.transform != null or s.transition != null or s.backdrop != null) return false;
+        if (s.background != null or s.border != null or s.outline != null or s.transform != null or s.transition != null or s.backdrop != null or s.opacity != null) return false;
         inline for (@typeInfo(States).@"struct".field_names) |name|
             if (@field(s.states, name) != null) return false;
         return true;
@@ -1322,6 +1335,16 @@ fn mergeable(comptime T: type) bool {
         }
     }
     return true;
+}
+
+test "#1154: a group's hover and focus-within variants; a base opacity" {
+    const tile: Style = .{ .opacity = 0, .states = .{ .group_hover = .{ .opacity = 1 }, .group_focus = .{ .opacity = 1 } } };
+    try std.testing.expectEqual(@as(f32, 0), tile.resolve(.{}).opacity);
+    try std.testing.expectEqual(@as(f32, 1), tile.resolve(.{ .group_hover = true }).opacity);
+    try std.testing.expectEqual(@as(f32, 1), tile.resolve(.{ .group_focus = true }).opacity);
+    // A state of its own over the group's.
+    const own: Style = .{ .states = .{ .group_hover = .{ .opacity = 0.5 }, .hover = .{ .opacity = 0.8 } } };
+    try std.testing.expectEqual(@as(f32, 0.8), own.resolve(.{ .group_hover = true, .hover = true }).opacity);
 }
 
 test "#1152: a style laid over another: what the top sets wins, variants merged" {

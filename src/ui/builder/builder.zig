@@ -261,6 +261,10 @@ pub const Common = struct {
     overlay: ?layout.Overlay = null,
     /// #1153: its height its width over this (16.0 / 9.0).
     aspect: ?f32 = null,
+    /// #1154: a group: while it's hovered, or the keyboard's focus is in
+    /// it, the styles of what's inside take their `group_hover` and
+    /// `group_focus` variants (a tile's overlay shown).
+    group: bool = false,
 };
 
 /// What every container has. `cut`: children not wholly inside it
@@ -2599,6 +2603,12 @@ pub fn Ui(comptime App: type) type {
         fn build(ui: *Self, l: *const layout.Layout, a: *Any) anyerror!void {
             // #1143: counted, with its time (its children's in it), while asked.
             // #1144: and a span of the profile, while one's taken.
+            // #1154: a group around what it builds.
+            const grouped = a.node != .none and switch (a.kind) {
+                inline else => |k| if (comptime @hasField(Props(k), "group")) Of(k).propsOf(a).group else false,
+            };
+            if (grouped) _ = try ui.f.beginGroup(ui.f.id(@src(), a.path), l.rect(a.node));
+            defer if (grouped) ui.f.endGroup();
             if (ui.f.counts != null or ui.f.profile != null) {
                 const t0: ?std.Io.Timestamp = if (ui.f.io) |io| .now(io, .awake) else null;
                 try ui.buildKind(l, a);

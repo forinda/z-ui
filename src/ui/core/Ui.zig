@@ -1157,6 +1157,8 @@ pub const Frame = struct {
     profile: ?*profile_.Profile = null,
     /// #1146: where the builder records its nodes for the inspector.
     inspector: ?*inspect_.Inspector = null,
+    /// #1154: the groups open (`beginGroup`), innermost last.
+    groups: std.ArrayList(Group) = .empty,
     /// Set by `redrawIn`: a frame this many milliseconds from now.
     redraw_in: ?u32 = null,
     /// Set by `redrawAt`: a frame at this wall-clock time.
@@ -3383,6 +3385,33 @@ pub const Frame = struct {
         errdefer _ = f.withins.pop();
         try in.add(.{ .id = widget, .rect = rect, .sense = .{ .within = true }, .tab_stop = false });
         return f.interaction(widget);
+    }
+
+    /// #1154: what a group's widgets see of it (`Style.State.group_hover`,
+    /// `group_focus`).
+    pub const Group = struct { hover: bool = false, focus_within: bool = false };
+
+    /// #1154: starts a group: `beginWithin` (its range hovered over its
+    /// own widgets too), and its hover and focus-within told to the
+    /// styles of what's built inside until `endGroup`. Nested: the
+    /// innermost's.
+    pub fn beginGroup(f: *Frame, widget: Id, rect: DrawList.Rect) error{OutOfMemory}!Group {
+        const i = try f.beginWithin(widget, rect);
+        errdefer f.endWithin();
+        const g: Group = .{ .hover = i.hovered, .focus_within = f.input.?.holdsFocus(widget) and f.focusVisible() };
+        try f.groups.append(f.arena, g);
+        return g;
+    }
+
+    /// Ends the innermost `beginGroup`.
+    pub fn endGroup(f: *Frame) void {
+        _ = f.groups.pop();
+        f.endWithin();
+    }
+
+    /// #1154: the innermost group's state; none outside any.
+    pub fn groupState(f: *const Frame) Group {
+        return if (f.groups.items.len > 0) f.groups.items[f.groups.items.len - 1] else .{};
     }
 
     /// Ends the innermost `beginWithin`.

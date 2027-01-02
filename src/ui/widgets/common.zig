@@ -252,7 +252,8 @@ pub const Styled = struct {
 /// widget says of itself.
 /// Held is held and over it: a press dragged off shows it no more.
 pub fn stateOf(f: *const Ui.Frame, i: Interaction, disabled: bool, checked: bool) Style.State {
-    return .{ .hover = i.hovered and !disabled, .pressed = i.active and i.hovered and !disabled, .focused = i.focused and f.focusVisible(), .disabled = disabled, .checked = checked };
+    const g = f.groupState();
+    return .{ .hover = i.hovered and !disabled, .pressed = i.active and i.hovered and !disabled, .focused = i.focused and f.focusVisible(), .disabled = disabled, .checked = checked, .group_hover = g.hover and !disabled, .group_focus = g.focus_within and !disabled };
 }
 
 /// Starts a widget's style (#952, #953): `style` in state `st`
