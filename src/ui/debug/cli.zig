@@ -54,6 +54,8 @@ pub const usage =
     \\  logs [-l level] [-s scope,..] its log, followed
     \\  events [--kinds k,..] [-w id] what it hears and does, followed
     \\  frames [-w id]                each frame's times by phase and why, followed
+    \\  counts [on|off|reset]         builds per node: built, skipped, time
+    \\  overlay <damage|widgets|all|off>  outlines over each frame shown
     \\  action [-w id] <name>         fires one of its actions
     \\  get <name>, set <name> <value>  its values
     \\  methods                       its own methods: name, writes, what
@@ -116,7 +118,7 @@ const Opts = struct {
     pos: []const []const u8 = &.{},
 };
 
-const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, action, get, set, methods, call };
+const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, action, get, set, methods, call };
 
 fn Cli(comptime Fwd: type) type {
     return struct {
@@ -143,6 +145,8 @@ fn Cli(comptime Fwd: type) type {
             const want: [2]usize = switch (cmd) {
                 .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events, .frames, .methods => .{ 0, 0 },
                 .call => .{ 1, 2 },
+                .counts => .{ 0, 1 },
+                .overlay => .{ 1, 1 },
                 .shot, .tap, .key, .action, .get => .{ 1, 1 },
                 .scroll => .{ 2, 3 },
                 .set => .{ 2, 2 },
@@ -159,6 +163,8 @@ fn Cli(comptime Fwd: type) type {
                 .key => if (try c.keyParams(rest[0]) == null) return 2,
                 .scroll => for (rest[1..]) |d| if (number(d) == null) return c.usageError("scroll: not a number of pixels: {s}", .{d}),
                 .call => if (try c.callParams(rest) == null) return 2,
+                .counts => if (rest.len == 1 and countsParams(rest[0]) == null) return c.usageError("counts: on, off or reset, not {s}", .{rest[0]}),
+                .overlay => if (overlayParams(rest[0]) == null) return c.usageError("overlay: damage, widgets, all or off, not {s}", .{rest[0]}),
                 else => {},
             }
             if (!try c.pick(apps)) return 3;
@@ -180,6 +186,8 @@ fn Cli(comptime Fwd: type) type {
                 .set => c.set(rest[0], rest[1]),
                 .methods => c.show("methods", "{}", showMethods),
                 .call => c.callApp(rest[0], (try c.callParams(rest)).?),
+                .counts => c.show("counts", if (rest.len == 0) "{}" else countsParams(rest[0]).?, showPretty),
+                .overlay => c.show("overlay", overlayParams(rest[0]).?, showPretty),
                 .logs, .events, .frames => c.follow(cmd),
             };
         }
@@ -720,6 +728,23 @@ const Sink = struct {
         try s.out.writeByte('\n');
     }
 };
+
+/// `counts`' words as its params (#1143).
+fn countsParams(word: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, word, "on")) return "{\"on\":true}";
+    if (std.mem.eql(u8, word, "off")) return "{\"on\":false}";
+    if (std.mem.eql(u8, word, "reset")) return "{\"reset\":true}";
+    return null;
+}
+
+/// `overlay`'s words as its params (#1143).
+fn overlayParams(word: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, word, "damage")) return "{\"damage\":true,\"widgets\":false}";
+    if (std.mem.eql(u8, word, "widgets")) return "{\"damage\":false,\"widgets\":true}";
+    if (std.mem.eql(u8, word, "all")) return "{\"damage\":true,\"widgets\":true}";
+    if (std.mem.eql(u8, word, "off")) return "{\"damage\":false,\"widgets\":false}";
+    return null;
+}
 
 /// How deep a reply `stats` or `get` pretty-prints may nest (std.json's
 /// writer asserts 256 levels at most).

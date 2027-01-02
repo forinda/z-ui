@@ -1207,6 +1207,39 @@ test "#1142: frames lists frames alone with why each was built; kinds refused" {
     try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
 }
 
+test "#1143: counts turn on, reset and off; overlay set; bad params refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"counts\",\"params\":{\"on\":true}}");
+    try runFields(&s, &app);
+    const on = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expect(on.get("on").?.bool);
+    try testing.expect(on.get("nodes").? == .array);
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"counts\",\"params\":{\"reset\":true}}");
+    try runFields(&s, &app);
+    try testing.expectEqual(0, (try s.reply(arena)).object.get("result").?.object.get("frames").?.integer);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"counts\",\"params\":{\"on\":false}}");
+    try runFields(&s, &app);
+    try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"overlay\",\"params\":{\"damage\":true}}");
+    try runFields(&s, &app);
+    const o = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expect(o.get("damage").?.bool and !o.get("widgets").?.bool);
+    for ([_][]const u8{ "counts\",\"params\":{\"on\":1}", "overlay\",\"params\":{\"widgets\":\"yes\"}" }, 10..) |m, i| {
+        var line: [256]u8 = undefined;
+        s.send(try std.fmt.bufPrint(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}}}", .{ i, m }));
+    }
+    try runFields(&s, &app);
+    for (0..2) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
 test "#943: text typed only for a client asking for it, never in a backlog; nothing routed to a password field" {
     var s: Setup = .{};
     try s.init();

@@ -129,6 +129,8 @@ const sock = @import("sock.zig");
 const Events = @import("events.zig");
 const Values = @import("Values.zig");
 const Methods = @import("Methods.zig");
+const Counts = @import("../core/counts.zig").Counts;
+const Overlay = @import("../core/Ui.zig").Overlay;
 const action = @import("../core/action.zig");
 
 /// What `note` takes (#943).
@@ -195,6 +197,12 @@ values: ?*Values = null,
 /// #1140: the diagnostics the app raised lately (`Ui.diagnostics`), for
 /// `diagnostics`; set by `Ui.run` before each poll.
 diagnostics: ?*const @import("../core/diagnostic.zig").Recent = null,
+/// #1143: the build counts (`Ui.counts`) and the overlay (`Ui.overlay`),
+/// for `counts` and `overlay`; set by `Ui.run` before each poll.
+counts: ?*Counts = null,
+overlay: ?*Overlay = null,
+/// The overlay changed since `Ui.run` last looked: a frame shows it.
+overlay_changed: bool = false,
 /// The app's own methods (#1027, `Ui.methods`): `run` sets it before
 /// each poll.
 methods: ?*Methods = null,
@@ -1407,6 +1415,8 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyResult(client, id, About{ .app_id = s.appId(), .pid = s.pid, .title = title, .windows = targets.len });
         return false;
     }
+    if (std.mem.eql(u8, m, "counts")) return s.countsRequest(client, id, arena, params);
+    if (std.mem.eql(u8, m, "overlay")) return s.overlayRequest(client, id, params);
     if (std.mem.eql(u8, m, "diagnostics")) {
         try s.replyResult(client, id, DiagnosticList{ .recent = s.diagnostics });
         return false;
@@ -1624,6 +1634,44 @@ fn number(params: ?std.json.ObjectMap, name: []const u8) ?f32 {
 
 fn has(params: ?std.json.ObjectMap, name: []const u8) bool {
     return if (params) |p| p.get(name) != null else false;
+}
+
+/// A bool param: `.absent` when not given, `.bad` when not a bool.
+fn boolParam(params: ?std.json.ObjectMap, name: []const u8) union(enum) { absent, bad, v: bool } {
+    const p = params orelse return .absent;
+    const v = p.get(name) orelse return .absent;
+    return if (v == .bool) .{ .v = v.bool } else .bad;
+}
+
+/// #1143: `counts {on?, reset?}`: turns counting on or off, resets it,
+/// then answers `{on, frames, dropped, nodes: [{id, kind, text, built,
+/// skipped, ns}]}`, the most built first.
+fn countsRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    const on = boolParam(params, "on");
+    const reset = boolParam(params, "reset");
+    if (on == .bad or reset == .bad) return s.invalid(client, id);
+    const c = s.counts orelse return s.fail(client, id, -32000, "no counts in this app");
+    switch (on) {
+        .v => |v| c.set(v),
+        else => {},
+    }
+    if (reset == .v and reset.v) c.reset();
+    try s.replyResult(client, id, .{ .on = c.on, .frames = c.frames, .dropped = c.dropped, .nodes = try c.list(arena) });
+    return false;
+}
+
+/// #1143: `overlay {damage?, widgets?}`: what's outlined over each frame
+/// shown; answers the overlay as it is then.
+fn overlayRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    const damage = boolParam(params, "damage");
+    const widgets = boolParam(params, "widgets");
+    if (damage == .bad or widgets == .bad) return s.invalid(client, id);
+    const o = s.overlay orelse return s.fail(client, id, -32000, "no overlay in this app");
+    if (damage == .v) o.damage = damage.v;
+    if (widgets == .v) o.widgets = widgets.v;
+    s.overlay_changed = s.overlay_changed or damage == .v or widgets == .v;
+    try s.replyResult(client, id, o.*);
+    return false;
 }
 
 fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {

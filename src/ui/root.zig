@@ -644,6 +644,7 @@ test {
     _ = @import("core/asset_cache.zig");
     _ = @import("core/router.zig");
     _ = @import("core/diagnostic.zig");
+    _ = @import("core/counts.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");

@@ -2572,7 +2572,13 @@ pub fn Ui(comptime App: type) type {
         /// Builds `a`'s widget at its rect, then what's under it, then
         /// its tooltip.
         fn build(ui: *Self, l: *const layout.Layout, a: *Any) anyerror!void {
-            try ui.buildKind(l, a);
+            // #1143: counted, with its time (its children's in it), while asked.
+            if (ui.f.counts) |counts| {
+                const t0: ?std.Io.Timestamp = if (ui.f.io) |io| .now(io, .awake) else null;
+                try ui.buildKind(l, a);
+                const spent: u64 = if (t0) |t| @intCast(@max(0, t.durationTo(.now(ui.f.io.?, .awake)).toNanoseconds())) else 0;
+                counts.built(a.path, @tagName(a.kind), a.text, spent);
+            } else try ui.buildKind(l, a);
             if (a.kind == .dialog and a.node == .none) return;
             switch (a.kind) {
                 inline else => |k| {
@@ -5988,6 +5994,49 @@ test "#1141: a builder widget its parent leaves no room is warned of in Debug, o
         try f.end();
     }
     try testing.expectEqual(1, t.ui.dev_warnings);
+}
+
+test "#1143: each node built counted while counting is on, frames that skip it too" {
+    const App = struct {
+        show: bool = true,
+        pub const Msg = enum { none };
+        pub fn update(_: *@This(), _: Msg) void {}
+        fn screen(app: *const @This(), ui: *Ui(@This())) void {
+            if (app.show) {
+                _ = ui.root().mount(.{ ui.label("Hello"), ui.label("There") });
+            } else _ = ui.root().mount(.{ui.label("Hello")});
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: App = .{};
+    t.ui.counts.set(true);
+    for (0..3) |i| {
+        app.show = i != 1;
+        var f = try t.frame(200, 100, 1);
+        try render(&f, &app, App.screen);
+        try f.end();
+    }
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const got = try t.ui.counts.list(arena_state.allocator());
+    var there: ?@import("../core/counts.zig").Entry = null;
+    var hello: u64 = 0;
+    for (got) |l| {
+        const text = l.entry.text[0..l.entry.text_len];
+        if (std.mem.eql(u8, text, "There")) there = l.entry;
+        if (std.mem.eql(u8, text, "Hello")) hello = l.entry.built;
+    }
+    try testing.expectEqual(3, hello);
+    try testing.expectEqual(2, there.?.built);
+    try testing.expectEqual(1, there.?.skipped);
+    // Off: nothing counted, nothing kept.
+    t.ui.counts.set(false);
+    var f = try t.frame(200, 100, 1);
+    try render(&f, &app, App.screen);
+    try f.end();
+    try testing.expectEqual(0, t.ui.counts.map.count());
 }
 
 const semantics = @import("../core/semantics.zig");

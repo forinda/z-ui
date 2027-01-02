@@ -226,6 +226,7 @@ const Id = @import("id.zig").Id;
 const keys = @import("../platform/key.zig");
 const Store = @import("store.zig").Store;
 const diagnostic = @import("diagnostic.zig");
+const counts_ = @import("counts.zig");
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
 /// Focus groups: one Tab stop, arrows inside (`Frame.beginFocusGroup`).
@@ -490,6 +491,16 @@ dev_warnings: u32 = 0,
 /// #1140: the diagnostics raised lately (the Debug checks'), for the
 /// debug server's `diagnostics`.
 diagnostics: diagnostic.Recent = .{},
+/// #1143: build counts per builder node, off until asked
+/// (`Counts.set`, the debug server's `counts`).
+counts: counts_.Counts,
+/// #1143: outlines drawn over each frame shown (the debug server's
+/// `overlay`): what it repainted, the widgets it built.
+overlay: Overlay = .{},
+/// #1143: the window areas the last overlay outlined: repainted with
+/// the next frame, so none stays on screen.
+overlay_drawn: [Damage.Region.max_areas]Damage.Area = undefined,
+overlay_drawn_len: usize = 0,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
@@ -1129,6 +1140,8 @@ pub const Frame = struct {
     redraw: bool = false,
     /// #1142: time the builder spent laying out this frame, in ns.
     layout_ns: u64 = 0,
+    /// #1143: where the builder counts its nodes, while counting is on.
+    counts: ?*counts_.Counts = null,
     /// Set by `redrawIn`: a frame this many milliseconds from now.
     redraw_in: ?u32 = null,
     /// Set by `redrawAt`: a frame at this wall-clock time.
@@ -3672,7 +3685,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa), .methods = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa), .methods = .init(gpa), .counts = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -4292,6 +4305,7 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []const u8, args: []const []const u8) error{OutOfMemory}!Instance {
     if (ui.app_id.len == 0) { // #944: the debug socket's name
         ui.gpa.free(ui.app_id_copy);
+        ui.counts.deinit();
         ui.app_id_copy = try ui.gpa.dupe(u8, app_id);
         ui.app_id = ui.app_id_copy;
     }
@@ -4801,10 +4815,18 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
             d.values = &ui.values;
             d.diagnostics = &ui.diagnostics;
+            d.counts = &ui.counts;
+            d.overlay = &ui.overlay;
             d.methods = &ui.methods;
             d.read_only = ui.debug_read_only;
             d.read_only_from = &ui.debug_read_only; // read at each request
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
+                main.touch();
+                ui.markOthers(null);
+            }
+            // #1143: an overlay turned on or off shows at once.
+            if (d.overlay_changed) {
+                d.overlay_changed = false;
                 main.touch();
                 ui.markOthers(null);
             }
@@ -5735,12 +5757,30 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         const glyphs_changed = if (ui.drawn_glyphs) |d| !d.eql(glyphs_now) else false;
         ui.drawn_glyphs = glyphs_now;
         const area = try ui.damage.next(ui.gpa, f.list.commands.items, px.buffer, px.width, px.height, .{
-            .force = window.needsCommit() or glyphs_changed,
+            .force = window.needsCommit() or glyphs_changed or ui.overlay.widgets or (ui.overlay_drawn_len > 0 and !ui.overlay.on()),
             .fonts = ui.glyphs.fonts.items,
         });
+        // #1143: the areas shown: the damage and, under an overlay, where
+        // the last one drew (repainted, so no outline stays).
+        var shown_areas: [2 * Damage.Region.max_areas]Damage.Area = undefined;
+        var shown_len: usize = 0;
         if (area) |region| {
             var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
-            for (region.slice()) |a| try ui.renderArea(&f, &b, a);
+            for (region.slice()) |a| {
+                try ui.renderArea(&f, &b, a);
+                shown_areas[shown_len] = a;
+                shown_len += 1;
+            }
+            if (ui.overlay.on()) {
+                for (ui.overlay_drawn[0..ui.overlay_drawn_len]) |a| {
+                    try ui.renderArea(&f, &b, a);
+                    shown_areas[shown_len] = a;
+                    shown_len += 1;
+                }
+                drawOverlay(ui.overlay, &b, region.slice(), ui.input.next.items, px.scale);
+                ui.overlay_drawn_len = region.len;
+                @memcpy(ui.overlay_drawn[0..region.len], region.slice());
+            } else ui.overlay_drawn_len = 0;
         }
         // ponytail: shrunk images (like text runs, `begin`) are kept by
         // the main window's frames: one only another window draws is
@@ -5748,11 +5788,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // over every window's frame, if apps draw big pictures there.
         if (ui.building == ui.windows.hearer()) ui.images.sweep(f.list.commands.items);
         const t2: std.Io.Timestamp = .now(io, .awake);
-        if (area) |region| {
+        if (area != null) {
             const WindowArea = W.Area;
-            var shown: [Damage.Region.max_areas]WindowArea = undefined;
-            for (region.slice(), 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
-            try window.present(px, shown[0..region.len]);
+            var shown: [2 * Damage.Region.max_areas]WindowArea = undefined;
+            for (shown_areas[0..shown_len], 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
+            try window.present(px, shown[0..shown_len]);
         } else if (f.redraw) try window.requestFrame();
         if (@hasDecl(W, "syncPopups")) try ui.showPopups(window, &f);
         // #331: UI Automation answers from the frame shown (every window its own provider).
@@ -6177,6 +6217,65 @@ const DrawnGlyphs = struct {
     }
 };
 
+/// #1143: what the debug overlay outlines over each frame shown, drawn
+/// into the window's buffer after the frame, never in its draw list.
+pub const Overlay = struct {
+    /// The areas each frame repainted (red).
+    damage: bool = false,
+    /// Every widget's region built (blue): the whole frame is drawn
+    /// again while it's on.
+    widgets: bool = false,
+
+    pub fn on(o: Overlay) bool {
+        return o.damage or o.widgets;
+    }
+};
+
+/// #1143: `area`'s edges, 1 px (2 at 2x), in `c` over `b`.
+fn outline(b: *Bitmap, a: Damage.Area, c: Color, scale: f32) void {
+    const t: i32 = @max(1, @as(i32, @intFromFloat(@round(scale))));
+    const x0 = a.x0;
+    const y0 = a.y0;
+    const x1 = a.x1;
+    const y1 = a.y1;
+    if (x1 <= x0 or y1 <= y0) return;
+    b.fillRect(x0, y0, x1, @min(y1, y0 + t), c);
+    b.fillRect(x0, @max(y0, y1 - t), x1, y1, c);
+    b.fillRect(x0, y0, @min(x1, x0 + t), y1, c);
+    b.fillRect(@max(x0, x1 - t), y0, x1, y1, c);
+}
+
+/// #1143: the overlay over a frame just drawn into `b`: its damage areas
+/// and, asked, its widgets' regions (in `regions`, window pixels).
+fn drawOverlay(o: Overlay, b: *Bitmap, areas: []const Damage.Area, regions: []const routing.Region, scale: f32) void {
+    if (o.widgets) for (regions) |r| {
+        const x0 = @max(0, @floor(r.rect.x));
+        const y0 = @max(0, @floor(r.rect.y));
+        const x1 = @min(@as(f32, @floatFromInt(b.width)), @ceil(r.rect.x + r.rect.w));
+        const y1 = @min(@as(f32, @floatFromInt(b.height)), @ceil(r.rect.y + r.rect.h));
+        if (x1 <= x0 or y1 <= y0) continue;
+        outline(b, .{ .x0 = @intFromFloat(x0), .y0 = @intFromFloat(y0), .x1 = @intFromFloat(x1), .y1 = @intFromFloat(y1) }, overlay_widget, scale);
+    };
+    if (o.damage) for (areas) |a| outline(b, a, overlay_damage, scale);
+}
+
+test "#1143: the overlay outlines damage areas and widgets' regions, inside the bitmap" {
+    var px: [16 * 8]u32 = @splat(0);
+    var b: Bitmap = .{ .pixels = &px, .width = 16, .height = 8, .stride = 16 };
+    const regions = [_]routing.Region{.{ .id = @fromBackingInt(@intCast(1)), .rect = .{ .x = 1, .y = 1, .w = 40, .h = 3 }, .sense = .{} }};
+    drawOverlay(.{ .damage = true, .widgets = true }, &b, &.{.{ .x0 = 8, .y0 = 4, .x1 = 12, .y1 = 8 }}, &regions, 1);
+    try testing.expect(px[1 * 16 + 1] != 0); // the widget's corner
+    try testing.expect(px[2 * 16 + 5] == 0); // inside it, nothing
+    try testing.expect(px[4 * 16 + 8] != 0); // the damage's corner
+    try testing.expect(px[6 * 16 + 10] == 0);
+    px = @splat(0);
+    drawOverlay(.{}, &b, &.{.{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 8 }}, &regions, 1);
+    for (px) |p| try testing.expectEqual(0, p);
+}
+
+const overlay_damage: Color = .hexa(0xff3b30cc);
+const overlay_widget: Color = .hexa(0x0a84ffaa);
+
 /// Where a shown frame's time went, in nanoseconds.
 pub const FrameTime = struct {
     /// The app's build (widgets, layout) and what follows it before
@@ -6424,9 +6523,11 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .text => ui.composing = false,
         else => {},
     };
+    ui.counts.beginFrame();
     return .{
         .arena = arena,
         .serial = ui.frames_begun,
+        .counts = if (ui.counts.on) &ui.counts else null,
         .io = ui.running_io,
         .waker = if (ui.running_io != null) &ui.waker else null,
         .width = width,
