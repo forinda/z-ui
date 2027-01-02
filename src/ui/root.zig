@@ -635,6 +635,7 @@ test {
     _ = @import("core/Sources.zig");
     _ = @import("core/state.zig");
     _ = @import("core/Resource.zig");
+    _ = @import("core/asset_cache.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");
@@ -890,6 +891,7 @@ test {
     _ = @import("widgets/image_view.zig");
     _ = @import("widgets/pdf_view.zig");
     _ = @import("widgets/preview.zig");
+    _ = @import("widgets/media_player.zig");
     _ = @import("widgets/gutter.zig");
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/step_indicator.zig");

@@ -274,6 +274,11 @@ fn assetName(comptime App: type, a: AssetName(App)) []const u8 {
     };
 }
 
+/// An optional asset's name, empty for none (#1130: its `.src` used).
+fn assetOr(comptime App: type, a: ?AssetName(App)) []const u8 {
+    return if (a) |x| assetName(App, x) else "";
+}
+
 fn iconOf(comptime App: type, i: Icons(App)) @import("../icons/icons.zig").Icon {
     return switch (i) {
         inline else => |t| @field(App.icons, @tagName(t)),
@@ -333,9 +338,10 @@ fn Node(comptime App: type, comptime k: Kind, comptime N: type) type {
             attrs = attrs ++ .{none};
         }
         if (sp.asset) {
+            // #1130: optional, a `.src` (a path or a URL) standing for it.
             names = names ++ .{"asset"};
-            types = types ++ .{AssetName(App)};
-            attrs = attrs ++ .{none};
+            types = types ++ .{?AssetName(App)};
+            attrs = attrs ++ .{withDefault(?AssetName(App), null)};
         }
         if (sp.text) |t| {
             names = names ++ .{t};
@@ -563,10 +569,10 @@ fn makeKind(comptime App: type, ui: *builder.Ui(App), comptime k: Kind, fp: anyt
         .spinner => ui.spinner(),
         .separator => ui.separator(),
         .status_bar => ui.statusBar(),
-        .picture => ui.picture(assetName(App, fp.asset)),
-        .image_view => ui.imageView(assetName(App, fp.asset)),
-        .pdf_view => ui.pdfView(assetName(App, fp.asset), b),
-        .preview => ui.preview(assetName(App, fp.asset), b),
+        .picture => ui.picture(assetOr(App, fp.asset)),
+        .image_view => ui.imageView(assetOr(App, fp.asset)),
+        .pdf_view => ui.pdfView(assetOr(App, fp.asset), b),
+        .preview => ui.preview(assetOr(App, fp.asset), b),
         else => comptime unreachable,
     };
 }

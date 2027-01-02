@@ -166,6 +166,7 @@ pub const Kind = enum {
     image_view,
     pdf_view,
     preview,
+    media_player,
     // #863: fields and pickers.
     field,
     form_field,
@@ -380,6 +381,9 @@ pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .
 pub const AssetRef = struct {
     asset: []const u8 = "",
     media: ?*const Media = null,
+    /// #1130: a file path or an `http`/`https` URL, local and remote the
+    /// same way (`Frame.assetAt`); over `asset` when set.
+    src: []const u8 = "",
 };
 
 /// A picture's own (#882): a PDF's page shown, and what's drawn when
@@ -431,6 +435,7 @@ pub fn Props(comptime k: Kind) type {
         .image_view => Merge(&.{ Common, w.ImageViewOptions, AssetRef }),
         .pdf_view => Merge(&.{ Common, w.PdfViewOptions, AssetRef }),
         .preview => Merge(&.{ Common, w.PreviewOptions, AssetRef }),
+        .media_player => Merge(&.{ Common, w.MediaPlayerOptions, AssetRef }),
         .field => Merge(&.{ Common, w.FieldOptions }),
         .form_field => Merge(&.{ Common, FormField }),
         .form_label, .form_errors => Common,
@@ -1147,7 +1152,8 @@ pub fn Ui(comptime App: type) type {
         /// Media fitted in its rect (#882, `.fit` contain, cover, fill):
         /// an image drawn, an animation played, an SVG drawn sharp at
         /// any size, a PDF's page (`.page`), its fit size the media's.
-        /// `what` names an asset (`Frame.asset`) or is a `*const Media`.
+        /// `what` names an asset (`Frame.asset`), is a `*const Media`, or
+        /// `.{ .src = ... }`: a file path or a URL (#1130, `Frame.assetAt`).
         /// While loading nothing is drawn and its node is busy; failed,
         /// its `.fallback` icon is drawn and its node describes the
         /// error. Without a `.label` a ready picture is decoration.
@@ -1199,8 +1205,25 @@ pub fn Ui(comptime App: type) type {
                 } else {
                     p.asset = what;
                 },
+                // #1130: `.{ .src = "https://..." }` or a path.
+                .@"struct" => p.src = what.src,
                 else => p.asset = what,
             }
+        }
+
+        /// #1131, #1132: plays whatever an asset turned out to be
+        /// (`widgets.mediaPlayer`), from a path or a URL alike
+        /// (`.{ .src = ... }`): a video, a sound; loading and failures
+        /// shown. Its state the app's `?zui.widgets.MediaPlayer` field
+        /// `bind`, made with `App.gpa` and, when App has one, its
+        /// `audio: ?*zui.Audio` output; the app frees it. Growing unless
+        /// sized.
+        pub fn mediaPlayer(ui: *Self, what: anytype, comptime bind: Field) Of(.media_player) {
+            const n = Of(.media_player).make(ui);
+            if (!@hasField(App, "gpa")) @compileError("builder: a media player needs App.gpa, the allocator its views are made with");
+            setSource(Of(.media_player).propsOf(n.any), what);
+            n.any.bound = ui.ptr(?w.MediaPlayer, "mediaPlayer", bind);
+            return n;
         }
 
         /// A label, a hint or an error under it (`.hint`, `.@"error"`,
@@ -2008,7 +2031,7 @@ pub fn Ui(comptime App: type) type {
                             const size: Media.Size = if (mediaOf(f, p) == .ready) mediaSize(mediaOf(f, p).ready, p.page) else .{ .w = 0, .h = 0 };
                             st.content = try w.fixedContent(f, @round(size.w * s), @round(size.h * s));
                         },
-                        .image_view, .pdf_view, .preview => {
+                        .image_view, .pdf_view, .preview, .media_player => {
                             if (p.width.kind == .fit) st.width = .grow;
                             if (p.height.kind == .fit) st.height = .grow;
                         },
@@ -2405,6 +2428,11 @@ pub fn Ui(comptime App: type) type {
                             const pv: *?w.Preview = @ptrCast(@alignCast(a.bound.?));
                             if (pv.* == null) pv.* = .init(ui.app.gpa);
                             _ = try w.preview(f, @src(), r, mediaOf(f, p), &pv.*.?, optsOf(w.PreviewOptions, p, a.path));
+                        },
+                        .media_player => if (comptime @hasField(App, "gpa")) {
+                            const mp: *?w.MediaPlayer = @ptrCast(@alignCast(a.bound.?));
+                            if (mp.* == null) mp.* = .init(ui.app.gpa, if (comptime @hasField(App, "audio")) ui.app.audio else null);
+                            _ = try w.mediaPlayer(f, @src(), r, mediaOf(f, p), &mp.*.?, optsOf(w.MediaPlayerOptions, p, a.path));
                         },
                         .field => {
                             var fld = try w.beginField(f, @src(), r, a.text, optsOf(w.FieldOptions, p, a.path));
@@ -2899,6 +2927,7 @@ fn acts(e: @import("../platform/event.zig").Event, act: Act) bool {
 /// A picture's media this frame: what the app gave, else its asset.
 fn mediaOf(f: *Frame, p: anytype) Asset {
     if (p.media) |m| return .{ .ready = m };
+    if (p.src.len > 0) return f.assetAt(p.src);
     return f.asset(p.asset);
 }
 

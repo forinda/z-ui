@@ -3270,6 +3270,17 @@ pub const Frame = struct {
         return a.get(name, f.serial, @intCast(@max(0, f.time_ms)));
     }
 
+    /// #1130: the media at `src`, a file path or an `http`/`https` URL,
+    /// local and remote the same way: added as an asset named by `src`
+    /// the first time it's asked (`Assets.addSource`: a URL only from the
+    /// internet at large, for sources from content), then as `asset`.
+    /// Out of memory adding it: `failed`.
+    pub fn assetAt(f: *Frame, src: []const u8) Assets.Asset {
+        const a = f.assets orelse return .{ .failed = .{ .err = error.UnknownAsset } };
+        if (!a.entries.contains(src)) a.addSource(src, src) catch return .{ .failed = .{ .err = error.OutOfMemory } };
+        return a.get(src, f.serial, @intCast(@max(0, f.time_ms)));
+    }
+
     pub fn rank(f: *Frame, owner: Id, query: []const u8, count: usize, ctx: anytype) error{OutOfMemory}![]const usize {
         if (f.ranks) |r| return r.get(@backingInt(f.window_id), @backingInt(owner), query, count, ctx);
         return fuzzy.rank(f.arena, query, count, ctx);
@@ -4294,8 +4305,9 @@ pub fn deinit(ui: *Ui) void {
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
     ui.sign_in.deinit();
-    ui.net.deinit();
+    // Assets first: a URL asset's request is withdrawn from a live Net (#1130).
     ui.assets.deinit();
+    ui.net.deinit();
     ui.windows.deinit();
     if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
@@ -4465,6 +4477,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     const run_assets = ui.assets.io == null;
     if (run_assets) ui.assets.io = io;
     ui.assets.waker = &ui.waker;
+    ui.assets.net = &ui.net;
     ui.running_io = io;
     defer {
         // Widgets' jobs use this Io and the waker: done before it goes.
