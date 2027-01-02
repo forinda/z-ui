@@ -1086,7 +1086,7 @@ test "#1027 review: call's params on several lines sent on one" {
     try testing.expectEqualStrings("{\"title\":\"a\\nb\"}", fake.only("app.rename").?.params);
 }
 
-test "#1147 review: tap waits for its target on top: an unnamed overlay over it, not inside it, refuses; a child of it takes" {
+test "#1147 review: tap waits for its target on top: an unnamed overlay over it, not inside it, refuses; a child of it takes (by ancestry in one snapshot); a failed look clicks nothing" {
     const tree = "[{\"role\":\"button\",\"label\":\"Save\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":0,\"y\":0,\"w\":40,\"h\":20},\"parent\":null,\"depth\":0}," ++
         "{\"role\":\"label\",\"label\":\"\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":5,\"y\":5,\"w\":10,\"h\":10},\"parent\":0,\"depth\":1}," ++
         "{\"role\":\"group\",\"label\":\"\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":5,\"y\":5,\"w\":10,\"h\":10},\"parent\":null,\"depth\":0}]";
@@ -1095,7 +1095,7 @@ test "#1147 review: tap waits for its target on top: an unnamed overlay over it,
         var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
             .{ .method = "tree", .reply = .{ .result = tree } },
             .{ .method = "wait_idle", .reply = .{ .result = "true" } },
-            .{ .method = "inspect", .reply = .{ .result = "{\"semantic\":{\"label\":\"\",\"index\":2}}" } },
+            .{ .method = "inspect", .reply = .{ .result = "{\"semantic\":{\"role\":\"group\",\"label\":\"\",\"index\":2,\"ancestors\":[]}}" } },
         } };
         defer fake.deinit();
         var r = runIn(&fake, &one, &.{ "--timeout", "150", "tap", "Save" });
@@ -1104,11 +1104,24 @@ test "#1147 review: tap waits for its target on top: an unnamed overlay over it,
         try testing.expect(fake.only("click") == null);
     }
     {
+        // The look fails: nothing is clicked.
+        var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+            .{ .method = "tree", .reply = .{ .result = tree } },
+            .{ .method = "wait_idle", .reply = .{ .result = "true" } },
+            .{ .method = "inspect", .reply = .{ .err = error.TimedOut } },
+        } };
+        defer fake.deinit();
+        var r = runIn(&fake, &one, &.{ "--timeout", "150", "tap", "Save" });
+        defer r.deinit();
+        try testing.expect(r.code != 0);
+        try testing.expect(fake.only("click") == null);
+    }
+    {
         // Its own unnamed child (index 1, parent 0): on top.
         var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
             .{ .method = "tree", .reply = .{ .result = tree } },
             .{ .method = "wait_idle", .reply = .{ .result = "true" } },
-            .{ .method = "inspect", .reply = .{ .result = "{\"semantic\":{\"label\":\"\",\"index\":1}}" } },
+            .{ .method = "inspect", .reply = .{ .result = "{\"semantic\":{\"role\":\"label\",\"label\":\"\",\"index\":1,\"ancestors\":[{\"role\":\"button\",\"label\":\"Save\"}]}}" } },
         } };
         defer fake.deinit();
         var r = runIn(&fake, &one, &.{ "--timeout", "150", "tap", "Save" });

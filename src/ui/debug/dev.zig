@@ -128,11 +128,11 @@ fn runOr(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map
     var pid = try start(io, rest, &app_env, out);
     // Whatever ends `zui dev` (an error too), the app it started goes.
     var running: ?linux.pid_t = pid;
-    defer if (running) |p| {
-        _ = linux.kill(p, linux.SIG.KILL);
-        _ = waitExit(io, p, quit_ms);
-    };
+    defer if (running) |p| reap(p);
     var real: cli.Real = .{ .io = io, .gpa = gpa };
+    // A failed build's errors shown over the app: cleared by the next
+    // build that works, restart or not.
+    var error_shown = false;
     while (true) {
         io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
         if (exited(pid)) |code| {
@@ -161,16 +161,17 @@ fn runOr(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map
             return @intCast(@min(code, 255));
         }
         if (!built) {
-            if (!tell(gpa, &real, runtime, pid, "dev_error", text.written())) try err.writeAll(not_debug);
+            if (tell(gpa, &real, runtime, pid, "dev_error", text.written())) error_shown = true else try err.writeAll(not_debug);
             continue;
+        }
+        if (error_shown) {
+            if (tell(gpa, &real, runtime, pid, "dev_error", "")) error_shown = false;
         }
         if (before != null and std.meta.eql(before, stampOf(io, rest[0]))) continue;
         if (!tell(gpa, &real, runtime, pid, "dev_quit", null)) try err.writeAll(not_debug);
-        if (!waitExit(io, pid, quit_ms)) {
-            _ = linux.kill(pid, linux.SIG.KILL);
-            _ = waitExit(io, pid, quit_ms);
-        }
+        if (!waitExit(io, pid, quit_ms)) reap(pid);
         running = null;
+        error_shown = false;
         try out.writeAll("zui dev: restarting\n");
         pid = try start(io, rest, &app_env, out);
         running = pid;
@@ -224,10 +225,7 @@ fn buildInto(gpa: std.mem.Allocator, io: std.Io, step: []const u8, err: *std.Io.
 fn start(io: std.Io, argv: []const []const u8, env: *const std.process.Environ.Map, out: *std.Io.Writer) !linux.pid_t {
     const child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env });
     const pid = child.id.?;
-    errdefer {
-        _ = linux.kill(pid, linux.SIG.KILL);
-        _ = waitExit(io, pid, quit_ms);
-    }
+    errdefer reap(pid);
     try out.print("zui dev: started {s} ({d})\n", .{ argv[0], pid });
     try out.flush();
     return pid;
@@ -242,6 +240,18 @@ fn exited(pid: linux.pid_t) ?u32 {
     if (e == .CHILD) return 0; // reaped already
     if (e != .SUCCESS or r == 0) return null;
     return if (linux.W.IFEXITED(status)) linux.W.EXITSTATUS(status) else 128 + @as(u32, @backingInt(linux.W.TERMSIG(status)));
+}
+
+/// The app killed and reaped: waited for without a limit, as SIGKILL
+/// can't be caught (a process stuck in the kernel still ends), so none
+/// outlives `zui dev` as a zombie.
+fn reap(pid: linux.pid_t) void {
+    _ = linux.kill(pid, linux.SIG.KILL);
+    var raw: i32 = 0;
+    while (true) {
+        const r = linux.waitpid(pid, &raw, 0);
+        if (linux.errno(r) != .INTR) break;
+    }
 }
 
 fn waitExit(io: std.Io, pid: linux.pid_t, ms: i64) bool {

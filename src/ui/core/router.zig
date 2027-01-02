@@ -20,6 +20,7 @@
 //! (`Route.fromUri`) from another launch (`Frame.activations`).
 
 const std = @import("std");
+const log = std.log.scoped(.core);
 const Ui = @import("Ui.zig");
 const navigation = @import("../widgets/navigation.zig");
 
@@ -75,6 +76,10 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         gone_len: usize = 0,
         /// Past `gone`'s room, popped routes kept until `flush` too.
         more_gone: std.ArrayList(Route) = .empty,
+        /// The frame (`Frame.serial`) `flushFor` last freed in: two views
+        /// of one router in a frame free its popped routes once, before
+        /// either draws.
+        flushed_in: u64 = 0,
         /// The navigation view's stack, kept in step.
         nav: navigation.Navigation = .{},
         /// Counts every change of the routes (#1136: a split view opens
@@ -123,6 +128,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         /// Pushes `route` over the one shown, remembering the widget
         /// focused in `f` (given it back when popped).
         pub fn push(s: *Self, f: *const Ui.Frame, route: Route) error{TooDeep}!void {
+            s.sync(); // a Back the view took this frame: over the page it shows
             if (s.len == max) return error.TooDeep;
             s.nav.push(f, nameOf(s.len), "") catch return error.TooDeep;
             s.routes[s.len] = route;
@@ -146,6 +152,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         /// Pops down to `depth` routes (at least 1), each guarded: stops
         /// at the first that won't go. How many went.
         pub fn popTo(s: *Self, depth: usize) usize {
+            s.sync();
             var n: usize = 0;
             while (s.len > @max(1, depth) and s.pop()) n += 1;
             return n;
@@ -153,6 +160,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
 
         /// The top replaced by `route`, unguarded (a step of one flow).
         pub fn replace(s: *Self, route: Route) void {
+            s.sync();
             s.drop(s.routes[s.len - 1]);
             s.routes[s.len - 1] = route;
             s.titles();
@@ -186,6 +194,14 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         /// navigation view's stack in step with the routes (a pop the
         /// view made: its back button, Escape). Called as the view is
         /// built; any time after the frame that drew them is safe.
+        /// `flush`, at most once a frame: what a view popped this frame
+        /// stays until the next, whichever view is built after it.
+        pub fn flushFor(s: *Self, serial: u64) void {
+            if (serial != 0 and serial == s.flushed_in) return;
+            s.flushed_in = serial;
+            s.flush();
+        }
+
         pub fn flush(s: *Self) void {
             for (s.gone[0..s.gone_len]) |*r| R.deinit(r, s.gpa);
             s.gone_len = 0;
@@ -211,10 +227,10 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
                 s.gone[s.gone_len] = r;
                 s.gone_len += 1;
             } else s.more_gone.append(s.gpa, r) catch {
-                // ponytail: out of memory, freed now; a frame still drawing
-                // it would read freed text.
-                var copy = r;
-                R.deinit(&copy, s.gpa);
+                // ponytail: out of memory with no room to keep it: left
+                // unfreed (leaked), as a frame may still draw it; freeing
+                // it here would read freed memory.
+                log.warn("router: out of memory: a route dropped unfreed", .{});
             };
         }
 
@@ -333,4 +349,58 @@ test "#1135 review: two Backs in one frame pass a dirty editor under a clean pag
     r.sync();
     try testing.expectEqual(2, r.len); // the dirty one stays
     try testing.expect(r.nav.locked);
+}
+
+test "#1135 review: a Back the view took this frame counts before push, replace and popTo" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(100, 100, 1);
+    defer f.end() catch {};
+    var r: Router(TestRoute, 4) = .init(testing.allocator, .{ .projects = .{} });
+    defer r.deinit();
+    // Push after a pending Back: over the page shown, and kept.
+    try r.push(&f, .{ .editor = .{} });
+    try r.push(&f, .{ .editor = .{} });
+    r.sync();
+    r.nav.pop();
+    try r.push(&f, .{ .projects = .{} });
+    r.sync();
+    try testing.expectEqual(3, r.len);
+    try testing.expectEqual(3, r.nav.len);
+    try testing.expect(r.top().* == .projects);
+    // Replace after a pending Back: the page shown is replaced.
+    r.nav.pop();
+    r.replace(.{ .projects = .{} });
+    r.sync();
+    try testing.expectEqual(2, r.len);
+    try testing.expect(r.top().* == .projects);
+    // popTo after a pending Back: no more than asked.
+    try r.push(&f, .{ .editor = .{} });
+    r.sync();
+    r.nav.pop();
+    try testing.expectEqual(0, r.popTo(2));
+    try testing.expectEqual(2, r.len);
+}
+
+test "#1135 review: two views of one router in a frame free its popped routes once, not while drawn" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(100, 100, 1);
+    defer f.end() catch {};
+    var freed: u32 = 0;
+    var r: Router(TestRoute, 4) = .init(testing.allocator, .{ .projects = .{} });
+    defer r.deinit();
+    try r.push(&f, .{ .editor = .{ .freed = &freed } });
+    r.sync();
+    r.flushFor(f.serial); // the first view
+    r.nav.pop(); // its Escape
+    r.sync();
+    r.flushFor(f.serial); // the second, the same frame: kept
+    try testing.expectEqual(0, freed);
+    r.flushFor(f.serial + 1); // the next frame
+    try testing.expectEqual(1, freed);
 }

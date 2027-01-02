@@ -179,9 +179,26 @@ pub const NavigationView = struct {
 /// Whether `id` had a region last frame within `rect` (overlapping it:
 /// a page still sliding in is partly out).
 pub fn within(f: *const Ui.Frame, id: Id, rect: Rect) bool {
+    return withinBelow(f, id, rect, .none);
+}
+
+/// `within`, and not in a modal opened over the view: no trap (a
+/// dialog's backdrop) lies between `anchor`'s region (the view's own
+/// Back, as of last frame) and `id`'s. A view inside a dialog has its
+/// Back above that dialog's trap, so its pages still count.
+pub fn withinBelow(f: *const Ui.Frame, id: Id, rect: Rect, anchor: Id) bool {
     const in = f.input orelse return false;
     if (id == .none) return false;
-    for (in.regions.items) |reg| if (reg.id == id) {
+    var from: usize = 0;
+    if (anchor != .none) for (in.regions.items, 0..) |reg, i| if (reg.id == anchor) {
+        from = i + 1;
+        break;
+    };
+    for (in.regions.items, 0..) |reg, i| if (reg.id == id) {
+        if (anchor != .none and from > 0) {
+            const lo = @min(from, i);
+            for (in.regions.items[lo..i]) |t| if (t.sense.trap) return false;
+        }
         return reg.rect.x < rect.x + rect.w and rect.x < reg.rect.x + reg.rect.w and reg.rect.y < rect.y + rect.h and rect.y < reg.rect.y + reg.rect.h;
     };
     return false;
@@ -191,12 +208,13 @@ pub fn within(f: *const Ui.Frame, id: Id, rect: Rect) bool {
 /// the pages `NavigationView.next` gives under it.
 pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, nav: *Navigation, opts: Options) error{OutOfMemory}!NavigationView {
     const id = f.id(src, opts.key);
-    const focused_in = within(f, if (f.input) |in| in.focused else .none, rect);
     // The header: back below the root, the top page's title.
     const bar_h = common.controlHeight(f);
     const head: Rect = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @min(bar_h, rect.h) };
     const back_src = @src();
     const back = f.id(back_src, @intFromPtr(nav));
+    // A dialog over the view (a page's) keeps its keys: not the view's.
+    const focused_in = withinBelow(f, if (f.input) |in| in.focused else .none, rect, back);
     if (nav.len > 1) {
         // At the header's start: its right, right to left.
         const bx = if (f.direction == .rtl) head.x + head.w - bar_h else head.x;

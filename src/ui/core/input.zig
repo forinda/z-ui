@@ -370,7 +370,9 @@ pub const Input = struct {
                 // press is a drag.
                 .pointer_motion => |m| {
                     // The press's origin in this frame's scale.
-                    if (in.gesture.scale != scale and in.gesture.scale > 0) {
+                    // Only while a press lives: a drag that ended keeps its
+                    // origin (the gesture reset after its release).
+                    if (in.active != .none and in.gesture.scale != scale and in.gesture.scale > 0) {
                         const k = scale / in.gesture.scale;
                         in.gesture.at = .{ .x = in.gesture.at.x * k, .y = in.gesture.at.y * k };
                         in.drag_from = .{ .x = in.drag_from.x * k, .y = in.drag_from.y * k };
@@ -1281,4 +1283,23 @@ test "#1139: a press held still is a long press; a press whose widget goes is ca
     const targets = try step(&in, arena, &.{item}, &.{ press(10, 10), .{ .pointer_motion = .{ .x = 12, .y = 10 } }, .{ .pointer_motion = .{ .x = 300, .y = 10 } } }, null);
     try testing.expectEqual(item.id, targets[1]);
     try testing.expectEqual(item.id, targets[2]);
+}
+
+test "#1139 review: a drag that ended keeps its origin when motion follows the release at another scale" {
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const row: Region = .{ .id = testId(40), .rect = .{ .x = 0, .y = 0, .w = 200, .h = 40 }, .sense = .{ .drag = true } };
+    const regions = [_]Region{row};
+    const events = [_]Event{ press(10, 20), .{ .pointer_motion = .{ .x = 30, .y = 20 } }, release(30, 20), .{ .pointer_motion = .{ .x = 31, .y = 20 } } };
+    const targets = try arena.alloc(Id, events.len);
+    in.beginFrame(&.{}, &.{}, null, 2, 2, false);
+    for (regions) |r| try in.add(r);
+    in.beginFrame(targets, &events, null, 2, 2, false);
+    for (regions) |r| try in.add(r);
+    const d = in.interaction(row.id).drag.?;
+    try testing.expect(d.ended);
+    try testing.expectEqual(10, d.from.x);
 }

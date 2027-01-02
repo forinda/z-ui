@@ -1812,7 +1812,7 @@ fn inspectRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.
     const in = if (window == 0) s.input else null;
     const region = if (in) |i| inspect.regionAt(i.regions.items, px, py) else null;
     const sem = inspect.semanticAt(nodes, px, py);
-    try s.replyResult(client, id, Inspected{ .on = ins.on, .node = node, .region = region, .semantic = if (sem) |k| &nodes[k] else null, .semantic_index = sem, .input = in });
+    try s.replyResult(client, id, Inspected{ .on = ins.on, .node = node, .region = region, .semantic = if (sem) |k| &nodes[k] else null, .semantic_index = sem, .nodes = nodes, .input = in });
     return false;
 }
 
@@ -1836,6 +1836,10 @@ const Inspected = struct {
     semantic: ?*const semantics.Node,
     /// Its place in the tree `tree` gives (its ancestors by `parent`).
     semantic_index: ?usize = null,
+    /// The tree it's in, this snapshot's: its ancestors' roles and labels
+    /// written with it (`ancestors`), so a client tells whether it lies
+    /// inside a node it named without a second read.
+    nodes: []const semantics.Node = &.{},
     input: ?*const @import("../core/input.zig").Input,
 
     pub fn jsonStringify(x: Inspected, w: *std.json.Stringify) std.json.Stringify.Error!void {
@@ -1852,7 +1856,32 @@ const Inspected = struct {
         } else try w.write(null);
         try w.objectField("semantic");
         if (x.semantic) |n| {
-            try w.write(.{ .role = @tagName(n.role), .label = n.label, .value = n.value, .description = n.description, .state = n.state, .bounds = n.bounds, .index = x.semantic_index });
+            try w.beginObject();
+            try w.objectField("role");
+            try w.write(@tagName(n.role));
+            try w.objectField("label");
+            try w.write(n.label);
+            try w.objectField("value");
+            try w.write(n.value);
+            try w.objectField("description");
+            try w.write(n.description);
+            try w.objectField("state");
+            try w.write(n.state);
+            try w.objectField("bounds");
+            try w.write(n.bounds);
+            try w.objectField("index");
+            try w.write(x.semantic_index);
+            try w.objectField("ancestors");
+            try w.beginArray();
+            var at = if (x.semantic_index) |k| if (k < x.nodes.len) x.nodes[k].parent else null else null;
+            var steps: usize = 0;
+            while (at) |p| : (steps += 1) {
+                if (p >= x.nodes.len or steps > x.nodes.len) break;
+                try w.write(.{ .role = @tagName(x.nodes[p].role), .label = x.nodes[p].label });
+                at = x.nodes[p].parent;
+            }
+            try w.endArray();
+            try w.endObject();
         } else try w.write(null);
         try w.objectField("state");
         if (x.region) |r| if (x.input) |in| {

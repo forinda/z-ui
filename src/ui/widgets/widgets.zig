@@ -404,6 +404,8 @@ pub const beginNavigationView = navigation_mod.beginNavigationView;
 /// Whether a widget had a region last frame within a rect: keys for a
 /// view its focus is in.
 pub const navigationWithin = navigation_mod.within;
+/// `navigationWithin`, not in a modal opened over the view above `anchor`.
+pub const navigationWithinBelow = navigation_mod.withinBelow;
 /// A button opening a menu, and a split button (`menu_button.zig`, #679).
 pub const menuButton = menu_button_mod.menuButton;
 pub const splitButton = menu_button_mod.splitButton;

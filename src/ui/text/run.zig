@@ -105,6 +105,9 @@ pub const Glyph = struct {
     /// digits: UAX #50's rotated); `x`, `dx` and `dy` are then a
     /// horizontal run's, the line its baseline.
     sideways: bool = false,
+    /// A default ignorable drawn as the face's space with no advance (a
+    /// word joiner, a bidi mark): not a mark on the glyph before it.
+    hidden: bool = false,
 };
 
 /// A laid-out string.
@@ -331,10 +334,10 @@ pub fn shapeWith(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, s
         }.n;
         const eps = 1e-3 * size;
         for (glyphs) |*g| {
-            // A hidden control (no advance, not moved: a word joiner) sits
-            // at the tracked pen, as a glyph there would; a mark moved
-            // onto its base stays with it.
-            const attached = g.advance == 0 and g.dx != 0;
+            // A hidden control (a word joiner) sits at the tracked pen, as
+            // a glyph there would; a mark with no advance stays with its
+            // base, offset or not.
+            const attached = g.advance == 0 and !g.hidden;
             const left: usize = if (!attached) below(starts.items, g.x) else below(ends.items, g.x - eps);
             g.x += t * @as(f32, @floatFromInt(left));
             if (g.advance > 0) g.advance += t;
@@ -554,6 +557,7 @@ fn shapeInner(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size
                 .dx = @as(f32, @floatFromInt(place.x_offset)) * units,
                 .dy = -@as(f32, @floatFromInt(place.y_offset)) * units,
                 .synthetic = made,
+                .hidden = hidden,
             });
             pen += adv;
         }

@@ -2059,7 +2059,7 @@ pub fn Ui(comptime App: type) type {
                         // The routes a message pushed since in step (the
                         // guard of the one shown), a close let through
                         // once every route lets go.
-                        router.flush();
+                        router.flushFor(f.serial);
                         router.sync();
                         if (f.close_requested and router.canLeaveAll()) f.closeWindow();
                         var v = try w.beginNavigationView(f, @src(), r, &router.nav, .{ .key = path });
@@ -2119,7 +2119,7 @@ pub fn Ui(comptime App: type) type {
                         }
                         // Every layout: the router in step, a close let
                         // through once every route lets go.
-                        router.flush();
+                        router.flushFor(f.serial);
                         router.sync();
                         if (f.close_requested and router.canLeaveAll()) f.closeWindow();
                         const narrow = r.w < p.fold_width * f.scale;
@@ -2138,12 +2138,13 @@ pub fn Ui(comptime App: type) type {
                         // Folded, the detail shown: at its at_root a Back of its
                         // own to the sidebar (the router has none to pop).
                         const at_root = router.nav.len <= 1;
-                        const focused_in = w.navigationWithin(f, if (f.input) |in| in.focused else .none, r);
+                        const back_src = @src();
+                        const focused_in = w.navigationWithinBelow(f, if (f.input) |in| in.focused else .none, r, f.id(back_src, path));
                         var back = false;
                         if (at_root) {
                             const bar_h = w.controlHeight(f);
                             const bx = if (f.direction == .rtl) r.x + r.w - bar_h else r.x;
-                            back = try w.iconButton(f, @src(), .{ .x = bx, .y = r.y, .w = bar_h, .h = bar_h }, @import("../icons/lucide.zig").chevron_left, "Back", .{ .key = path, .directional = true });
+                            back = try w.iconButton(f, back_src, .{ .x = bx, .y = r.y, .w = bar_h, .h = bar_h }, @import("../icons/lucide.zig").chevron_left, "Back", .{ .key = path, .directional = true });
                             if (focused_in) for (f.events) |e| if (e == .key and e.key.pressed and !e.key.repeat and e.key.sym == .left and e.key.mods.alt) {
                                 back = true;
                             };
@@ -2167,7 +2168,7 @@ pub fn Ui(comptime App: type) type {
 
                     fn buildDetail(u: *Self, router: *T, at: u64, r: Rect) anyerror!void {
                         const f = u.f;
-                        router.flush();
+                        router.flushFor(f.serial);
                         router.sync();
                         if (f.close_requested and router.canLeaveAll()) f.closeWindow();
                         var v = try w.beginNavigationView(f, @src(), r, &router.nav, .{ .key = at });

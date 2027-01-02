@@ -142,9 +142,6 @@ fn Cli(comptime Fwd: type) type {
         o: Opts = .{},
         path: []const u8 = "",
         name: []const u8 = "",
-        /// The target's place in the tree last read, and that tree.
-        found_index: ?usize = null,
-        found_tree: ?[]const std.json.Value = null,
         /// Each request's timeout: `call_timeout_ms`, or what's left of a
         /// `tap`'s deadline (`deadline`, on the forwarder's clock),
         /// worked out at each call.
@@ -620,7 +617,8 @@ fn Cli(comptime Fwd: type) type {
                     continue;
                 };
                 if (last) |l| if (l[0] == at[0] and l[1] == at[1]) {
-                    if (try c.onTop(target, at)) return at;
+                    const top = try c.onTop(target, at, code) orelse return null;
+                    if (top) return at;
                     if (final) {
                         try c.err.writeAll("zui: ");
                         try writeString(c.err, target);
@@ -657,32 +655,28 @@ fn Cli(comptime Fwd: type) type {
         }
 
         /// Whether the node at `at` (the topmost, the deepest) is the one
-        /// named: nothing lies over it.
-        fn onTop(c: *C, target: []const u8, at: [2]f64) Error!bool {
-            var code: u8 = 0;
-            const result = try c.call("inspect", try c.json(.{ .x = at[0], .y = at[1], .window = c.o.window }), &code) orelse return true;
-            const v = try c.parsed(result) orelse return true;
-            const sem = if (v == .object) v.object.get("semantic") orelse return true else return true;
-            if (sem != .object) return true;
-            const label = if (std.mem.indexOfScalar(u8, target, ':')) |colon| if (std.meta.stringToEnum(semantics.Role, target[0..colon]) != null) target[colon + 1 ..] else target else target;
-            _ = label;
-            // The node itself, or one inside it: its ancestors by the
-            // tree's `parent` reach the target (an overlay's don't).
-            const target_at = c.found_index orelse return true;
-            const tree = c.found_tree orelse return true;
-            var i: usize = switch (sem.object.get("index") orelse return true) {
-                .integer => |n| if (n >= 0) @intCast(n) else return false,
-                else => return true, // a server that doesn't say: taken
+        /// named, or inside it: nothing lies over it. Null when the look
+        /// failed (`code` set, told): nothing is sent after it.
+        fn onTop(c: *C, target: []const u8, at: [2]f64, code: *u8) Error!?bool {
+            const result = try c.call("inspect", try c.json(.{ .x = at[0], .y = at[1], .window = c.o.window }), code) orelse return null;
+            const v = try c.parsed(result) orelse {
+                code.* = 1;
+                return null;
             };
-            var steps: usize = 0;
-            while (steps <= tree.len) : (steps += 1) {
-                if (i == target_at) return true;
-                if (i >= tree.len) return false;
-                i = switch (if (tree[i] == .object) tree[i].object.get("parent") orelse .null else .null) {
-                    .integer => |n| if (n >= 0) @intCast(n) else return false,
-                    else => return false, // the root: not inside it
-                };
-            }
+            const sem = if (v == .object) v.object.get("semantic") orelse .null else .null;
+            // Nothing described there (a bare region): nothing to say.
+            if (sem != .object) return true;
+            var role: ?[]const u8 = null;
+            var label = target;
+            if (std.mem.indexOfScalar(u8, target, ':')) |colon| if (std.meta.stringToEnum(semantics.Role, target[0..colon]) != null) {
+                role = target[0..colon];
+                label = target[colon + 1 ..];
+            };
+            // The node or one of its ancestors, in this one snapshot.
+            if (c.matches(sem, role, label)) return true;
+            const chain = sem.object.get("ancestors") orelse return false;
+            if (chain != .array) return false;
+            for (chain.array.items) |a| if (c.matches(a, role, label)) return true;
             return false;
         }
 
@@ -707,15 +701,13 @@ fn Cli(comptime Fwd: type) type {
             var count: usize = 0;
             var hidden: usize = 0;
             var disabled = false;
-            c.found_tree = v.array.items;
-            for (v.array.items, 0..) |n, at| if (c.matches(n, role, label)) {
+            for (v.array.items) |n| if (c.matches(n, role, label)) {
                 if (!shown(n)) {
                     hidden += 1;
                     continue;
                 }
                 count += 1;
                 found = centre(n);
-                c.found_index = at;
                 // Never a disabled one, the last look too.
                 if (field(n.object.get("state") orelse .null, "disabled", .bool) orelse false) {
                     found = null;
