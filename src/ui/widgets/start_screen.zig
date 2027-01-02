@@ -97,7 +97,7 @@ pub fn startScreen(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const content_h = top + title_h + sub_h + gap + actions_h + pinned_h + recent_h + gap;
 
     // Taller than its room, it scrolls.
-    const sid = f.id(@src(), 0);
+    const sid = f.id(@src(), @backingInt(id));
     const sc = f.state(@import("../core/scroll.zig").Scroll, sid) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StateTypeMismatch => unreachable, // a key of its own
@@ -119,7 +119,7 @@ pub fn startScreen(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     y += gap;
 
     // The first enabled action focused as it first shows.
-    const First = struct { shown: bool = false };
+    const First = struct { shown: bool = false, revealed: @import("../core/id.zig").Id = .none };
     const first = f.state(First, id) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StateTypeMismatch => unreachable, // a key of its own
@@ -154,7 +154,9 @@ pub fn startScreen(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     }
     // A row the focus comes to scrolled into view, before the view's end
     // cuts what's out of it.
-    if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |r| if (r.id == inp.focused) {
+    // Only as the focus comes to it: the wheel moves past it after.
+    if (f.input) |inp| if (inp.focused != first.revealed) for (inp.next.items[@min(regions, inp.next.items.len)..]) |r| if (r.id == inp.focused) {
+        first.revealed = inp.focused;
         const up: f64 = r.rect.y - rect.y;
         const below: f64 = r.rect.y + r.rect.h - (rect.y + rect.h);
         const ny = if (up < 0) sc.y + up else if (below > 0) sc.y + @min(below, up) else sc.y;

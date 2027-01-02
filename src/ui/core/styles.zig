@@ -590,7 +590,14 @@ fn putFields(ser: *Serializer, s: *Serializer.Struct, v: anytype, base: @TypeOf(
                     const key = @field(F.Key, k);
                     if (!same(F.Value, x.get(key), b.get(key))) {
                         try inner.fieldPrefix(k);
-                        try put(ser, x.get(key));
+                        // An entry of fields (a syntax token's style)
+                        // against the preset's own: `bold = false` over a
+                        // bold preset is written.
+                        if (comptime @typeInfo(F.Value) == .@"struct" and F.Value != Color) {
+                            var entry = try ser.beginStruct(.{});
+                            try putFields(ser, &entry, x.get(key), b.get(key));
+                            try entry.end();
+                        } else try put(ser, x.get(key));
                     }
                 }
                 try inner.end();
@@ -1224,6 +1231,17 @@ test "#1158: a theme names what it changes of a preset: the rest is the preset's
     var again = try Styles.load(testing.allocator, out.written(), null);
     defer again.deinit();
     try testing.expect(same(Theme, dw, again.theme.?));
+
+    // A preset's bold heading turned off survives writing and reading.
+    var h = try Styles.load(testing.allocator, ".{ .theme = .{ .base = .dark, .syntax = .{ .heading = .{ .bold = false } } } }", null);
+    defer h.deinit();
+    try testing.expect(!h.theme.?.syntax.get(.heading).bold);
+    var hout: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer hout.deinit();
+    try h.write(&hout.writer);
+    var hagain = try Styles.load(testing.allocator, hout.written(), null);
+    defer hagain.deinit();
+    try testing.expect(!hagain.theme.?.syntax.get(.heading).bold);
 
     // A base that isn't one is refused.
     try testing.expectError(error.ParseZon, Styles.load(testing.allocator, ".{ .theme = .{ .base = .sepia } }", null));

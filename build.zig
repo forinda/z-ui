@@ -193,10 +193,10 @@ pub fn build(b: *std.Build) void {
         .{ "strip_actions_on_layout", "builder: a dock_layout has no strip actions" },
         .{ "on_button_not_click", "builder: .button is a click's; a checkbox's .change has none" },
         .{ "on_ignore_without_mods", "builder: .match and .ignore say how .mods is compared: give .mods" },
-        .{ "component_no_view", "is not a component: it has no view. Add pub fn view(self: *const compile_errors.NoView" },
+        .{ "component_no_view", "is not a component: it has no view. Add pub fn view(self: *const compile_errors.NoView, ui: *zui.builder.Ui(compile_errors.NoView)) zui.builder.Ui(compile_errors.NoView).Node" },
         .{ "component_near_miss", ".Update: did you mean update? A component's names are case-sensitive" },
-        .{ "component_bad_update", ".update's parameter 2 is u8, not " },
-        .{ "component_unheard", "compile_errors.Host.Msg has no .pane to hear " },
+        .{ "component_bad_update", "its parameter 2 is u8, not compile_errors.Pane(\"update\"[0..6]).Msg" },
+        .{ "component_unheard", "compile_errors.Host.Msg has no .pane to hear compile_errors.Pane(&.{}[0..0])'s events: add pane: compile_errors.Pane(&.{}[0..0]).Event" },
         .{ "component_not_struct", "builder: compile_errors.Host.count is a u8, not a component" },
     }) |c| {
         if (test_filters.len > 0) break; // a filtered run is about some tests

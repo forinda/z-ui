@@ -41,6 +41,9 @@ pub const MediaPlayer = struct {
     video: ?*video.Video = null,
     /// The media the view was made for (`Media.id`).
     media_id: ?u64 = null,
+    /// The frame (`Frame.serial`) that last showed it: one player, one
+    /// place a frame (a second would free what the first drew).
+    shown_in: u64 = 0,
 
     pub const View = union(enum) {
         none,
@@ -103,6 +106,8 @@ pub const Result = struct {
 /// `what` (`Frame.asset`, `Frame.assetAt`) played in `rect`.
 pub fn mediaPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, what: Assets.Asset, p: *MediaPlayer, opts: Options) !Result {
     const id = f.id(src, opts.key);
+    if (p.shown_in == f.serial and f.serial != 0) return error.MediaPlayerShared;
+    p.shown_in = f.serial;
     switch (what) {
         .loading => {
             p.release();

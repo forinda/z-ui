@@ -95,7 +95,7 @@ pub const Store = struct {
         while (it.next()) |e| {
             var t = e.tag;
             var steps: usize = 0;
-            while (t != 0 and steps < 32) : (steps += 1) {
+            while (t != 0 and steps <= s.parents.count()) : (steps += 1) { // the whole chain; a cycle stops
                 if ((try need.getOrPut(s.gpa, t)).found_existing) break;
                 t = s.parents.get(t) orelse break;
             }
@@ -108,7 +108,7 @@ pub const Store = struct {
     fn isKept(s: *const Store, tag: u64) bool {
         var t = tag;
         var steps: usize = 0;
-        while (t != 0 and steps < 32) : (steps += 1) {
+        while (t != 0 and steps <= s.parents.count()) : (steps += 1) { // the whole chain; a cycle stops
             if (s.kept.contains(t)) return true;
             t = s.parents.get(t) orelse return false;
         }

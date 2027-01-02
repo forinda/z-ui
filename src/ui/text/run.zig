@@ -331,7 +331,11 @@ pub fn shapeWith(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, s
         }.n;
         const eps = 1e-3 * size;
         for (glyphs) |*g| {
-            const left: usize = if (g.advance > 0) below(starts.items, g.x) else below(ends.items, g.x - eps);
+            // A hidden control (no advance, not moved: a word joiner) sits
+            // at the tracked pen, as a glyph there would; a mark moved
+            // onto its base stays with it.
+            const attached = g.advance == 0 and g.dx != 0;
+            const left: usize = if (!attached) below(starts.items, g.x) else below(ends.items, g.x - eps);
             g.x += t * @as(f32, @floatFromInt(left));
             if (g.advance > 0) g.advance += t;
         }
@@ -2898,6 +2902,10 @@ test "#1151: tracking widens a run by its glyphs and moves its carets; tnum give
     const acc_t = try shapeWith(testing.allocator, &faces, "x\u{301}y", 20, null, &.{}, .{ .tracking = 0.1 });
     defer testing.allocator.free(acc_t.glyphs);
     try testing.expectApproxEqAbs(acc.glyphs[1].x - acc.glyphs[0].x, acc_t.glyphs[1].x - acc_t.glyphs[0].x, 1e-3);
+    // A hidden control keeps to the tracked pen: no caret goes back.
+    const wj = try shapeWith(testing.allocator, &faces, "A\u{2060}A", 20, null, &.{}, .{ .tracking = 0.1 });
+    defer testing.allocator.free(wj.glyphs);
+    for (wj.glyphs[1..], 1..) |g, k| try testing.expect(g.x >= wj.glyphs[k - 1].x + wj.glyphs[k - 1].advance - 1e-3);
     // Hostile spacing held to ±1 em.
     const mad = try shapeWith(testing.allocator, &faces, "A", 20, null, &.{}, .{ .tracking = std.math.inf(f32) });
     defer testing.allocator.free(mad.glyphs);

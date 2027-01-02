@@ -2021,12 +2021,14 @@ pub fn Ui(comptime App: type) type {
                                 return x.at < y.at;
                             }
                         }.lt);
-                        for (sub.sent.items) |m| {
+                        // A component with no messages (`Msg = enum {}`) has
+                        // nothing to hear.
+                        if (comptime Ui(C).sends) for (sub.sent.items) |m| {
                             const ev = try K.update(state, m.msg);
                             // Heard: a message sent once (a detach) isn't again.
                             if (m.ack) |k| k.heard.* = k.value;
                             if (comptime C.Event != void and sends) if (ev) |e| try parent.sent.append(f.arena, .{ .at = m.at, .msg = comp_contract.hear(App, C, tag, e) });
-                        }
+                        };
                     }
                 }.build,
             };
@@ -2069,6 +2071,8 @@ pub fn Ui(comptime App: type) type {
                             if (depth >= router.len) continue; // popped: nothing left to draw it from
                             const page = u.top_make.?(u.app, u, depth);
                             if (u.failed) |e| return e;
+                            // Its dialogs built with the screen's, last.
+                            try u.collect(page.any, false);
                             try f.beginRetained(pageScope(path, depth));
                             defer f.endRetained();
                             try u.buildOne(page.any, childPath(path, depth, .navigation, 0), b.rect, true);
@@ -2157,6 +2161,7 @@ pub fn Ui(comptime App: type) type {
                     fn buildSide(u: *Self, make: *const fn (*const App, *Self) Node, at: u64, r: Rect) anyerror!void {
                         const node_ = make(u.app, u);
                         if (u.failed) |e| return e;
+                        try u.collect(node_.any, false);
                         try u.buildOne(node_.any, at, r, true);
                     }
 
@@ -2172,6 +2177,8 @@ pub fn Ui(comptime App: type) type {
                             if (depth >= router.len) continue;
                             const page = u.top_make.?(u.app, u, depth);
                             if (u.failed) |e| return e;
+                            // Its dialogs built with the screen's, last.
+                            try u.collect(page.any, false);
                             try f.beginRetained(pageScope(at, depth));
                             defer f.endRetained();
                             try u.buildOne(page.any, childPath(at, depth, .navigation, 0), b.rect, true);
@@ -2253,8 +2260,11 @@ pub fn Ui(comptime App: type) type {
                     return x >= q.x and y >= q.y and x < q.x + q.w and y < q.y + q.h;
                 }
             }.in;
-            if (!inside(r, p.x, p.y)) return false;
-            const in = f.input orelse return true;
+            // No input routing (a frame built by hand): its rect.
+            const in = f.input orelse return inside(r, p.x, p.y);
+            // The topmost region at the point as input hits it (through
+            // clips and transforms: where it's drawn), laid out in `r`:
+            // one of `a`'s. None there: nothing of it shows there.
             var i = in.regions.items.len;
             while (i > 0) {
                 i -= 1;
@@ -2262,7 +2272,7 @@ pub fn Ui(comptime App: type) type {
                 if (reg.sense.within or !reg.hits(p)) continue;
                 return inside(r, reg.rect.x + reg.rect.w / 2, reg.rect.y + reg.rect.h / 2);
             }
-            return true;
+            return false;
         }
 
         /// #1138: a secondary or middle click over `a` (`onWith`'s
@@ -6125,7 +6135,7 @@ test "#1141: a builder widget its parent leaves no room is warned of in Debug, o
         pub fn update(_: *@This(), _: Msg) void {}
         fn screen(_: *const @This(), ui: *Ui(@This())) void {
             // A row of no width: the label in it gets none.
-            _ = ui.root().mount(.{ui.row().set(.width, .fixed(0)).mount(.{ui.label("Hidden")})});
+            _ = ui.root().mount(.{ui.row().set(.width, .fixed(0)).mount(.{ui.label("Hidden").set(.width, .{ .kind = .grow, .min = 0 })})});
         }
     };
     var t: t_ui.TestUi = undefined;
@@ -6133,7 +6143,7 @@ test "#1141: a builder widget its parent leaves no room is warned of in Debug, o
     defer t.deinit();
     var app: Cramped = .{};
     for (0..2) |_| {
-        var f = try t.frame(200, 100, 1);
+        var f = try t.frame(400, 300, 1);
         try render(&f, &app, Cramped.screen);
         try f.end();
     }
@@ -6430,6 +6440,36 @@ test "#1135: a navigation node over a router: a page pushed by a message, Back r
         try f.end();
     }
     try testing.expectEqual(1, app.router.len);
+}
+
+test "#1133 review: a component with no messages (Msg = enum {}, Event = void) mounts and draws" {
+    const Quiet = struct {
+        pub const name = "Quiet";
+        pub const Msg = enum {};
+        pub const Event = void;
+        pub fn update(_: *@This(), m: Msg) ?void {
+            switch (m) {}
+        }
+        pub fn view(_: *const @This(), ui: *Ui(@This())) Ui(@This()).Node {
+            return ui.label("Read only").node();
+        }
+    };
+    const Host = struct {
+        quiet: Quiet = .{},
+        pub const Msg = enum { none };
+        pub fn update(_: *@This(), _: Msg) void {}
+        fn screen(_: *const @This(), ui: *Ui(@This())) void {
+            _ = ui.root().mount(.{ui.component(.quiet)});
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Host = .{};
+    var f = try t.frame(200, 100, 1);
+    try render(&f, &app, Host.screen);
+    try testing.expect(nodeOf(&f, .label, "Read only") != null);
+    try f.end();
 }
 
 const Split1136 = struct {

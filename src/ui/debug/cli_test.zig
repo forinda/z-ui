@@ -1085,3 +1085,35 @@ test "#1027 review: call's params on several lines sent on one" {
     try testing.expectEqual(@as(u8, 0), c.code);
     try testing.expectEqualStrings("{\"title\":\"a\\nb\"}", fake.only("app.rename").?.params);
 }
+
+test "#1147 review: tap waits for its target on top: an unnamed overlay over it, not inside it, refuses; a child of it takes" {
+    const tree = "[{\"role\":\"button\",\"label\":\"Save\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":0,\"y\":0,\"w\":40,\"h\":20},\"parent\":null,\"depth\":0}," ++
+        "{\"role\":\"label\",\"label\":\"\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":5,\"y\":5,\"w\":10,\"h\":10},\"parent\":0,\"depth\":1}," ++
+        "{\"role\":\"group\",\"label\":\"\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":5,\"y\":5,\"w\":10,\"h\":10},\"parent\":null,\"depth\":0}]";
+    {
+        // The overlay (index 2, no parent) at the centre: covered.
+        var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+            .{ .method = "tree", .reply = .{ .result = tree } },
+            .{ .method = "wait_idle", .reply = .{ .result = "true" } },
+            .{ .method = "inspect", .reply = .{ .result = "{\"semantic\":{\"label\":\"\",\"index\":2}}" } },
+        } };
+        defer fake.deinit();
+        var r = runIn(&fake, &one, &.{ "--timeout", "150", "tap", "Save" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 4), r.code);
+        try testing.expect(fake.only("click") == null);
+    }
+    {
+        // Its own unnamed child (index 1, parent 0): on top.
+        var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+            .{ .method = "tree", .reply = .{ .result = tree } },
+            .{ .method = "wait_idle", .reply = .{ .result = "true" } },
+            .{ .method = "inspect", .reply = .{ .result = "{\"semantic\":{\"label\":\"\",\"index\":1}}" } },
+        } };
+        defer fake.deinit();
+        var r = runIn(&fake, &one, &.{ "--timeout", "150", "tap", "Save" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try testing.expect(fake.only("click") != null);
+    }
+}

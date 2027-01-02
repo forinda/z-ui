@@ -1812,7 +1812,7 @@ fn inspectRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.
     const in = if (window == 0) s.input else null;
     const region = if (in) |i| inspect.regionAt(i.regions.items, px, py) else null;
     const sem = inspect.semanticAt(nodes, px, py);
-    try s.replyResult(client, id, Inspected{ .on = ins.on, .node = node, .region = region, .semantic = if (sem) |k| &nodes[k] else null, .input = in });
+    try s.replyResult(client, id, Inspected{ .on = ins.on, .node = node, .region = region, .semantic = if (sem) |k| &nodes[k] else null, .semantic_index = sem, .input = in });
     return false;
 }
 
@@ -1834,6 +1834,8 @@ const Inspected = struct {
     node: ?inspect.Picked,
     region: ?@import("../core/input.zig").Region,
     semantic: ?*const semantics.Node,
+    /// Its place in the tree `tree` gives (its ancestors by `parent`).
+    semantic_index: ?usize = null,
     input: ?*const @import("../core/input.zig").Input,
 
     pub fn jsonStringify(x: Inspected, w: *std.json.Stringify) std.json.Stringify.Error!void {
@@ -1850,7 +1852,7 @@ const Inspected = struct {
         } else try w.write(null);
         try w.objectField("semantic");
         if (x.semantic) |n| {
-            try w.write(.{ .role = @tagName(n.role), .label = n.label, .value = n.value, .description = n.description, .state = n.state, .bounds = n.bounds });
+            try w.write(.{ .role = @tagName(n.role), .label = n.label, .value = n.value, .description = n.description, .state = n.state, .bounds = n.bounds, .index = x.semantic_index });
         } else try w.write(null);
         try w.objectField("state");
         if (x.region) |r| if (x.input) |in| {

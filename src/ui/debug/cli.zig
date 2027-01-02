@@ -142,9 +142,14 @@ fn Cli(comptime Fwd: type) type {
         o: Opts = .{},
         path: []const u8 = "",
         name: []const u8 = "",
-        /// The target `locateAs` found last: x, y, w, h (`onTop` checks an
-        /// unnamed node over its centre is inside it).
-        found_bounds: ?[4]f64 = null,
+        /// The target's place in the tree last read, and that tree.
+        found_index: ?usize = null,
+        found_tree: ?[]const std.json.Value = null,
+        /// Each request's timeout: `call_timeout_ms`, or what's left of a
+        /// `tap`'s deadline (`deadline`, on the forwarder's clock),
+        /// worked out at each call.
+        call_ms: i64 = call_timeout_ms,
+        deadline: ?i64 = null,
 
         const C = @This();
 
@@ -375,7 +380,11 @@ fn Cli(comptime Fwd: type) type {
         /// The call's result (its JSON), or null once its failure was
         /// told (`code`: what to exit with).
         fn call(c: *C, method: []const u8, params: []const u8, code: *u8) Error!?[]const u8 {
-            const reply = c.fwd.call(c.arena, c.path, method, params, call_timeout_ms) catch |e| {
+            var t = c.call_ms;
+            if (c.deadline) |d| if (@hasDecl(@TypeOf(c.fwd.*), "nowMs")) {
+                t = @max(1, @min(t, d - c.fwd.nowMs()));
+            };
+            const reply = c.fwd.call(c.arena, c.path, method, params, t) catch |e| {
                 code.* = try c.forwardFailed(e);
                 return null;
             };
@@ -590,21 +599,15 @@ fn Cli(comptime Fwd: type) type {
             // One deadline on the forwarder's clock, where it has one:
             // each call held to what's left of it.
             const F = @TypeOf(c.fwd.*);
-            const timed = @hasDecl(F, "nowMs") and @hasField(F, "reply_ms");
+            const timed = @hasDecl(F, "nowMs");
             const deadline: i64 = if (timed) c.fwd.nowMs() + timeout else 0;
-            const reply_before = if (timed) c.fwd.reply_ms else 0;
-            defer if (timed) {
-                c.fwd.reply_ms = reply_before;
-            };
+            if (timed) c.deadline = deadline;
+            defer c.deadline = null;
             const tries: usize = @intCast(@max(1, @divTrunc(timeout, retry_ms)));
             var last: ?[2]f64 = null;
             for (0..tries) |i| {
                 var final = i + 1 == tries;
-                if (timed) {
-                    const left = deadline - c.fwd.nowMs();
-                    if (left <= retry_ms) final = true;
-                    c.fwd.reply_ms = @max(1, @min(reply_before, left));
-                }
+                if (timed and deadline - c.fwd.nowMs() <= retry_ms) final = true;
                 code.* = 0;
                 const at = try c.locateAs(target, code, !final) orelse {
                     if (code.* != 4 or final) return null; // the app gone, or out of time
@@ -662,16 +665,25 @@ fn Cli(comptime Fwd: type) type {
             const sem = if (v == .object) v.object.get("semantic") orelse return true else return true;
             if (sem != .object) return true;
             const label = if (std.mem.indexOfScalar(u8, target, ':')) |colon| if (std.meta.stringToEnum(semantics.Role, target[0..colon]) != null) target[colon + 1 ..] else target else target;
-            const l = field(sem, "label", .string) orelse return true;
-            if (std.mem.eql(u8, l, label)) return true;
-            // A child of it with no name of its own: inside its bounds
-            // (an unnamed overlay over it isn't).
-            if (l.len > 0) return false;
-            const b = sem.object.get("bounds") orelse return false;
-            const t = c.found_bounds orelse return false;
-            const bx = numberOf(b, "x");
-            const by = numberOf(b, "y");
-            return bx >= t[0] and by >= t[1] and bx + numberOf(b, "w") <= t[0] + t[2] and by + numberOf(b, "h") <= t[1] + t[3];
+            _ = label;
+            // The node itself, or one inside it: its ancestors by the
+            // tree's `parent` reach the target (an overlay's don't).
+            const target_at = c.found_index orelse return true;
+            const tree = c.found_tree orelse return true;
+            var i: usize = switch (sem.object.get("index") orelse return true) {
+                .integer => |n| if (n >= 0) @intCast(n) else return false,
+                else => return true, // a server that doesn't say: taken
+            };
+            var steps: usize = 0;
+            while (steps <= tree.len) : (steps += 1) {
+                if (i == target_at) return true;
+                if (i >= tree.len) return false;
+                i = switch (if (tree[i] == .object) tree[i].object.get("parent") orelse .null else .null) {
+                    .integer => |n| if (n >= 0) @intCast(n) else return false,
+                    else => return false, // the root: not inside it
+                };
+            }
+            return false;
         }
 
         fn locateAs(c: *C, target: []const u8, code: *u8, quiet_: bool) Error!?[2]f64 {
@@ -695,14 +707,15 @@ fn Cli(comptime Fwd: type) type {
             var count: usize = 0;
             var hidden: usize = 0;
             var disabled = false;
-            for (v.array.items) |n| if (c.matches(n, role, label)) {
+            c.found_tree = v.array.items;
+            for (v.array.items, 0..) |n, at| if (c.matches(n, role, label)) {
                 if (!shown(n)) {
                     hidden += 1;
                     continue;
                 }
                 count += 1;
                 found = centre(n);
-                if (n.object.get("bounds")) |b| c.found_bounds = .{ numberOf(b, "x"), numberOf(b, "y"), numberOf(b, "w"), numberOf(b, "h") };
+                c.found_index = at;
                 // Never a disabled one, the last look too.
                 if (field(n.object.get("state") orelse .null, "disabled", .bool) orelse false) {
                     found = null;

@@ -223,6 +223,8 @@ pub const Input = struct {
     drag_ended: Id = .none,
     long_pressed: Id = .none,
     cancelled: Id = .none,
+    /// More cancelled this frame (a hand-off, then a leave): each told.
+    cancelled_more: [3]Id = @splat(.none),
     /// The frame clock (`Ui` sets it before `beginFrame`).
     now_ms: i64 = 0,
 
@@ -250,7 +252,7 @@ pub const Input = struct {
     fn takeLongPress(in: *Input) void {
         if (in.active != .none and in.gesture.decided == .none and in.gesture.long != .none and in.now_ms - in.gesture.ms >= long_press_ms) {
             in.gesture.decided = .long;
-            if (in.active != in.gesture.long) in.cancelled = in.active;
+            if (in.active != in.gesture.long) in.cancel(in.active);
             in.active = in.gesture.long;
             in.long_pressed = in.gesture.long;
         }
@@ -277,6 +279,7 @@ pub const Input = struct {
         in.drag_ended = .none;
         in.long_pressed = .none;
         in.cancelled = .none;
+        in.cancelled_more = @splat(.none);
         in.focus_presses_n = 0;
         in.focus_presses_more = false;
         // A widget that wasn't built can't be held or take keys. Held:
@@ -383,7 +386,7 @@ pub const Input = struct {
                     if (in.active != .none and in.gesture.decided == .none and in.gesture.drag != .none) {
                         if (moved) {
                             in.gesture.decided = .drag;
-                            if (in.active != in.gesture.drag) in.cancelled = in.active;
+                            if (in.active != in.gesture.drag) in.cancel(in.active);
                             in.active = in.gesture.drag;
                             in.dragging = in.gesture.drag;
                             in.drag_started = in.gesture.drag;
@@ -543,8 +546,24 @@ pub const Input = struct {
     }
 
     /// #1139: the press going on ends with no click: cancelled.
+    /// `id` told cancelled this frame, beside any told before it.
+    fn cancel(in: *Input, id: Id) void {
+        if (id == .none or in.cancelled == id) return;
+        if (in.cancelled == .none) {
+            in.cancelled = id;
+            return;
+        }
+        for (&in.cancelled_more) |*c| {
+            if (c.* == id) return;
+            if (c.* == .none) {
+                c.* = id;
+                return;
+            }
+        }
+    }
+
     fn cancelPress(in: *Input) void {
-        in.cancelled = in.active;
+        in.cancel(in.active);
         if (in.dragging != .none) in.drag_ended = in.dragging;
         in.dragging = .none;
         in.gesture = .{};
@@ -572,7 +591,7 @@ pub const Input = struct {
             .focused = in.focused == id,
             .drag = if (in.dragging == id or in.drag_ended == id) .{ .from = in.drag_from, .to = in.drag_to, .started = in.drag_started == id, .ended = in.drag_ended == id } else null,
             .long_pressed = in.long_pressed == id,
-            .cancelled = in.cancelled == id,
+            .cancelled = id != .none and (in.cancelled == id or std.mem.indexOfScalar(Id, &in.cancelled_more, id) != null),
         };
     }
 

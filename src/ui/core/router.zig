@@ -133,6 +133,9 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
 
         /// Pops the top, when it lets go; false when guarded or at the root.
         pub fn pop(s: *Self) bool {
+            // A Back the view took this frame first: the guard asked of
+            // the route it leaves showing.
+            s.sync();
             if (!s.canPop()) return false;
             s.nav.locked = false;
             s.nav.pop();

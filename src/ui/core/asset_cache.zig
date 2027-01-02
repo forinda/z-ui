@@ -42,7 +42,7 @@ const version = "zui-asset 2";
 pub fn metaOf(etag: ?[]const u8, modified: ?[]const u8, cache_control: ?[]const u8, now_s: i64) Meta {
     var m: Meta = .{ .etag = clean(etag), .modified = clean(modified) };
     var no_cache = false;
-    var it = std.mem.tokenizeAny(u8, cache_control orelse "", ", \t");
+    var it: Directives = .{ .text = cache_control orelse "" };
     while (it.next()) |d| {
         // A directive by its exact name (`no-cache="field"` too); an
         // extension's quoted value is never one.
@@ -58,6 +58,33 @@ pub fn metaOf(etag: ?[]const u8, modified: ?[]const u8, cache_control: ?[]const 
     if (no_cache) m.fresh_until = 0;
     return m;
 }
+
+/// `Cache-Control`'s directives, split at commas outside quoted values
+/// (RFC 9110 § 5.6: a quoted string may hold commas and `\` escapes),
+/// each trimmed.
+const Directives = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(d: *Directives) ?[]const u8 {
+        while (d.at < d.text.len) {
+            const start = d.at;
+            var quoted = false;
+            while (d.at < d.text.len) : (d.at += 1) {
+                const ch = d.text[d.at];
+                if (quoted and ch == '\\') {
+                    d.at += 1; // the escaped byte, whatever it is
+                } else if (ch == '"') {
+                    quoted = !quoted;
+                } else if (ch == ',' and !quoted) break;
+            }
+            const one = std.mem.trim(u8, d.text[start..@min(d.at, d.text.len)], " \t");
+            if (d.at < d.text.len) d.at += 1; // past the comma
+            if (one.len > 0) return one;
+        }
+        return null;
+    }
+};
 
 /// A validator kept only when it is printable ASCII within `max_validator`.
 fn clean(v: ?[]const u8) []const u8 {
@@ -184,6 +211,9 @@ test "#1130 asset cache: max-age gives a time it's fresh until; no-cache asks ev
     try testing.expectEqual(0, metaOf(null, null, "max-age=60, no-cache", 1000).fresh_until);
     try testing.expectEqual(0, metaOf(null, null, "max-age=oops", 1000).fresh_until);
     try testing.expectEqual(1060, metaOf(null, null, "max-age=60, x-note=\"no-cache\"", 1000).fresh_until);
+    // Commas inside a quoted value aren't directives.
+    try testing.expect(metaOf(null, null, "max-age=60, x-note=\"one, no-store=foo, two\"", 1000).store);
+    try testing.expectEqual(1000, metaOf(null, null, "max-age=0, x-note=\"one, max-age=604800, \\\"two\"", 1000).fresh_until);
     try testing.expect(!metaOf(null, null, "no-store", 0).store);
     try testing.expectEqualStrings("", metaOf("\"a\nb\"", null, null, 0).etag);
     const long: [max_validator + 1]u8 = @splat('x');

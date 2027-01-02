@@ -5870,6 +5870,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         var acted = tookInput(&f);
         // Why: every build's answers, before a rebuild without them.
         var why = reasonsOf(&f);
+        // Layout time of every build `build_ns` covers.
+        var layout_sum = f.layout_ns;
         // Events held back for frames of their own (one click a frame,
         // #534): built now, routed where the widgets were shown, and
         // only the last shown, with the first window request asked.
@@ -5880,6 +5882,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             quit = f.close_window;
             acted = acted or tookInput(&f);
             why = why.with(reasonsOf(&f));
+            layout_sum +|= f.layout_ns;
             if (held_request == null) held_request = f.window_request;
             if (f.foreign_activate) |id| held_activate = id;
         }
@@ -5896,6 +5899,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.hold_events = true;
             defer ui.hold_events = false;
             f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+            layout_sum +|= f.layout_ns;
             if (f.window_request == null) f.window_request = asked;
             if (f.foreign_activate) |id| held_activate = id;
             quit = quit or f.close_window;
@@ -5988,7 +5992,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             if (!ui.splash) for (ui.windows.open.items) |x| if (x.state.splash) {
                 x.close_now = true;
             };
-            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = f.layout_ns, .reasons = loop.why.with(why.with(reasonsOf(&f))), .window = @backingInt(ui.building), .runs_shaped = @intCast(@min(ui.runs.misses -| runs_before, std.math.maxInt(u32))), .images_averaged = @intCast(@min(ui.images.misses -| images_before, std.math.maxInt(u32))), .filtered = ui.debug != null and filteredList(f.list.commands.items) };
+            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = layout_sum, .reasons = loop.why.with(why.with(reasonsOf(&f))), .window = @backingInt(ui.building), .runs_shaped = @intCast(@min(ui.runs.misses -| runs_before, std.math.maxInt(u32))), .images_averaged = @intCast(@min(ui.images.misses -| images_before, std.math.maxInt(u32))), .filtered = ui.debug != null and filteredList(f.list.commands.items) };
             loop.why = .{};
             ui.frame_times.add(ui.last_frame);
             if (ui.profile.on) {
@@ -6740,13 +6744,15 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .text => ui.composing = false,
         else => {},
     };
-    ui.counts.beginFrame();
+    // #1143: the main window's frames counted (ponytail: each window's
+    // own counts once an app needs them; their nodes share paths).
+    if (ui.building == .main) ui.counts.beginFrame();
     const inspecting = ui.inspector.on and ui.building == .main;
     if (inspecting) ui.inspector.beginFrame();
     return .{
         .arena = arena,
         .serial = ui.frames_begun,
-        .counts = if (ui.counts.on) &ui.counts else null,
+        .counts = if (ui.counts.on and ui.building == .main) &ui.counts else null,
         .profile = if (ui.profile.on) &ui.profile else null,
         .inspector = if (inspecting) &ui.inspector else null,
         .io = ui.running_io,
@@ -14999,7 +15005,9 @@ test "#1141: Debug checks: a path's segments on the stack, and one widget's id b
     defer t.deinit();
     const Drawn = struct {
         fn onStack(f: *Frame) !void {
-            const square = [_]vpath.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 4, .y = 4 } }, .close };
+            // `var`: a constant array would live in the binary, not here.
+            var square = [_]vpath.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 4, .y = 4 } }, .close };
+            _ = &square;
             try f.draw(.{ .path = .{ .segments = &square, .paint = .{ .solid = .hex(0) } } });
         }
         fn copied(f: *Frame) !void {

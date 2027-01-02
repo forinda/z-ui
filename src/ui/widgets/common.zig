@@ -677,7 +677,9 @@ fn curveOf(c: animate.Curve) animate.Curve {
             const slowest = animate.Curve.spring(max_transition_ms).damped.omega;
             const z = if (std.math.isFinite(b.zeta)) std.math.clamp(b.zeta, 0.1, 1) else 1;
             const w = if (b.omega > 0 and std.math.isFinite(b.omega)) @max(b.omega, slowest / z) else 0;
-            return if (z >= 1) .{ .damped = .{ .omega = w } } else .{ .underdamped = .{ .omega = w, .zeta = z } };
+            // Near critical damping the underdamped form's amplitude
+            // grows past the time bound: the critically damped one there.
+            return if (z >= 0.95) .{ .damped = .{ .omega = w } } else .{ .underdamped = .{ .omega = w, .zeta = z } };
         },
     }
 }

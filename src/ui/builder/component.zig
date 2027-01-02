@@ -102,7 +102,7 @@ fn signature(comptime C: type, comptime decl: []const u8, comptime Want: type) v
     const h = have.@"fn";
     if (h.param_types.len != want.param_types.len) @compileError(@typeName(C) ++ "." ++ decl ++ " takes " ++ std.fmt.comptimePrint("{d}", .{h.param_types.len}) ++ " parameters; a component's is " ++ shape);
     for (h.param_types, want.param_types, 0..) |hp, wp, i| if (hp != wp)
-        @compileError(@typeName(C) ++ "." ++ decl ++ "'s parameter " ++ std.fmt.comptimePrint("{d}", .{i + 1}) ++ " is " ++ @typeName(hp orelse anyopaque) ++ ", not " ++ @typeName(wp.?) ++ "; a component's is " ++ shape);
+        @compileError(@typeName(C) ++ "." ++ decl ++ ": a component's is " ++ shape ++ "; its parameter " ++ std.fmt.comptimePrint("{d}", .{i + 1}) ++ " is " ++ @typeName(hp orelse anyopaque) ++ ", not " ++ @typeName(wp.?));
     // It may fail: `!?Event` is as good as `?Event`, the builder returns the error.
     const ret = h.return_type orelse @compileError(@typeName(C) ++ "." ++ decl ++ "'s return type can't be generic");
     const payload = switch (@typeInfo(ret)) {

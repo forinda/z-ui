@@ -143,17 +143,28 @@ fn runOr(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map
         }
         const now = fingerprint(gpa, io, cwd) catch continue;
         if (now.all == seen.all) continue;
-        const restart = now.zig != seen.zig;
         seen = now;
-        if (!restart) continue; // a screen or style: it reloads itself
+        // Built again for any change (a screen or style may be compiled
+        // in); restarted only when the app's program changed (one that
+        // reloads its files itself keeps running).
+        const before = stampOf(io, rest[0]);
         try out.writeAll("zui dev: building\n");
         try out.flush();
         var text: std.Io.Writer.Allocating = .init(gpa);
         defer text.deinit();
-        if (!try buildInto(gpa, io, step, err, &text.writer)) {
+        const built = try buildInto(gpa, io, step, err, &text.writer);
+        // Closed while it built: that's the end, not a restart.
+        if (exited(pid)) |code| {
+            running = null;
+            try out.print("zui dev: the app ended ({d})\n", .{code});
+            try out.flush();
+            return @intCast(@min(code, 255));
+        }
+        if (!built) {
             if (!tell(gpa, &real, runtime, pid, "dev_error", text.written())) try err.writeAll(not_debug);
             continue;
         }
+        if (before != null and std.meta.eql(before, stampOf(io, rest[0]))) continue;
         if (!tell(gpa, &real, runtime, pid, "dev_quit", null)) try err.writeAll(not_debug);
         if (!waitExit(io, pid, quit_ms)) {
             _ = linux.kill(pid, linux.SIG.KILL);
@@ -164,6 +175,13 @@ fn runOr(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map
         pid = try start(io, rest, &app_env, out);
         running = pid;
     }
+}
+
+/// The app program's size and modified time, to tell whether a build
+/// changed it; null when it can't be read (a name found on `PATH`).
+fn stampOf(io: std.Io, program: []const u8) ?[2]i128 {
+    const st = std.Io.Dir.cwd().statFile(io, program, .{}) catch return null;
+    return .{ @intCast(st.size), st.mtime.nanoseconds };
 }
 
 fn build(gpa: std.mem.Allocator, io: std.Io, step: []const u8, err: *std.Io.Writer) !bool {
