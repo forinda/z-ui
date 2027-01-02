@@ -56,6 +56,8 @@ pub const usage =
     \\  frames [-w id]                each frame's times by phase and why, followed
     \\  counts [on|off|reset]         builds per node: built, skipped, time
     \\  overlay <damage|widgets|all|off>  outlines over each frame shown
+    \\  profile start, profile stop <out.json> [--budget ms]
+    \\                                a Chrome trace (Perfetto); past the budget exits 1
     \\  action [-w id] <name>         fires one of its actions
     \\  get <name>, set <name> <value>  its values
     \\  methods                       its own methods: name, writes, what
@@ -114,11 +116,13 @@ const Opts = struct {
     kinds: ?[]const []const u8 = null,
     /// `-m ctrl+shift`: the modifiers a scroll is held with.
     mods: ?[]const []const u8 = null,
+    /// `--budget ms`: `profile stop` exits 1 when a frame took longer.
+    budget: ?f64 = null,
     help: bool = false,
     pos: []const []const u8 = &.{},
 };
 
-const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, action, get, set, methods, call };
+const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, profile, action, get, set, methods, call };
 
 fn Cli(comptime Fwd: type) type {
     return struct {
@@ -147,6 +151,7 @@ fn Cli(comptime Fwd: type) type {
                 .call => .{ 1, 2 },
                 .counts => .{ 0, 1 },
                 .overlay => .{ 1, 1 },
+                .profile => .{ 1, 2 },
                 .shot, .tap, .key, .action, .get => .{ 1, 1 },
                 .scroll => .{ 2, 3 },
                 .set => .{ 2, 2 },
@@ -164,6 +169,7 @@ fn Cli(comptime Fwd: type) type {
                 .scroll => for (rest[1..]) |d| if (number(d) == null) return c.usageError("scroll: not a number of pixels: {s}", .{d}),
                 .call => if (try c.callParams(rest) == null) return 2,
                 .counts => if (rest.len == 1 and countsParams(rest[0]) == null) return c.usageError("counts: on, off or reset, not {s}", .{rest[0]}),
+                .profile => if (!(std.mem.eql(u8, rest[0], "start") and rest.len == 1) and !(std.mem.eql(u8, rest[0], "stop") and rest.len == 2)) return c.usageError("profile: start, or stop <out.json>", .{}),
                 .overlay => if (overlayParams(rest[0]) == null) return c.usageError("overlay: damage, widgets, all or off, not {s}", .{rest[0]}),
                 else => {},
             }
@@ -188,6 +194,7 @@ fn Cli(comptime Fwd: type) type {
                 .call => c.callApp(rest[0], (try c.callParams(rest)).?),
                 .counts => c.show("counts", if (rest.len == 0) "{}" else countsParams(rest[0]).?, showPretty),
                 .overlay => c.show("overlay", overlayParams(rest[0]).?, showPretty),
+                .profile => if (rest.len == 1) c.quiet("profile", "{\"action\":\"start\"}") else c.profileStop(rest[1]),
                 .logs, .events, .frames => c.follow(cmd),
             };
         }
@@ -216,7 +223,7 @@ fn Cli(comptime Fwd: type) type {
                     c.o.help = true;
                     continue;
                 }
-                const valued = [_][]const u8{ "-a", "-w", "-l", "-s", "-m", "--kinds" };
+                const valued = [_][]const u8{ "-a", "-w", "-l", "-s", "-m", "--kinds", "--budget" };
                 for (valued) |v| {
                     if (std.mem.eql(u8, a, v)) break;
                 } else {
@@ -229,6 +236,15 @@ fn Cli(comptime Fwd: type) type {
                 }
                 i += 1;
                 const v = args[i];
+                if (std.mem.eql(u8, a, "--budget")) {
+                    const ms = finite(v) orelse 0;
+                    if (!(ms >= 1 and ms <= 10_000)) {
+                        _ = try c.usageError("--budget: ms from 1 to 10000, not {s}", .{v});
+                        return false;
+                    }
+                    c.o.budget = ms;
+                    continue;
+                }
                 switch (a[1]) {
                     'a' => c.o.app = v,
                     'w' => c.o.window = std.fmt.parseInt(i64, v, 10) catch {
@@ -464,6 +480,30 @@ fn Cli(comptime Fwd: type) type {
                 try c.out.print("{s}\n", .{try c.json(.{ .file = file, .width = img.width, .height = img.height })});
             } else try c.out.print("{s}: {d}x{d}\n", .{ file, img.width, img.height });
             return 0;
+        }
+
+        /// `profile stop <file>`: the trace saved, the summary said;
+        /// with `--budget`, 1 when a frame took longer (#1144).
+        fn profileStop(c: *C, file: []const u8) Error!u8 {
+            var code: u8 = 0;
+            const result = try c.call("profile", try c.json(.{ .action = "stop", .budget_ms = c.o.budget orelse 16.7 }), &code) orelse return code;
+            const v = try c.parsed(result) orelse return c.nonsense("profile");
+            if (v != .object) return c.nonsense("profile");
+            const trace = v.object.get("trace") orelse return c.nonsense("profile");
+            const summary = v.object.get("summary") orelse return c.nonsense("profile");
+            var out: std.Io.Writer.Allocating = .init(c.arena);
+            std.json.Stringify.value(trace, .{}, &out.writer) catch return error.OutOfMemory;
+            c.fwd.save(file, out.written()) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                try c.err.print("zui: can't write {s}: {s}\n", .{ file, @errorName(e) });
+                return 1;
+            };
+            const frames = field(summary, "frames", .integer) orelse 0;
+            const over = field(summary, "over_budget", .integer) orelse 0;
+            if (c.o.json) {
+                try writeJson(c.out, try c.json(.{ .file = file, .summary = summary }));
+            } else try c.out.print("{s}: {d} frames, average {d:.2} ms, worst {d:.2} ms, {d} over {d:.1} ms\n", .{ file, frames, numberOf(summary, "average_ms"), numberOf(summary, "worst_ms"), over, c.o.budget orelse 16.7 });
+            return if (c.o.budget != null and over > 0) 1 else 0;
         }
 
         fn badPng(c: *C) Error!u8 {

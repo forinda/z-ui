@@ -227,6 +227,7 @@ const keys = @import("../platform/key.zig");
 const Store = @import("store.zig").Store;
 const diagnostic = @import("diagnostic.zig");
 const counts_ = @import("counts.zig");
+const profile_ = @import("profile.zig");
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
 /// Focus groups: one Tab stop, arrows inside (`Frame.beginFocusGroup`).
@@ -494,6 +495,9 @@ diagnostics: diagnostic.Recent = .{},
 /// #1143: build counts per builder node, off until asked
 /// (`Counts.set`, the debug server's `counts`).
 counts: counts_.Counts,
+/// #1144: the profile being taken (`Profile.start`, the debug server's
+/// `profile`): spans for each frame's phases and the builder's nodes.
+profile: profile_.Profile,
 /// #1143: outlines drawn over each frame shown (the debug server's
 /// `overlay`): what it repainted, the widgets it built.
 overlay: Overlay = .{},
@@ -1142,6 +1146,8 @@ pub const Frame = struct {
     layout_ns: u64 = 0,
     /// #1143: where the builder counts its nodes, while counting is on.
     counts: ?*counts_.Counts = null,
+    /// #1144: where the builder puts its nodes' spans, while profiling.
+    profile: ?*profile_.Profile = null,
     /// Set by `redrawIn`: a frame this many milliseconds from now.
     redraw_in: ?u32 = null,
     /// Set by `redrawAt`: a frame at this wall-clock time.
@@ -3685,7 +3691,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa), .methods = .init(gpa), .counts = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa), .methods = .init(gpa), .counts = .init(gpa), .profile = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -4305,7 +4311,6 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []const u8, args: []const []const u8) error{OutOfMemory}!Instance {
     if (ui.app_id.len == 0) { // #944: the debug socket's name
         ui.gpa.free(ui.app_id_copy);
-        ui.counts.deinit();
         ui.app_id_copy = try ui.gpa.dupe(u8, app_id);
         ui.app_id = ui.app_id_copy;
     }
@@ -4477,6 +4482,8 @@ pub fn deinit(ui: *Ui) void {
     }
     ui.gpa.free(ui.app_id_copy);
     ui.values.deinit();
+    ui.counts.deinit();
+    ui.profile.deinit();
     ui.methods.deinit();
     ui.reads.deinit();
     // A `Resource` or `Persisted` left attached would be polled after it went.
@@ -4817,6 +4824,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             d.diagnostics = &ui.diagnostics;
             d.counts = &ui.counts;
             d.overlay = &ui.overlay;
+            d.profile = &ui.profile;
             d.methods = &ui.methods;
             d.read_only = ui.debug_read_only;
             d.read_only_from = &ui.debug_read_only; // read at each request
@@ -5816,6 +5824,17 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = f.layout_ns, .reasons = loop.why.with(reasonsOf(&f)), .window = @backingInt(ui.building) };
             loop.why = .{};
             ui.frame_times.add(ui.last_frame);
+            if (ui.profile.on) {
+                const p = &ui.profile;
+                const wid = ui.last_frame.window;
+                p.add(.{ .name = "frame", .cat = .frame, .window = wid, .ts_ns = t0.nanoseconds, .dur_ns = ns(t0, t3) });
+                p.add(.{ .name = "build", .cat = .phase, .window = wid, .ts_ns = t0.nanoseconds, .dur_ns = ns(t0, t1) });
+                p.add(.{ .name = "render", .cat = .phase, .window = wid, .ts_ns = t1.nanoseconds, .dur_ns = ns(t1, t2) });
+                p.add(.{ .name = "present", .cat = .phase, .window = wid, .ts_ns = t2.nanoseconds, .dur_ns = ns(t2, t3) });
+                p.add(.{ .name = "glyph cache bytes", .cat = .counter, .window = wid, .ts_ns = t3.nanoseconds, .dur_ns = ui.glyphs.bytes });
+                p.add(.{ .name = "image cache bytes", .cat = .counter, .window = wid, .ts_ns = t3.nanoseconds, .dur_ns = ui.images.bytes });
+                p.add(.{ .name = "text runs", .cat = .counter, .window = wid, .ts_ns = t3.nanoseconds, .dur_ns = ui.runs.count() });
+            }
             if (ui.debug) |d| d.note(.{ .frame = .{
                 .window = @backingInt(ui.building),
                 .build_ns = ui.last_frame.build_ns,
@@ -6528,6 +6547,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .arena = arena,
         .serial = ui.frames_begun,
         .counts = if (ui.counts.on) &ui.counts else null,
+        .profile = if (ui.profile.on) &ui.profile else null,
         .io = ui.running_io,
         .waker = if (ui.running_io != null) &ui.waker else null,
         .width = width,

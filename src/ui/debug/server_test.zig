@@ -1240,6 +1240,63 @@ test "#1143: counts turn on, reset and off; overlay set; bad params refused" {
     for (0..2) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
 }
 
+test "#1143 #1144: read-only refuses counting, the overlay and a profile's start; reading them still answers" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.ui.debug_read_only = true;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"counts\",\"params\":{\"on\":true}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"overlay\",\"params\":{\"widgets\":true}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"profile\",\"params\":{\"action\":\"start\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"counts\",\"params\":{}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"overlay\",\"params\":{}}");
+    try runFields(&s, &app);
+    for (0..3) |_| try testing.expectEqualStrings(Server.read_only_message, (try s.reply(arena)).object.get("error").?.object.get("message").?.string);
+    try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
+    try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("widgets").?.bool);
+    try testing.expect(!s.ui.counts.on and !s.ui.overlay.on() and !s.ui.profile.on);
+}
+
+test "#1144: a profile over a few frames: a Chrome trace of frames and phases, a summary" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"profile\",\"params\":{\"action\":\"start\"}}");
+    try runFields(&s, &app);
+    _ = try s.reply(arena);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    _ = try s.reply(arena);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"profile\",\"params\":{\"action\":\"stop\",\"budget_ms\":1000}}");
+    try runFields(&s, &app);
+    const r = (try s.reply(arena)).object.get("result").?.object;
+    const summary = r.get("summary").?.object;
+    try testing.expect(summary.get("frames").?.integer >= 1);
+    try testing.expectEqual(0, summary.get("over_budget").?.integer);
+    var phases: usize = 0;
+    for (r.get("trace").?.object.get("traceEvents").?.array.items) |e| {
+        if (e.object.get("cat")) |c| phases += @intFromBool(std.mem.eql(u8, c.string, "phase"));
+    }
+    try testing.expect(phases >= 3);
+    for ([_][]const u8{ "{}", "{\"action\":\"go\"}", "{\"action\":\"stop\",\"budget_ms\":0}" }, 10..) |p, i| {
+        var line: [256]u8 = undefined;
+        s.send(try std.fmt.bufPrint(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"profile\",\"params\":{s}}}", .{ i, p }));
+    }
+    try runFields(&s, &app);
+    for (0..3) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
 test "#943: text typed only for a client asking for it, never in a backlog; nothing routed to a password field" {
     var s: Setup = .{};
     try s.init();

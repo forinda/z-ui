@@ -51,7 +51,7 @@ test "tools/list describes every debug method with an input schema" {
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
     const tools = r.object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(22, tools.len);
+    try testing.expectEqual(23, tools.len);
     try testing.expectEqualStrings("audit", tools[8].object.get("name").?.string);
     try testing.expectEqualStrings("windows", tools[9].object.get("name").?.string);
     try testing.expectEqualStrings("logs", tools[10].object.get("name").?.string);
@@ -319,11 +319,11 @@ test "#1027: the app's methods are tools after zui's, named as MCP takes names; 
     var w: WithMethods = .{};
     const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &w)).?;
     const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(24, tools.len); // zui's 22, then the two good ones once
-    try testing.expectEqualStrings("app-document", tools[22].object.get("name").?.string);
-    try testing.expectEqualStrings("The open document.", tools[22].object.get("description").?.string);
-    try testing.expectEqualStrings("app-set_zoom", tools[23].object.get("name").?.string);
-    try testing.expectEqualStrings("integer", tools[23].object.get("inputSchema").?.object.get("properties").?.object.get("zoom").?.object.get("type").?.string);
+    try testing.expectEqual(25, tools.len); // zui's 23, then the two good ones once
+    try testing.expectEqualStrings("app-document", tools[23].object.get("name").?.string);
+    try testing.expectEqualStrings("The open document.", tools[23].object.get("description").?.string);
+    try testing.expectEqualStrings("app-set_zoom", tools[24].object.get("name").?.string);
+    try testing.expectEqualStrings("integer", tools[24].object.get("inputSchema").?.object.get("properties").?.object.get("zoom").?.object.get("type").?.string);
     const c = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"app-document\",\"arguments\":{}}}", &w)).?;
     try testing.expectEqualStrings("app.document", w.fake.method);
     const content = (try std.json.parseFromSliceLeaky(std.json.Value, arena, c, .{})).object.get("result").?.object.get("content").?.array.items;

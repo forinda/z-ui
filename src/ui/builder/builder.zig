@@ -54,7 +54,9 @@ fn timedSolve(f: *Frame, l: *layout.Layout, r: Rect) void {
     const t0: std.Io.Timestamp = .now(io, .awake);
     l.solve(r);
     const t1: std.Io.Timestamp = .now(io, .awake);
-    f.layout_ns +|= @intCast(@max(0, t0.durationTo(t1).toNanoseconds()));
+    const spent: u64 = @intCast(@max(0, t0.durationTo(t1).toNanoseconds()));
+    f.layout_ns +|= spent;
+    if (f.profile) |p| p.add(.{ .name = "layout", .cat = .phase, .window = @backingInt(f.window_id), .ts_ns = t0.nanoseconds, .dur_ns = spent });
 }
 const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
@@ -2573,11 +2575,13 @@ pub fn Ui(comptime App: type) type {
         /// its tooltip.
         fn build(ui: *Self, l: *const layout.Layout, a: *Any) anyerror!void {
             // #1143: counted, with its time (its children's in it), while asked.
-            if (ui.f.counts) |counts| {
+            // #1144: and a span of the profile, while one's taken.
+            if (ui.f.counts != null or ui.f.profile != null) {
                 const t0: ?std.Io.Timestamp = if (ui.f.io) |io| .now(io, .awake) else null;
                 try ui.buildKind(l, a);
                 const spent: u64 = if (t0) |t| @intCast(@max(0, t.durationTo(.now(ui.f.io.?, .awake)).toNanoseconds())) else 0;
-                counts.built(a.path, @tagName(a.kind), a.text, spent);
+                if (ui.f.counts) |counts| counts.built(a.path, @tagName(a.kind), a.text, spent);
+                if (ui.f.profile) |p| if (t0) |t| p.add(.{ .name = @tagName(a.kind), .cat = .node, .window = @backingInt(ui.f.window_id), .ts_ns = t.nanoseconds, .dur_ns = spent });
             } else try ui.buildKind(l, a);
             if (a.kind == .dialog and a.node == .none) return;
             switch (a.kind) {

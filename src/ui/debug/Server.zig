@@ -131,6 +131,7 @@ const Values = @import("Values.zig");
 const Methods = @import("Methods.zig");
 const Counts = @import("../core/counts.zig").Counts;
 const Overlay = @import("../core/Ui.zig").Overlay;
+const Profile = @import("../core/profile.zig").Profile;
 const action = @import("../core/action.zig");
 
 /// What `note` takes (#943).
@@ -201,6 +202,8 @@ diagnostics: ?*const @import("../core/diagnostic.zig").Recent = null,
 /// for `counts` and `overlay`; set by `Ui.run` before each poll.
 counts: ?*Counts = null,
 overlay: ?*Overlay = null,
+/// #1144: the profile (`Ui.profile`), for `profile`; set by `Ui.run`.
+profile: ?*Profile = null,
 /// The overlay changed since `Ui.run` last looked: a frame shows it.
 overlay_changed: bool = false,
 /// The app's own methods (#1027, `Ui.methods`): `run` sets it before
@@ -1417,6 +1420,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     }
     if (std.mem.eql(u8, m, "counts")) return s.countsRequest(client, id, arena, params);
     if (std.mem.eql(u8, m, "overlay")) return s.overlayRequest(client, id, params);
+    if (std.mem.eql(u8, m, "profile")) return s.profileRequest(client, id, arena, params);
     if (std.mem.eql(u8, m, "diagnostics")) {
         try s.replyResult(client, id, DiagnosticList{ .recent = s.diagnostics });
         return false;
@@ -1651,12 +1655,46 @@ fn countsRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allo
     const reset = boolParam(params, "reset");
     if (on == .bad or reset == .bad) return s.invalid(client, id);
     const c = s.counts orelse return s.fail(client, id, -32000, "no counts in this app");
+    // Turning counting on or off, or resetting it, is a write; reading isn't.
+    if (on == .v or reset == .v) {
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+    }
     switch (on) {
         .v => |v| c.set(v),
         else => {},
     }
     if (reset == .v and reset.v) c.reset();
     try s.replyResult(client, id, .{ .on = c.on, .frames = c.frames, .dropped = c.dropped, .nodes = try c.list(arena) });
+    return false;
+}
+
+/// #1144: `profile {action: "start"|"stop", budget_ms?}`: start drops a
+/// last one and starts another; stop answers `{summary, trace}` (the
+/// Chrome trace as an object), `budget_ms` (1 to 10000, default 16.7)
+/// the summary's budget.
+fn profileRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    const what = string(params, "action") orelse return s.invalid(client, id);
+    var budget: f64 = @import("../core/profile.zig").default_budget_ms;
+    if (params.?.get("budget_ms")) |b| budget = switch (b) {
+        .integer => |n| @floatFromInt(n),
+        .float => |x| x,
+        else => return s.invalid(client, id),
+    };
+    if (!(budget >= 1 and budget <= 10_000)) return s.invalid(client, id);
+    const p = s.profile orelse return s.fail(client, id, -32000, "no profile in this app");
+    if (std.mem.eql(u8, what, "start")) {
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+        p.start(0);
+        try s.replyResult(client, id, .{ .on = true });
+        return false;
+    }
+    if (!std.mem.eql(u8, what, "stop")) return s.invalid(client, id);
+    p.stop();
+    var trace: std.Io.Writer.Allocating = .init(arena);
+    p.write(&trace.writer) catch return error.OutOfMemory;
+    try s.replyResult(client, id, .{ .summary = p.summary(budget), .trace = Raw{ .json = trace.written() } });
     return false;
 }
 
@@ -1667,6 +1705,11 @@ fn overlayRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.
     const widgets = boolParam(params, "widgets");
     if (damage == .bad or widgets == .bad) return s.invalid(client, id);
     const o = s.overlay orelse return s.fail(client, id, -32000, "no overlay in this app");
+    // Changing what's drawn over the app is a write; reading isn't.
+    if (damage == .v or widgets == .v) {
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+    }
     if (damage == .v) o.damage = damage.v;
     if (widgets == .v) o.widgets = widgets.v;
     s.overlay_changed = s.overlay_changed or damage == .v or widgets == .v;
