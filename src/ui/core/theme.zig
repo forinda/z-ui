@@ -1075,6 +1075,14 @@ pub const Style = struct {
 
     /// What a state changes (#953): a style's look less its states, so
     /// a state holds no state of its own.
+    /// #1152: `top` laid over `base`, field by field (what `top` sets
+    /// wins; nested fields and state variants merged the same way; a
+    /// list it gives in place of `base`'s): named styles composed left
+    /// to right, `"card activatable"`.
+    pub fn over(base: Style, top: Style) Style {
+        return overlayOf(Style, base, top);
+    }
+
     pub const Variant = struct {
         colors: ColorOverrides = .{},
         background: ?Paint = null,
@@ -1280,6 +1288,55 @@ pub const Warned = struct {
 };
 
 /// `Theme.Colors` with every role optional: a `Style`'s colors.
+fn overlayOf(comptime T: type, base: T, top: T) T {
+    var out = base;
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        const F = @FieldType(T, name);
+        const a = @field(base, name);
+        const b = @field(top, name);
+        @field(out, name) = switch (@typeInfo(F)) {
+            .optional => |o| blk: {
+                const bv = b orelse break :blk a;
+                const av = a orelse break :blk bv;
+                // Nested records merged (a state's variant); values whole.
+                break :blk if (comptime mergeable(o.child)) overlayOf(o.child, av, bv) else bv;
+            },
+            .pointer => if (b.len > 0) b else a,
+            .@"struct" => if (comptime mergeable(F)) overlayOf(F, a, b) else b,
+            else => b,
+        };
+    }
+    return out;
+}
+
+/// Records whose fields are all optionals, lists or such records:
+/// merged field by field; anything else (a color, a paint) replaced whole.
+fn mergeable(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        const F = @FieldType(T, name);
+        switch (@typeInfo(F)) {
+            .optional, .pointer => {},
+            .@"struct" => if (!mergeable(F)) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+test "#1152: a style laid over another: what the top sets wins, variants merged" {
+    const red = Color.hex(0xff0000);
+    const blue = Color.hex(0x0000ff);
+    const card: Style = .{ .radius = 12, .colors = .{ .surface = red }, .states = .{ .hover = .{ .opacity = 0.5 } } };
+    const act: Style = .{ .colors = .{ .text = blue }, .states = .{ .hover = .{ .colors = .{ .surface = blue } } } };
+    const both = card.over(act);
+    try std.testing.expectEqual(@as(?f32, 12), both.radius);
+    try std.testing.expectEqual(red, both.colors.surface.?);
+    try std.testing.expectEqual(blue, both.colors.text.?);
+    try std.testing.expectEqual(@as(?f32, 0.5), both.states.hover.?.opacity);
+    try std.testing.expectEqual(blue, both.states.hover.?.colors.surface.?);
+}
+
 pub const ColorOverrides = struct {
     background: ?Color = null,
     surface: ?Color = null,

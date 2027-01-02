@@ -3185,6 +3185,14 @@ pub const Frame = struct {
         return null;
     }
 
+    /// #1152: the app's default style for widget kind `kind` (its styles
+    /// file's `.kinds`); null for none. The builder lays a node's own
+    /// style over it.
+    pub fn kindStyle(f: *Frame, kind: []const u8) ?Style {
+        const set = f.styles orelse return null;
+        return set.forKind(kind);
+    }
+
     /// Makes `source` (and its `highContrast` in high contrast) the
     /// theme until `pop`.
     // ponytail: made again on every push, every frame (a high-contrast

@@ -84,6 +84,10 @@ pub const Styles = struct {
     /// The styles' names, in the file's order, beside `styles`.
     names: []const []const u8 = &.{},
     styles: []const Style = &.{},
+    /// #1152: a widget kind's default style (`.kinds = .{ .button =
+    /// .{...} }`), by the builder's kind names, beside `kind_styles`.
+    kind_names: []const []const u8 = &.{},
+    kind_styles: []const Style = &.{},
 
     /// Frees the set: its theme, names and styles go with it.
     pub fn deinit(s: *Styles) void {
@@ -94,8 +98,28 @@ pub const Styles = struct {
     /// The style named `name`; null when the file has none of it.
     // ponytail: a scan of at most `max_styles` names; a map if a frame
     // asks for many.
+    /// #1152: names apart by spaces compose, left to right, each laid
+    /// over the ones before (`Style.over`): `"card activatable"`; null
+    /// when any is missing.
     pub fn get(s: *const Styles, name: []const u8) ?Style {
+        var it = std.mem.tokenizeScalar(u8, name, ' ');
+        var out: ?Style = null;
+        while (it.next()) |word| {
+            const st = s.byName(word) orelse return null;
+            out = if (out) |o| o.over(st) else st;
+        }
+        return out;
+    }
+
+    fn byName(s: *const Styles, name: []const u8) ?Style {
         for (s.names, s.styles) |n, st| if (std.mem.eql(u8, n, name)) return st;
+        return null;
+    }
+
+    /// #1152: the default style of widget kind `kind` (the builder's
+    /// names: `button`, `panel`...); null for one the file doesn't give.
+    pub fn forKind(s: *const Styles, kind: []const u8) ?Style {
+        for (s.kind_names, s.kind_styles) |n, st| if (std.mem.eql(u8, n, kind)) return st;
         return null;
     }
 
@@ -160,6 +184,15 @@ pub const Styles = struct {
             try top.fieldPrefix("styles");
             var all = try ser.beginStruct(.{});
             for (s.names, s.styles) |n, st| {
+                try all.fieldPrefix(n);
+                try put(&ser, st);
+            }
+            try all.end();
+        }
+        if (s.kind_names.len > 0) {
+            try top.fieldPrefix("kinds");
+            var all = try ser.beginStruct(.{});
+            for (s.kind_names, s.kind_styles) |n, st| {
                 try all.fieldPrefix(n);
                 try put(&ser, st);
             }
@@ -447,6 +480,31 @@ fn parseOk(s: []const u8) ?Color {
     return if (lch) Color.fromOklch(.{ .l = v[0], .c = v[1], .h = v[2] }, a) else Color.fromOklab(.{ .l = v[0], .a = v[1], .b = v[2] }, a);
 }
 
+test "#1152: tokens named in colors, styles composed by name, a default style per kind; a missing token refused" {
+    var s = try Styles.load(testing.allocator,
+        \\.{ .tokens = .{ .brand = "#3584e4" },
+        \\  .styles = .{ .card = .{ .radius = 12, .shadows = .{.{ .blur = 4, .color = "$brand" }} }, .loud = .{ .control_height = 40 } },
+        \\  .kinds = .{ .button = .{ .radius = 4 } } }
+    , null);
+    defer s.deinit();
+    const both = s.get("card loud").?;
+    try testing.expectEqual(@as(?f32, 12), both.radius);
+    try testing.expectEqual(Color.hex(0x3584e4), both.shadows[0].color);
+    try testing.expectEqual(@as(?f32, 40), both.control_height);
+    try testing.expect(s.get("card nope") == null);
+    try testing.expectEqual(@as(?f32, 4), s.forKind("button").?.radius);
+    try testing.expect(s.forKind("label") == null);
+    // Written and read back: the kinds kept (tokens written as colors).
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try s.write(&out.writer);
+    var again = try Styles.load(testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expectEqual(@as(?f32, 4), again.forKind("button").?.radius);
+    try refused(".{ .styles = .{ .card = .{ .colors = .{ .surface = \"$nope\" } } } }", error.InvalidStyle, "no token");
+    try refused(".{ .tokens = .{ .brand = \"blue\" } }", error.InvalidStyle, "a token is a color");
+}
+
 test "#1150: oklch() and oklab() colors in a styles file" {
     try std.testing.expectEqual(Color.hex(0xffffff), parseColor("oklch(1 0 0)").?);
     const red = parseColor("oklch(62.8% 0.2577 29.23deg)").?;
@@ -580,10 +638,16 @@ const Cx = struct {
     zoir: *Zoir,
     diag: std.zon.parse.Diagnostics = .{ .errors = &.{} },
 
-    const Top = struct { theme: ?Zoir.Node.Index = null, styles: ?Zoir.Node.Index = null };
+    /// #1152: the file's tokens, `"$name"` in any color (names as a
+    /// style's).
+    tokens: []const Token = &.{},
+
+    const Token = struct { name: []const u8, color: Color };
+    const Top = struct { theme: ?Zoir.Node.Index = null, styles: ?Zoir.Node.Index = null, tokens: ?Zoir.Node.Index = null, kinds: ?Zoir.Node.Index = null };
 
     fn read(cx: *Cx, s: *Styles) LoadError!void {
         const top = try cx.parse(Top, .root);
+        if (top.tokens) |n| try cx.readTokens(n);
         if (top.theme) |n| {
             const tin = try cx.parse(ThemeIn, n);
             var part: Partial(Theme) = undefined;
@@ -597,9 +661,43 @@ const Cx = struct {
             try cx.check(Theme, t, n, &at);
             s.theme = t;
         }
+        if (top.kinds) |k| {
+            const got = try cx.named(k);
+            s.kind_names = got.names;
+            s.kind_styles = got.styles;
+        }
         const n = top.styles orelse return;
+        const got = try cx.named(n);
+        s.names = got.names;
+        s.styles = got.styles;
+    }
+
+    /// #1152: `.tokens = .{ .brand = "oklch(...)" }`: colors by name.
+    fn readTokens(cx: *Cx, n: Zoir.Node.Index) LoadError!void {
         const lit = switch (n.get(cx.zoir)) {
             .empty_literal => return,
+            .struct_literal => |l| l,
+            else => return cx.fail(n, error.Malformed, "expected tokens by name: .{{ .brand = \"#3584e4\" }}", .{}),
+        };
+        if (lit.names.len > max_styles) return cx.fail(n, error.TooMany, "more than {d} tokens", .{max_styles});
+        const out = try cx.a.alloc(Token, lit.names.len);
+        for (lit.names, out, 0..) |nm, *t, i| {
+            const node = lit.vals.at(@intCast(i));
+            const text = nm.get(cx.zoir);
+            if (!validName(text)) return cx.fail(node, error.InvalidStyle, "a token's name is 1 to {d} letters, digits and underscores, not starting with a digit", .{max_name});
+            const v = switch (node.get(cx.zoir)) {
+                .string_literal => |x| x,
+                else => "",
+            };
+            t.* = .{ .name = try cx.a.dupe(u8, text), .color = parseColor(v) orelse return cx.fail(node, error.InvalidStyle, "a token is a color: \"#rrggbb\", \"oklch(...)\"", .{}) };
+        }
+        cx.tokens = out;
+    }
+
+    /// Styles by name, as `.styles` and `.kinds` hold them.
+    fn named(cx: *Cx, n: Zoir.Node.Index) LoadError!struct { names: []const []const u8, styles: []const Style } {
+        const lit = switch (n.get(cx.zoir)) {
+            .empty_literal => return .{ .names = &.{}, .styles = &.{} },
             .struct_literal => |l| l,
             else => return cx.fail(n, error.Malformed, "expected styles by name: .{{ .card = .{{ ... }} }}", .{}),
         };
@@ -616,8 +714,7 @@ const Cx = struct {
             _ = at.push(text);
             try cx.check(Style, st.*, node, &at);
         }
-        s.names = names;
-        s.styles = styles;
+        return .{ .names = names, .styles = styles };
     }
 
     /// `base` with what `v` gives laid over it, field by field, nested
@@ -684,7 +781,11 @@ const Cx = struct {
                 .string_literal => |t| t,
                 else => "",
             };
-            return parseColor(text) orelse cx.fail(v, error.InvalidStyle, "expected a color: \"#rgb\", \"#rrggbb\" or \"#rrggbbaa\"", .{});
+            if (text.len > 1 and text[0] == '$') {
+                for (cx.tokens) |t| if (std.mem.eql(u8, t.name, text[1..])) return t.color;
+                return cx.fail(v, error.InvalidStyle, "no token of that name: {s}", .{text});
+            }
+            return parseColor(text) orelse cx.fail(v, error.InvalidStyle, "expected a color: \"#rgb\", \"#rrggbb\", \"#rrggbbaa\", \"oklch(...)\" or a token, \"$name\"", .{});
         }
         if (comptime !hasColor(T)) return v;
         switch (@typeInfo(T)) {

@@ -726,6 +726,10 @@ pub fn Ui(comptime App: type) type {
                     const a = ui.f.arena.create(Any) catch return ui.dead(k);
                     const p = ui.f.arena.create(Props(k)) catch return ui.dead(k);
                     p.* = .{};
+                    // #1152: the kind's default style, the node's own over it.
+                    if (comptime @hasField(Props(k), "style")) if (ui.f.kindStyle(@tagName(k))) |ks| {
+                        p.style = ks;
+                    };
                     a.* = .{ .kind = k, .props = p };
                     return .{ .ui = ui, .any = a };
                 }
@@ -735,7 +739,8 @@ pub fn Ui(comptime App: type) type {
                     @field(propsOf(n.any), @tagName(p)) = n.ui.kept(v);
                     // A style by name: the app's (`Frame.style`), else none.
                     if (comptime std.mem.eql(u8, @tagName(p), "style_name")) if (v.len > 0) {
-                        propsOf(n.any).style = n.ui.f.style(v) orelse .{};
+                        const base: @import("../core/theme.zig").Style = n.ui.f.kindStyle(@tagName(k)) orelse .{};
+                        propsOf(n.any).style = if (n.ui.f.style(v)) |st| base.over(st) else base;
                     };
                     return n;
                 }
