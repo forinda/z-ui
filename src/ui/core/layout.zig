@@ -332,6 +332,10 @@ pub const Layout = struct {
 
     const Data = struct {
         style: Style,
+        /// #1153: the direction and wrapping asked for; `style`'s are
+        /// the ones in effect this solve (a row folded into a column).
+        declared_dir: Dir = .row,
+        declared_wrap: bool = false,
         parent: Node,
         first_child: Node = .none,
         last_child: Node = .none,
@@ -399,7 +403,7 @@ pub const Layout = struct {
         if (style.grid) |g| for (&tracks, [2][]const Track{ g.columns, g.rows }) |*t, given| {
             t.* = try tracksFrom(l.arena, given);
         };
-        try l.nodes.append(l.arena, .{ .style = style, .parent = parent, .tracks = tracks });
+        try l.nodes.append(l.arena, .{ .style = style, .declared_dir = style.dir, .declared_wrap = style.wrap, .parent = parent, .tracks = tracks });
         if (parent != .none) {
             const p = l.get(parent);
             if (style.overlay != null) {
@@ -418,6 +422,12 @@ pub const Layout = struct {
     /// a root that grows fills `bounds`, a percent root takes its part.
     pub fn solve(l: *Layout, bounds: Rect) void {
         const room = [2]f32{ bounds.w, bounds.h };
+        // Each solve from what was asked: an earlier narrow one's fold
+        // undone.
+        for (l.nodes.items) |*d| {
+            d.style.dir = d.declared_dir;
+            d.style.wrap = d.declared_wrap;
+        }
         for (0..2) |a| {
             if (a == 1) l.measure();
             l.fit(a);
@@ -492,7 +502,9 @@ pub const Layout = struct {
             } else if (mainAxis(d.style) == a) {
                 // On one line; wrapped, as narrow as its widest child.
                 content = l.used(d, a);
-                least = if (wraps(d)) l.widest(d, a) else content - l.sum(d, a, .size) + l.sum(d, a, .least);
+                // A row that may fold into a column needs only its widest.
+                const folds = a == 0 and d.style.dir == .row and d.style.switch_below != null;
+                least = if (wraps(d) or folds) l.widest(d, a) else content - l.sum(d, a, .size) + l.sum(d, a, .least);
             } else {
                 // The lines (one unless wrapped) stacked, a gap apart.
                 var first = d.first_child;
@@ -526,6 +538,7 @@ pub const Layout = struct {
             while (o != .none) : (o = l.get(o).next_sibling) {
                 const od = l.get(o);
                 const s = sizeOf(od.style, a);
+                if (a == 1 and aspectOf(od.style) != null) continue; // its width's
                 if (s.kind == .grow) od.size[a] = @max(od.least[a], clamp(@max(0, inner), s));
                 if (s.kind == .percent) od.size[a] = @max(od.least[a], clamp(fraction(s) * @max(0, inner), s));
             }
@@ -547,7 +560,8 @@ pub const Layout = struct {
                 c = d.first_child;
                 while (c != .none) : (c = l.get(c).next_sibling) {
                     const cd = l.get(c);
-                    cd.size[a] = @max(0, each - margSum(cd.style, a));
+                    // Within its own min and max.
+                    cd.size[a] = clamp(@max(0, each - margSum(cd.style, a)), sizeOf(cd.style, a));
                 }
                 continue;
             }
@@ -596,8 +610,9 @@ pub const Layout = struct {
         var c = d.first_child;
         while (c != .none) : (c = l.get(c).next_sibling) {
             const cd = l.get(c);
-            cd.line_start = c == d.first_child or line + d.style.gap + cd.size[a] > inner + epsilon;
-            line = if (cd.line_start) cd.size[a] else line + d.style.gap + cd.size[a];
+            const outer = cd.size[a] + margSum(cd.style, a);
+            cd.line_start = c == d.first_child or line + d.style.gap + outer > inner + epsilon;
+            line = if (cd.line_start) outer else line + d.style.gap + outer;
         }
     }
 
@@ -837,7 +852,9 @@ pub const Layout = struct {
             const area = last.start + last.base - tracks[span.first].start;
             const s = sizeOf(cd.style, a);
             const stretch = alignOf(cd.style.cell, a) == .stretch;
-            if (s.kind == .percent) {
+            if (a == 1 and aspectOf(cd.style) != null) {
+                // Its height is its width's.
+            } else if (s.kind == .percent) {
                 cd.size[a] = @max(cd.least[a], clamp(fraction(s) * area, s));
             } else if (s.kind == .grow or (stretch and s.kind == .fit)) {
                 cd.size[a] = @max(cd.least[a], clamp(area, s));
@@ -2106,6 +2123,47 @@ test "#1153: an overlay sits over its parent, out of its flow; margins, negative
         r.solve(screen);
         try expectRect(&r, x, 0, 0, 100, 40);
         if (w == 600) try expectRect(&r, y, 100, 0, 100, 40) else try expectRect(&r, y, 0, 40, 100, 40);
+    }
+
+    // One layout solved narrow then wide: the row comes back.
+    {
+        var r: Layout = .init(arena.allocator());
+        const row = try r.node(.none, .{ .width = .grow, .switch_below = 400 });
+        const x = try r.node(row, .{ .width = .fixed(100), .height = .fixed(40) });
+        const y = try r.node(row, .{ .width = .fixed(100), .height = .fixed(40) });
+        r.solve(.{ .x = 0, .y = 0, .w = 300, .h = 600 });
+        try expectRect(&r, y, 0, 40, 100, 40);
+        r.solve(.{ .x = 0, .y = 0, .w = 600, .h = 600 });
+        try expectRect(&r, x, 0, 0, 100, 40);
+        try expectRect(&r, y, 100, 0, 100, 40);
+    }
+    // A growing row that folds needs only its widest child's minimum:
+    // stacked, it fits a window narrower than both side by side.
+    {
+        var r: Layout = .init(arena.allocator());
+        const row = try r.node(.none, .{ .width = .grow, .switch_below = 600 });
+        const x = try r.node(row, .{ .width = .{ .kind = .grow, .min = 250 }, .height = .fixed(40) });
+        _ = try r.node(row, .{ .width = .{ .kind = .grow, .min = 250 }, .height = .fixed(40) });
+        r.solve(.{ .x = 0, .y = 0, .w = 300, .h = 600 });
+        try expectRect(&r, row, 0, 0, 300, 80);
+        try expectRect(&r, x, 0, 0, 300, 40);
+    }
+    // Equal shares held to a child's own max.
+    {
+        var r: Layout = .init(arena.allocator());
+        const row = try r.node(.none, .{ .width = .fixed(300), .height = .fixed(30), .equal = true });
+        const x = try r.node(row, .{ .width = .{ .kind = .grow, .max = 50 }, .height = .grow });
+        r.solve(screen);
+        try expectRect(&r, x, 0, 0, 50, 30);
+    }
+    // A wrapping row breaks its lines by its children's margins too.
+    {
+        var r: Layout = .init(arena.allocator());
+        const row = try r.node(.none, .{ .width = .fixed(100), .wrap = true });
+        _ = try r.node(row, .{ .width = .fixed(40), .height = .fixed(10), .margin = .{ .right = 20 } });
+        const y = try r.node(row, .{ .width = .fixed(40), .height = .fixed(10), .margin = .{ .right = 20 } });
+        r.solve(screen);
+        try expectRect(&r, y, 0, 10, 40, 10);
     }
 
     // Hostile values: a ratio of NaN or 0 none, margins past bounds held.

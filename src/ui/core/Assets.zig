@@ -152,6 +152,8 @@ const Remote = struct {
     fetch: ?u32 = null,
     /// Waiting for a free fetch (`max_fetches`).
     queued: bool = false,
+    /// The request in flight carried validators (a 304 may answer it).
+    conditional: bool = false,
     /// The kept copy looked at for the media it shows (hit or miss).
     looked: bool = false,
     /// The kept copy's validators (owned) and when it stops being fresh.
@@ -604,6 +606,7 @@ fn requestFetch(a: *Assets, e: *Entry) void {
         return;
     };
     r.fetch = id;
+    r.conditional = n > 0;
     a.fetching += 1;
 }
 
@@ -641,9 +644,10 @@ fn answered(a: *Assets, e: *Entry, result: Net.Error!Net.Response) bool {
         } };
         return true;
     };
-    if (resp.status == 304) {
+    if (resp.status == 304 and r.conditional) {
         if (e.media != null) return false; // the kept copy is current
-        // Evicted meanwhile: asked again, with no validators now.
+        // Evicted meanwhile: asked again once, with no validators now; a
+        // 304 to that is the server's error (below).
         r.queued = true;
         return false;
     }
@@ -1671,6 +1675,10 @@ test "#1130: with a cache folder a URL is kept; the next launch shows the kept c
     const url = try std.fmt.bufPrint(&url_buf, "{s}", .{h.url("/a.png")});
     try h.ui.assets.addUrl("pic", url, .{});
     _ = h.get("pic");
+    // The cache looked in first (a miss), off the frame thread: landed,
+    // it asks the server.
+    h.ui.assets.settle();
+    _ = h.ui.assets.poll();
     _ = try h.serve("HTTP/1.1 200 OK\r\nETag: \"v1\"\r\n", png_bytes, &got);
     try testing.expect(try h.settle("pic") == .ready);
     h.ui.assets.settle(); // its copy written by the job that decoded it
@@ -1697,5 +1705,5 @@ test "#1130: with a cache folder a URL is kept; the next launch shows the kept c
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     } else return error.TestTimedOut;
     try testing.expect(h.get("pic") == .ready);
-    try testing.expectEqual(2, h.ui.assets.loads); // the kept copy, nothing after
+    try testing.expectEqual(1, h.ui.assets.loads); // this launch: the kept copy, nothing after
 }

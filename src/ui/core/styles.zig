@@ -214,6 +214,7 @@ pub const Styles = struct {
         var buf: [Theme.max_findings]Theme.Finding = undefined;
         var base_buf: [Theme.max_findings]Theme.Finding = undefined;
         var look_buf: [64]Theme.StyleFinding = undefined;
+        var name_buf: [max_name + 8]u8 = undefined;
         if (s.theme) |*t| for (t.audit(&buf)) |x| {
             try w.print("theme: {f}\n", .{t.describe(x)});
             n += 1;
@@ -221,7 +222,11 @@ pub const Styles = struct {
         const presets = [_]Theme{ .dark, .light };
         const one = [_]Theme{s.theme orelse .dark};
         const bases: []const Theme = if (s.theme != null) &one else &presets;
-        for (s.names, s.styles) |name, st| {
+        // Named styles, then the kinds' defaults (`kind button`).
+        for (0..s.names.len + s.kind_names.len) |i| {
+            const kind = i >= s.names.len;
+            const name = if (kind) std.fmt.bufPrint(&name_buf, "kind {s}", .{s.kind_names[i - s.names.len]}) catch unreachable else s.names[i];
+            const st = if (kind) s.kind_styles[i - s.names.len] else s.styles[i];
             for (bases) |*base| {
                 for (base.auditStyle(st, .{}, &look_buf)) |x| {
                     if (s.theme == null)

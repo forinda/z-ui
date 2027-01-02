@@ -593,14 +593,15 @@ pub const Theme = struct {
         const beneaths: []const Color = if (s.backdrop != null) &.{ .hex(0x000000), .hex(0xffffff) } else &.{a.beneath};
         for (beneaths) |under| {
             a.beneath = under;
-            // Every state but disabled, alone and together: bits 0..15
-            // over checked, focused, hover, pressed.
-            for (0..16) |bits| {
-                const st: Style.State = .{ .checked = bits & 1 != 0, .focused = bits & 2 != 0, .hover = bits & 4 != 0, .pressed = bits & 8 != 0 };
+            // Every state but disabled, alone and together: bits 0..63
+            // over checked, group hover, group focus, focused, hover,
+            // pressed.
+            for (0..64) |bits| {
+                const st: Style.State = .{ .checked = bits & 1 != 0, .group_hover = bits & 2 != 0, .group_focus = bits & 4 != 0, .focused = bits & 8 != 0, .hover = bits & 16 != 0, .pressed = bits & 32 != 0 };
                 // The last state set that has a variant: a look of its
                 // own, else one already read.
                 var last: ?StateName = null;
-                inline for (.{ "checked", "focused", "hover", "pressed" }) |name| if (@field(st, name) and @field(s.states, name) != null) {
+                inline for (.{ "checked", "group_hover", "group_focus", "focused", "hover", "pressed" }) |name| if (@field(st, name) and @field(s.states, name) != null) {
                     last = @field(StateName, name);
                 };
                 if (bits != 0 and last == null) continue;
@@ -614,7 +615,7 @@ pub const Theme = struct {
                 // background gave way: the widget's own selection shows,
                 // which isn't the style's to read.
                 var gave_way = false;
-                if (st.checked and r.background_from != .checked) inline for (.{ "focused", "hover", "pressed" }) |name| {
+                if (st.checked and r.background_from != .checked) inline for (.{ "group_hover", "group_focus", "focused", "hover", "pressed" }) |name| {
                     if (@field(st, name)) if (@field(s.states, name)) |v| if (v.background != null) {
                         gave_way = true;
                     };
@@ -623,6 +624,8 @@ pub const Theme = struct {
                 // A chosen fill in the accent's place is the mark: told
                 // apart from the paint it replaces.
                 if (own_mark) a.paintOnPaint(r.style.background.?, s.background);
+                // Layers drawn over the background: text read on each.
+                for (r.style.layers) |layer| a.look(&th, use, .{ .background = layer, .border = null, .outline = null }, false);
             }
         }
         return buf[0..a.n];
@@ -961,7 +964,7 @@ pub const Theme = struct {
                 @field(out.colors, name) = c;
             };
         if (s.radius) |r| scaleTo(&out.radii, "md", r, &.{ "sm", "md", "lg" });
-        if (s.text_size) |z| scaleTo(&out.text_sizes, "body", z, &.{ "caption", "body", "code", "heading", "title" });
+        if (s.text_size) |z| scaleTo(&out.text_sizes, "body", z, &.{ "overline", "caption", "body", "code", "subtitle", "heading", "title", "headline", "display" });
         if (s.control_height) |h| out.control_height = @max(0, h);
         if (s.line_height) |l| out.line_height = l;
         return out;
@@ -1267,7 +1270,7 @@ pub const Style = struct {
     /// `std.meta.eql` compares slices by their address.
     pub fn isEmpty(s: Style) bool {
         if (s.hasTokens() or s.shadows.len > 0) return false;
-        if (s.layers.len > 0) return false;
+        if (s.layers.len > 0 or s.padding != null) return false;
         if (s.background != null or s.border != null or s.outline != null or s.transform != null or s.transition != null or s.backdrop != null or s.opacity != null) return false;
         inline for (@typeInfo(States).@"struct".field_names) |name|
             if (@field(s.states, name) != null) return false;
@@ -2005,7 +2008,7 @@ test "a style's radius and text size set the medium token and scale the rest wit
     try testing.expectEqual(0, (Style{ .padding = -5 }).paddingOr(8));
     try testing.expectEqual(8, (Style{ .padding = std.math.nan(f32) }).paddingOr(8));
     try testing.expectEqual(8, (Style{}).paddingOr(8));
-    try testing.expectEqual(Theme.TextSizes{ .caption = 18, .body = 21, .code = 21, .heading = 22.5, .title = 30 }, t.text_sizes);
+    try testing.expectEqual(Theme.TextSizes{ .overline = 16.5, .caption = 18, .body = 21, .code = 21, .subtitle = 25.5, .heading = 22.5, .title = 30, .headline = 42, .display = 54 }, t.text_sizes);
     // A theme whose medium token is 0 takes the value for every step;
     // a negative one is 0.
     var flat = Theme.dark;
