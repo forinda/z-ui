@@ -657,24 +657,26 @@ const Doc = struct {
         const degenerate = switch (p.paint) {
             .linear => |l| !((l.to.x - l.from.x) * (l.to.x - l.from.x) + (l.to.y - l.from.y) * (l.to.y - l.from.y) > 0) or l.gradient.transform.inverse() == null,
             .radial => |r| !(r.radius > 0) or r.gradient.transform.inverse() == null,
-            .solid => false,
+            .solid, .conic => false,
         };
         if (degenerate) {
             var q = p;
             q.paint = .{ .solid = path.lastStop(switch (p.paint) {
                 .linear => |l| l.gradient,
                 .radial => |r| r.gradient,
-                .solid => unreachable,
+                .solid, .conic => unreachable,
             }) };
             return d.pathCmd(cmds, i, q);
         }
         switch (p.paint) {
             .solid => |c| if (p.stroke != null) try d.stroke(c) else try d.fill(c),
+            // #1156: PDF has no conic shading: drawn as an image.
+            .conic => return d.raster(cmds[i .. i + 1], pathBounds(p)),
             .linear, .radial => {
                 const g = switch (p.paint) {
                     .linear => |l| l.gradient,
                     .radial => |r| r.gradient,
-                    .solid => unreachable,
+                    .solid, .conic => unreachable,
                 };
                 if (g.stops.len == 0) return;
                 const a = g.stops[0].color.a;
@@ -730,7 +732,7 @@ const Doc = struct {
                 try sh.print(d.a, "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{f} {f} 0 {f} {f} {f}]", .{ num(f.x), num(f.y), num(r.center.x), num(r.center.y), num(@max(0, r.radius)) });
                 break :r r.gradient;
             },
-            .solid => unreachable,
+            .solid, .conic => unreachable,
         };
         try sh.appendSlice(d.a, " /Extend [true true] /Function ");
         // Stops ordered, from 0 to 1.

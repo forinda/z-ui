@@ -1767,7 +1767,7 @@ pub const Frame = struct {
     fn ownSmall(f: *Frame, p: *vpath.Path) error{OutOfMemory}!void {
         switch (p.paint) {
             .solid => {},
-            inline .linear, .radial => |*g| if (g.gradient.stops.len <= max_copied) {
+            inline .linear, .radial, .conic => |*g| if (g.gradient.stops.len <= max_copied) {
                 g.gradient.stops = try f.arena.dupe(vpath.Stop, g.gradient.stops);
             },
         }
@@ -3407,6 +3407,12 @@ pub const Frame = struct {
     pub fn endGroup(f: *Frame) void {
         _ = f.groups.pop();
         f.endWithin();
+    }
+
+    /// #1156: one device pixel in logical px (a hairline: a border or
+    /// divider as thin as the screen draws, `1 / scale`).
+    pub fn hairline(f: *const Frame) f32 {
+        return if (f.scale > 0) 1 / f.scale else 1;
     }
 
     /// #1154: the innermost group's state; none outside any.

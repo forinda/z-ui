@@ -171,6 +171,8 @@ pub fn focusEdgeWith(f: *Ui.Frame, rect: Rect, radius: f32, outline: ?Style.Outl
 /// app's paint never lowers the contrast the theme holds to.
 pub const Look = struct {
     background: ?Style.Paint = null,
+    /// #1156: paints over `background`, first lowest.
+    layers: []const Style.Paint = &.{},
     border: ?Style.Border = null,
     /// At most `Style.max_shadows`.
     shadows: []const Style.Shadow = &.{},
@@ -201,7 +203,7 @@ pub const Look = struct {
     /// contrast only its outline's width and offset.
     pub fn of(f: *const Ui.Frame, s: Style) Look {
         if (f.high_contrast) return .{ .outline = if (s.outline) |o| .{ .width = o.width, .offset = o.offset } else null };
-        return .{ .background = s.background, .border = s.border, .shadows = s.shadows[0..@min(s.shadows.len, Style.max_shadows)], .outline = s.outline };
+        return .{ .background = s.background, .layers = s.layers[0..@min(s.layers.len, Style.max_layers)], .border = s.border, .shadows = s.shadows[0..@min(s.shadows.len, Style.max_shadows)], .outline = s.outline };
     }
 
     /// This look without its background: a widget's own fill shown (a
@@ -209,6 +211,7 @@ pub const Look = struct {
     pub fn bare(l: Look) Look {
         var out = l;
         out.background = null;
+        out.layers = &.{};
         return out;
     }
 
@@ -466,7 +469,7 @@ const Snap = struct {
 const color_names = @typeInfo(@import("../core/theme.zig").ColorOverrides).@"struct".field_names;
 
 const PaintSnap = struct {
-    kind: enum { none, solid, linear, radial } = .none,
+    kind: enum { none, solid, linear, radial, conic } = .none,
     color: Color = .hexa(0),
     /// A linear one's angle, a radial one's radius.
     size: f32 = 0,
@@ -505,6 +508,12 @@ fn paintSnap(p: ?Style.Paint) PaintSnap {
         .radial => |g| blk: {
             out.kind = .radial;
             out.size = fin(g.radius, 1);
+            out.center = .{ .x = fin(g.center.x, 0.5), .y = fin(g.center.y, 0.5) };
+            break :blk g.stops;
+        },
+        .conic => |g| blk: {
+            out.kind = .conic;
+            out.size = fin(g.angle, 0);
             out.center = .{ .x = fin(g.center.x, 0.5), .y = fin(g.center.y, 0.5) };
             break :blk g.stops;
         },
@@ -614,6 +623,7 @@ fn paintOf(f: *Ui.Frame, p: PaintSnap) error{OutOfMemory}!?Style.Paint {
         .solid => .{ .solid = p.color },
         .linear => .{ .linear = .{ .angle = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]) } },
         .radial => .{ .radial = .{ .center = p.center, .radius = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]) } },
+        .conic => .{ .conic = .{ .center = p.center, .angle = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]) } },
     };
 }
 
@@ -796,6 +806,14 @@ pub fn paintBox(f: *Ui.Frame, rect: Rect, radii: Radii, look: Look, fill: ?Color
             try f.draw(.{ .path = .{ .segments = path.roundedRect(buf, rect, radii), .paint = try paintAt(f, p, rect) } });
         },
     } else if (fill) |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } });
+    // #1156: the layers over it, first lowest.
+    for (look.layers[0..@min(look.layers.len, Style.max_layers)]) |p| switch (p) {
+        .solid => |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } }),
+        inline else => |g| if (g.stops.len > 0) {
+            const buf = try f.arena.create([18]path.Segment);
+            try f.draw(.{ .path = .{ .segments = path.roundedRect(buf, rect, radii), .paint = try paintAt(f, p, rect) } });
+        },
+    };
     if (background != null) if (look.overlay) |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } });
     k = look.shadows.len;
     while (k > 0) {
@@ -905,6 +923,7 @@ fn paintAt(f: *Ui.Frame, p: Style.Paint, rect: Rect) error{OutOfMemory}!path.Pai
         .solid => |c| return .{ .solid = c },
         .linear => |g| g.stops,
         .radial => |g| g.stops,
+        .conic => |g| g.stops,
     };
     const stops = try f.arena.dupe(path.Stop, given[0..@min(given.len, Style.max_stops)]);
     for (stops) |*st| st.offset = if (st.offset >= 0) @min(st.offset, 1) else 0;
@@ -925,6 +944,13 @@ fn paintAt(f: *Ui.Frame, p: Style.Paint, rect: Rect) error{OutOfMemory}!path.Pai
             const fy = if (std.math.isFinite(g.center.y)) std.math.clamp(g.center.y, -16, 16) else 0.5;
             const r = if (std.math.isFinite(g.radius)) std.math.clamp(g.radius, 0, 16) else 1;
             break :blk .{ .radial = .{ .center = .{ .x = rect.x + rect.w * fx, .y = rect.y + rect.h * fy }, .radius = r * @sqrt(rect.w * rect.w + rect.h * rect.h) / 2, .gradient = .{ .stops = stops, .space = g.space } } };
+        },
+        .conic => |g| blk: {
+            const fx = if (std.math.isFinite(g.center.x)) std.math.clamp(g.center.x, -16, 16) else 0.5;
+            const fy = if (std.math.isFinite(g.center.y)) std.math.clamp(g.center.y, -16, 16) else 0.5;
+            const deg = if (std.math.isFinite(g.angle)) @mod(g.angle, 360) else 0;
+            // CSS's 0 is up: −90° from +x.
+            break :blk .{ .conic = .{ .center = .{ .x = rect.x + rect.w * fx, .y = rect.y + rect.h * fy }, .angle = std.math.degreesToRadians(deg - 90), .gradient = .{ .stops = stops, .space = g.space } } };
         },
     };
 }
@@ -1488,6 +1514,28 @@ test "#952: a linear background is a path of the rounded box, its line along the
     const r = T.t_ui.first(&f, .path).?.paint.radial;
     try tst.expectEqual(path.Point{ .x = 10, .y = 30 }, r.center);
     try tst.expectApproxEqAbs(@sqrt(@as(f32, 100 * 100 + 20 * 20)) / 4, r.radius, 1e-3);
+}
+
+test "#1156: layers over the background, first lowest; a conic one round the box from the top; helpers" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const layers = [_]Style.Paint{ .{ .conic = .{ .stops = &T.stops } }, .{ .solid = .hexa(0xffffff20) } };
+    const f = try T.painted(&t, .{ .background = .{ .solid = .hex(0x102030) }, .layers = &layers }, .hex(0x222222));
+    const cmds = f.list.commands.items;
+    try tst.expectEqual(3, cmds.len);
+    try tst.expectEqual(Color.hex(0x102030), cmds[0].rect.color);
+    const c = cmds[1].path.paint.conic;
+    try tst.expectApproxEqAbs(@as(f32, -std.math.pi / 2.0), c.angle, 1e-5);
+    try tst.expectApproxEqAbs(T.box.x + T.box.w / 2, c.center.x, 1e-4);
+    try tst.expectEqual(Color.hexa(0xffffff20), cmds[2].rect.color);
+    try tst.expectEqual(@as(usize, 2), Style.elevation(3).len);
+    try tst.expectEqual(@as(usize, 0), Style.elevation(0).len);
+    try tst.expectEqual(Style.elevation(5).ptr, Style.elevation(200).ptr);
+    try tst.expectEqual(@as(f32, 8), Style.concentric(12, 4));
+    try tst.expectEqual(@as(f32, 0), Style.concentric(2, 4));
+    try tst.expectEqual(@as(f32, 0), Style.concentric(std.math.nan(f32), 4));
 }
 
 test "#952: a translucent paint on a popup or dialog goes over its surface, after its shadows" {

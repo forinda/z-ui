@@ -480,6 +480,22 @@ fn parseOk(s: []const u8) ?Color {
     return if (lch) Color.fromOklch(.{ .l = v[0], .c = v[1], .h = v[2] }, a) else Color.fromOklab(.{ .l = v[0], .a = v[1], .b = v[2] }, a);
 }
 
+test "#1156: a conic background and layers read from a styles file and written back" {
+    var s = try Styles.load(testing.allocator,
+        \\.{ .styles = .{ .ring = .{ .shadows = .{.{ .blur = 2, .color = "#000000" }}, .layers = .{ .{ .conic = .{ .angle = 90, .stops = .{ .{ .offset = 0, .color = "#ff0000" }, .{ .offset = 1, .color = "#0000ff" } } } } } } } }
+    , null);
+    defer s.deinit();
+    const r = s.get("ring").?;
+    try testing.expectEqual(@as(usize, 1), r.layers.len);
+    try testing.expectEqual(@as(f32, 90), r.layers[0].conic.angle);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try s.write(&out.writer);
+    var again = try Styles.load(testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expectEqual(@as(f32, 90), again.get("ring").?.layers[0].conic.angle);
+}
+
 test "#1152: tokens named in colors, styles composed by name, a default style per kind; a missing token refused" {
     var s = try Styles.load(testing.allocator,
         \\.{ .tokens = .{ .brand = "#3584e4" },

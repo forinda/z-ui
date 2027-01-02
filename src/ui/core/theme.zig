@@ -664,6 +664,7 @@ pub const Theme = struct {
             return switch (p) {
                 .solid => &.{},
                 .linear => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
+                .conic => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
                 .radial => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
             };
         }
@@ -1020,6 +1021,9 @@ pub const Style = struct {
 
     /// What fills the widget's box (#952); null the theme's fill.
     background: ?Paint = null,
+    /// #1156: paints over `background`, first lowest (CSS's several
+    /// background layers, listed top first there); at most `max_layers`.
+    layers: []const Paint = &.{},
     /// The box's edge (#952); null the theme's.
     border: ?Border = null,
     /// Shadows under (or, `inset`, inside) the box, first on top as CSS
@@ -1058,11 +1062,40 @@ pub const Style = struct {
         /// Out from `center` (0..1 of the box) to `radius` (a fraction of
         /// half its diagonal): a circle.
         radial: struct { center: Point = .{ .x = 0.5, .y = 0.5 }, radius: f32 = 1, stops: []const path.Stop, space: path.Space = .srgb },
+        /// #1156: round `center` from `angle` degrees, clockwise, as
+        /// CSS's `conic-gradient(from <angle>)`: 0 up.
+        conic: struct { center: Point = .{ .x = 0.5, .y = 0.5 }, angle: f32 = 0, stops: []const path.Stop, space: path.Space = .srgb },
     };
 
     /// A point in fractions of a box: 0,0 its top left, 1,1 its bottom
     /// right.
     pub const Point = struct { x: f32, y: f32 };
+
+    /// #1156: at most this many `layers` drawn.
+    pub const max_layers = 4;
+
+    /// #1156: elevation presets (Material's levels, two shadows each:
+    /// a tight key and a soft ambient one), black; 0 none, past 5 the
+    /// fifth. ponytail: black only; a tinted set when a design asks.
+    pub fn elevation(level: u8) []const Shadow {
+        const Lvl = [2]Shadow;
+        const levels = comptime [5]Lvl{
+            .{ .{ .y = 1, .blur = 2, .color = .hexa(0x0000004d) }, .{ .y = 1, .blur = 3, .spread = 1, .color = .hexa(0x00000026) } },
+            .{ .{ .y = 1, .blur = 2, .color = .hexa(0x0000004d) }, .{ .y = 2, .blur = 6, .spread = 2, .color = .hexa(0x00000026) } },
+            .{ .{ .y = 1, .blur = 3, .color = .hexa(0x0000004d) }, .{ .y = 4, .blur = 8, .spread = 3, .color = .hexa(0x00000026) } },
+            .{ .{ .y = 2, .blur = 3, .color = .hexa(0x0000004d) }, .{ .y = 6, .blur = 10, .spread = 4, .color = .hexa(0x00000026) } },
+            .{ .{ .y = 4, .blur = 4, .color = .hexa(0x0000004d) }, .{ .y = 8, .blur = 12, .spread = 6, .color = .hexa(0x00000026) } },
+        };
+        if (level == 0) return &.{};
+        return &levels[@min(level, 5) - 1];
+    }
+
+    /// #1156: an inner radius concentric with `outer` inset by `inset`
+    /// (a button inside a card): `outer − inset`, never under 0.
+    pub fn concentric(outer: f32, inset: f32) f32 {
+        if (!std.math.isFinite(outer) or !std.math.isFinite(inset)) return 0;
+        return @max(0, outer - inset);
+    }
 
     /// The box's edge: `width` on every side unless `sides` gives each
     /// (top, right, bottom, left), in `paint`.
@@ -1234,6 +1267,7 @@ pub const Style = struct {
     /// `std.meta.eql` compares slices by their address.
     pub fn isEmpty(s: Style) bool {
         if (s.hasTokens() or s.shadows.len > 0) return false;
+        if (s.layers.len > 0) return false;
         if (s.background != null or s.border != null or s.outline != null or s.transform != null or s.transition != null or s.backdrop != null or s.opacity != null) return false;
         inline for (@typeInfo(States).@"struct".field_names) |name|
             if (@field(s.states, name) != null) return false;

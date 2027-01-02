@@ -265,6 +265,7 @@ const Ctx = struct {
             .solid => {},
             .linear => |*g| g.gradient.transform = into,
             .radial => |*g| g.gradient.transform = into,
+            .conic => |*g| g.gradient.transform = into,
         }
         try c.list.add(c.a, .{ .path = .{ .segments = cl.segs, .paint = fill_paint, .transform = cl.t } });
     }

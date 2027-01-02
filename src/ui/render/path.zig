@@ -197,6 +197,10 @@ pub const Paint = union(enum) {
     /// The last stop on the circle around `center`; the first at
     /// `focus` (the center when null; one outside is pulled in).
     radial: struct { center: Point, radius: f32, focus: ?Point = null, gradient: Gradient },
+    /// #1156: stops round `center`, clockwise (y down) from `angle`
+    /// radians past the +x axis, as CSS's `conic-gradient` (whose 0 is
+    /// up: −π/2 here).
+    conic: struct { center: Point, angle: f32 = 0, gradient: Gradient },
 };
 
 /// A path to draw (the draw list's `path` command): `segments` filled
@@ -925,6 +929,10 @@ pub fn hash(p: Path) u64 {
             put(&h, [2]f32{ r.radius, @floatFromInt(@intFromBool(r.focus != null)) });
             break :blk r.gradient;
         },
+        .conic => |c| blk: {
+            put(&h, [3]f32{ c.center.x, c.center.y, c.angle });
+            break :blk c.gradient;
+        },
     };
     if (grad) |g| {
         put(&h, g.stops.len);
@@ -988,6 +996,16 @@ pub fn paintAt(paint: Paint, inverse: Transform, x: f32, y: f32) Color {
             const qq = qx * qx + qy * qy;
             const disc = @max(0, qd * qd - a * qq);
             break :blk stopsAt(r.gradient, (qd - @sqrt(disc)) / a);
+        },
+        .conic => |c| blk: {
+            const g = gradientPoint(c.gradient, q) orelse break :blk lastStop(c.gradient);
+            const dx = g.x - c.center.x;
+            const dy = g.y - c.center.y;
+            if (dx == 0 and dy == 0) break :blk stopsAt(c.gradient, 0);
+            const start = if (std.math.isFinite(c.angle)) c.angle else 0;
+            var turn = (std.math.atan2(dy, dx) - start) / (2 * std.math.pi);
+            turn -= @floor(turn);
+            break :blk stopsAt(c.gradient, turn);
         },
     };
 }
@@ -1262,6 +1280,23 @@ test "linear gradients: the stops at the ends, mixed between, padded, reflected,
     try testing.expectEqual(blue, lin(.reflect, 10));
     try testing.expectEqual(lin(.pad, 8), lin(.reflect, 12));
     try testing.expectEqual(lin(.pad, 2), lin(.repeat, 12));
+}
+
+test "#1156: conic gradients round their center from their angle, clockwise" {
+    const stops = [_]Stop{ .{ .offset = 0, .color = .hex(0x000000) }, .{ .offset = 1, .color = .hex(0xffffff) } };
+    const p: Paint = .{ .conic = .{ .center = .{ .x = 0, .y = 0 }, .gradient = .{ .stops = &stops } } };
+    // Along +x the start; a quarter turn down (y down) a quarter of the way.
+    try std.testing.expectEqual(Color.hex(0x000000), paintAt(p, .identity, 10, 0.0001));
+    const quarter = paintAt(p, .identity, 0, 10);
+    const half = paintAt(p, .identity, -10, 0.0001);
+    try std.testing.expect(quarter.r > 0 and quarter.r < half.r);
+    // From the top, as CSS: up is the start.
+    const css: Paint = .{ .conic = .{ .center = .{ .x = 0, .y = 0 }, .angle = -std.math.pi / 2.0, .gradient = .{ .stops = &stops } } };
+    try std.testing.expectEqual(Color.hex(0x000000), paintAt(css, .identity, 0.0001, -10));
+    // Its center, and an angle that isn't a number, still a color.
+    _ = paintAt(p, .identity, 0, 0);
+    const bad: Paint = .{ .conic = .{ .center = .{ .x = 0, .y = 0 }, .angle = std.math.nan(f32), .gradient = .{ .stops = &stops } } };
+    _ = paintAt(bad, .identity, 3, 4);
 }
 
 test "radial gradients: by distance from the center, or from a focus" {
