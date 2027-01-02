@@ -4082,6 +4082,18 @@ fn syncOutputs(ui: *Ui, window: anytype, f: *const Frame) !void {
     }
 }
 
+/// Whether `k` types something: letters, digits, space, punctuation,
+/// Enter, Tab, Backspace (what a global shortcut without Ctrl, Alt or
+/// Super would steal from every other app).
+fn typesText(k: @import("../platform/key.zig").Key) bool {
+    const n = @tagName(k);
+    if (n.len == 1) return true; // a..z, 0..9
+    return switch (k) {
+        .space, .enter, .tab, .backspace, .delete, .minus, .equal, .comma, .period, .slash, .semicolon, .apostrophe, .grave, .bracket_left, .bracket_right, .backslash => true,
+        else => false,
+    };
+}
+
 /// Sends the desktop the shortcuts frame `f` asked to bind
 /// (`Frame.globalShortcuts`): each action with a shortcut, by name.
 fn syncShortcuts(d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
@@ -4089,7 +4101,15 @@ fn syncShortcuts(d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
     const Shortcut = if (builtin.os.tag == .windows) @import("../platform/win32/services.zig").Shortcut else @import("../platform/portal/GlobalShortcuts.zig").Shortcut;
     var list: std.ArrayList(Shortcut) = .empty;
     for (f.global_ask) |a| if (a.shortcut) |s| {
-        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}), .key = s.key, .mods = s.mods });
+        // #1138: its modifiers as pressed (`primary` resolved); one that
+        // would take a key as typed everywhere (no Ctrl, Alt or Super)
+        // never bound system wide.
+        const mods = s.effective();
+        if (!mods.ctrl and !mods.alt and !mods.super and typesText(s.key)) {
+            log.warn("global shortcut {s} left out: {f} alone would take that key from every app; give it Ctrl, Alt or Super", .{ a.name, s });
+            continue;
+        }
+        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}), .key = s.key, .mods = mods });
     };
     try d.setShortcuts(list.items);
 }
@@ -14570,4 +14590,10 @@ test "#1137: a splash window opens fixed, undecorated, marked a splash; it goes 
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
     try testing.expect(!ui.windows.isOpen(splash));
+}
+
+test "#1138 review: a global shortcut binds its primary modifier; one without Ctrl, Alt or Super on a typing key is left out" {
+    const f1 = (@import("action.zig").Shortcut{ .key = .s, .primary = true }).effective();
+    try testing.expect(f1.ctrl or f1.super);
+    try testing.expect(typesText(.s) and typesText(.space) and !typesText(.f5));
 }

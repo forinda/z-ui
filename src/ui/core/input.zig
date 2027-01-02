@@ -63,6 +63,28 @@ pub const Sense = struct {
     /// topmost there; takes nothing, not even hover, and passes all to
     /// those beneath.
     within: bool = false,
+    /// #1139: claims a press that moves past `drag_threshold` before it's
+    /// let go: a draggable row under a button keeps the drag, the button
+    /// the click. Takes a press where nothing above takes a click.
+    drag: bool = false,
+    /// #1139: claims a press held still `long_press_ms`.
+    long_press: bool = false,
+};
+
+/// #1139: how far a press moves, logical px, before it's a drag.
+pub const drag_threshold = 8;
+/// #1139: how long a press is held still, ms, before it's a long press.
+pub const long_press_ms = 500;
+
+/// #1139: a drag: where the press went down and where the pointer is,
+/// in the frame's pixels.
+pub const Drag = struct {
+    from: Event.Point,
+    to: Event.Point,
+    /// It became one this frame.
+    started: bool = false,
+    /// Let go this frame (the drag's last step).
+    ended: bool = false,
 };
 
 /// An interactive widget's area, in pixels.
@@ -107,6 +129,14 @@ pub const Interaction = struct {
     /// The left button came up over it after going down on it.
     clicked: bool = false,
     focused: bool = false,
+    /// #1139: a drag it won (`Sense.drag`), moving or let go this frame.
+    drag: ?Drag = null,
+    /// #1139: a long press it won this frame (`Sense.long_press`).
+    long_pressed: bool = false,
+    /// #1139: a press it held went to another (a drag or a long press
+    /// claimed it), or the pointer was taken (a popup, a modal, the
+    /// pointer gone): no click follows. Its outcome, as `pointercancel`.
+    cancelled: bool = false,
 };
 
 /// Presses setting the focus kept per frame (`Input.focusPressAfter`).
@@ -174,6 +204,26 @@ pub const Input = struct {
     /// the frames between put them.
     split: bool = false,
 
+    /// #1139: the press going on: who may claim it, and whether one did.
+    gesture: struct {
+        at: Event.Point = .{ .x = 0, .y = 0 },
+        ms: i64 = 0,
+        drag: Id = .none,
+        long: Id = .none,
+        decided: enum { none, drag, long } = .none,
+    } = .{},
+    /// The drag under way (`Sense.drag`), and the pointer's place.
+    dragging: Id = .none,
+    drag_from: Event.Point = .{ .x = 0, .y = 0 },
+    drag_to: Event.Point = .{ .x = 0, .y = 0 },
+    /// This frame's: a drag let go, a long press, a press cancelled.
+    drag_started: Id = .none,
+    drag_ended: Id = .none,
+    long_pressed: Id = .none,
+    cancelled: Id = .none,
+    /// The frame clock (`Ui` sets it before `beginFrame`).
+    now_ms: i64 = 0,
+
     /// Routing with no regions yet.
     pub fn init(gpa: std.mem.Allocator) Input {
         return .{ .gpa = gpa };
@@ -211,12 +261,19 @@ pub const Input = struct {
         in.next_base = std.math.maxInt(usize);
         in.pressed = .none;
         in.clicked = .none;
+        in.drag_started = .none;
+        in.drag_ended = .none;
+        in.long_pressed = .none;
+        in.cancelled = .none;
         in.focus_presses_n = 0;
         in.focus_presses_more = false;
         // A widget that wasn't built can't be held or take keys. Held:
         // the frames before built what the app focused since, which
         // the regions kept don't have.
         if (!held) {
+            // #1139: a press whose widget went, or that a trap now keeps
+            // the focus away from (a modal over it): cancelled.
+            if (in.active != .none and (!in.has(in.active) or !in.inTrap(in.active))) in.cancelPress();
             if (!in.has(in.active)) in.active = .none;
             if (!in.has(in.focused)) in.focused = .none;
             if (in.focused != .none and !in.inTrap(in.focused)) in.focused = .none;
@@ -255,6 +312,10 @@ pub const Input = struct {
                 } else if (b.button == .left) {
                     if (b.pressed) {
                         in.active = in.topmost(at, .click);
+                        // #1139: who may claim it, by moving or holding.
+                        const factor0 = if (pointer_scale != 0) scale / pointer_scale else 1;
+                        in.gesture = .{ .at = .{ .x = b.x * factor0, .y = b.y * factor0 }, .ms = in.now_ms, .drag = in.topmost(at, .drag), .long = in.topmost(at, .long_press) };
+                        if (in.active == .none) in.active = if (in.gesture.drag != .none) in.gesture.drag else in.gesture.long;
                         in.pressed = in.active;
                         target.* = in.active;
                         // The frame's scale (the pointer may be in an
@@ -271,14 +332,44 @@ pub const Input = struct {
                             in.focusPressed(n);
                         }
                     } else {
-                        if (in.active != .none and in.topmost(at, .click) == in.active) in.clicked = in.active;
+                        const claimed = in.gesture.decided != .none;
+                        if (!claimed and in.active != .none and in.topmost(at, .click) == in.active) in.clicked = in.active;
+                        if (in.dragging != .none) {
+                            in.drag_ended = in.dragging;
+                            in.dragging = .none;
+                        }
+                        in.gesture = .{};
                         in.active = .none;
+                    }
+                },
+                // #1139: every motion sample to the widget held, else the
+                // one under it (`Frame.samples`); past the threshold a
+                // press is a drag.
+                .pointer_motion => |m| {
+                    target.* = if (in.active != .none) in.active else in.topmost(at, null);
+                    if (in.active != .none and in.gesture.decided == .none and in.gesture.drag != .none) {
+                        const factor = if (pointer_scale != 0) scale / pointer_scale else 1;
+                        const dx = m.x * factor - in.gesture.at.x;
+                        const dy = m.y * factor - in.gesture.at.y;
+                        const t = drag_threshold * scale;
+                        if (dx * dx + dy * dy > t * t) {
+                            in.gesture.decided = .drag;
+                            if (in.active != in.gesture.drag) in.cancelled = in.active;
+                            in.active = in.gesture.drag;
+                            in.dragging = in.gesture.drag;
+                            in.drag_started = in.gesture.drag;
+                            in.drag_from = in.gesture.at;
+                        }
+                    }
+                    if (in.dragging != .none) {
+                        const factor = if (pointer_scale != 0) scale / pointer_scale else 1;
+                        in.drag_to = .{ .x = m.x * factor, .y = m.y * factor };
                     }
                 },
                 .scroll => target.* = in.topmost(at, .scroll),
                 // The compositor ended the press elsewhere (a grab broke):
                 // no release follows, so let go here.
-                .pointer_leave => in.active = .none,
+                .pointer_leave => if (in.active != .none) in.cancelPress(),
                 // Tab and Shift+Tab move focus; with Ctrl or Alt they are
                 // the app's.
                 .key => |k| {
@@ -293,6 +384,13 @@ pub const Input = struct {
                 .text, .preedit, .paste => target.* = in.focused,
                 else => {},
             }
+        }
+        // #1139: held still long enough, a long press.
+        if (in.active != .none and in.gesture.decided == .none and in.gesture.long != .none and in.now_ms - in.gesture.ms >= long_press_ms) {
+            in.gesture.decided = .long;
+            if (in.active != in.gesture.long) in.cancelled = in.active;
+            in.active = in.gesture.long;
+            in.long_pressed = in.gesture.long;
         }
         const at = in.inRegions(pointer, pointer_scale);
         in.hovered = in.topmost(at, null);
@@ -419,6 +517,22 @@ pub const Input = struct {
         return false;
     }
 
+    /// #1139: the press going on ends with no click: cancelled.
+    fn cancelPress(in: *Input) void {
+        in.cancelled = in.active;
+        if (in.dragging != .none) in.drag_ended = in.dragging;
+        in.dragging = .none;
+        in.gesture = .{};
+        in.active = .none;
+    }
+
+    /// #1139: when a long press may come: the press's time plus
+    /// `long_press_ms`, while one is undecided; null none.
+    pub fn longPressDue(in: *const Input) ?i64 {
+        if (in.active == .none or in.gesture.decided != .none or in.gesture.long == .none) return null;
+        return in.gesture.ms + long_press_ms;
+    }
+
     /// How `id` is being interacted with this frame.
     pub fn interaction(in: *const Input, id: Id) Interaction {
         if (id == .none) return .{};
@@ -431,6 +545,9 @@ pub const Input = struct {
             .active = in.active == id,
             .clicked = in.clicked == id,
             .focused = in.focused == id,
+            .drag = if (in.dragging == id or in.drag_ended == id) .{ .from = in.drag_from, .to = in.drag_to, .started = in.drag_started == id, .ended = in.drag_ended == id } else null,
+            .long_pressed = in.long_pressed == id,
+            .cancelled = in.cancelled == id,
         };
     }
 

@@ -75,7 +75,8 @@ fn walk(f: *Ui.Frame, shortcuts: []const Shortcut, m: Metrics, at: ?At, chord: b
         if (i > 0) x += try word(f, if (chord) ", " else " or ", m, at, x);
         var keys: [5][]const u8 = undefined;
         var n: usize = 0;
-        for ([_]struct { bool, []const u8 }{ .{ sc.mods.ctrl, "Ctrl" }, .{ sc.mods.alt, "Alt" }, .{ sc.mods.shift, "Shift" }, .{ sc.mods.super, "Super" } }) |mod| if (mod[0]) {
+        const mods = sc.effective();
+        for ([_]struct { bool, []const u8 }{ .{ mods.ctrl, "Ctrl" }, .{ mods.alt, "Alt" }, .{ mods.shift, "Shift" }, .{ mods.super, "Super" } }) |mod| if (mod[0]) {
             keys[n] = mod[1];
             n += 1;
         };
@@ -121,10 +122,11 @@ pub fn spokenAs(arena: std.mem.Allocator, shortcuts: []const Shortcut, chord: bo
     const w = &out.writer;
     for (shortcuts, 0..) |sc, i| {
         if (i > 0) try w.writeAll(if (chord) ", " else " or ");
-        if (sc.mods.ctrl) try w.writeAll("Control+");
-        if (sc.mods.alt) try w.writeAll("Alt+");
-        if (sc.mods.shift) try w.writeAll("Shift+");
-        if (sc.mods.super) try w.writeAll("Super+");
+        const mods = sc.effective();
+        if (mods.ctrl) try w.writeAll("Control+");
+        if (mods.alt) try w.writeAll("Alt+");
+        if (mods.shift) try w.writeAll("Shift+");
+        if (mods.super) try w.writeAll("Super+");
         try w.writeAll(action.keyName(sc.key));
     }
     return out.written();
