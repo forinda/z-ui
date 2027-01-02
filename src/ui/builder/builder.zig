@@ -151,6 +151,7 @@ pub const Kind = enum {
     tabs,
     custom,
     component,
+    navigation,
     // #862: simple controls.
     radio_group,
     toggle_button,
@@ -432,6 +433,7 @@ pub fn Props(comptime k: Kind) type {
         .tabs => Merge(&.{ Common, w.TabsOptions }),
         .custom => Common,
         .component => Common,
+        .navigation => Common,
         .radio_group => Merge(&.{ Common, RadioGroup }),
         .toggle_button => Merge(&.{ Common, w.ToggleOptions, Checked, Badged }),
         .toggle_group => Merge(&.{ Common, w.SegmentedOptions }),
@@ -573,6 +575,8 @@ pub fn Ui(comptime App: type) type {
         /// `fill`): left at its fit height, it grows to the panel's (#1017).
         filling: ?*const Any = null,
         top: ?*Any = null,
+        /// A navigation node's page maker, while it's built.
+        top_make: ?*const fn (*const App, *Self, usize) Node = null,
         /// Set by `render`: messages sent, dialogs to build last.
         sent: std.ArrayList(Sent) = .empty,
         dialogs: std.ArrayList(*Any) = .empty,
@@ -1935,6 +1939,51 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// #1135: the navigation view over the app's `zui.Router` field
+        /// `bind`: a header (Back below the root, the top route's title)
+        /// over the page `make_page(app, ui, depth)` makes for the route
+        /// at `depth` (`router.at(depth)`), sliding as routes are pushed
+        /// and popped, the focus given back on a pop. Back, Alt+Left,
+        /// Escape and the mouse's back button pop only a route that lets
+        /// go (`canLeave`); the window closes (`Ui.confirm_close`) only
+        /// when every route does. Pages under the top keep their widget
+        /// state. Growing unless sized.
+        pub fn navigation(ui: *Self, comptime bind: Field, comptime make_page: fn (*const App, *Self, usize) Node) Of(.navigation) {
+            const T = @FieldType(App, @tagName(bind));
+            if (comptime !@hasDecl(T, "Routes_") or !@hasField(T, "nav")) @compileError("builder: a navigation binds a zui.Router field; " ++ @tagName(bind) ++ " is " ++ @typeName(T));
+            const n = Of(.navigation).make(ui);
+            if (n.any.dead) return n;
+            n.any.row_fn = make_page;
+            n.any.comp = .{
+                .ctx = @ptrCast(&@field(ui.app, @tagName(bind))),
+                .build = struct {
+                    fn build(ctx: *anyopaque, u: *Self, r: Rect, path: u64) anyerror!void {
+                        const router: *T = @ptrCast(@alignCast(ctx));
+                        const f = u.f;
+                        router.flush();
+                        router.sync();
+                        if (f.close_requested and router.canLeaveAll()) f.closeWindow();
+                        var v = try w.beginNavigationView(f, @src(), r, &router.nav, .{ .key = path });
+                        const top_depth = router.nav.len -| 1;
+                        // Pages under the top keep their state while covered.
+                        for (0..top_depth) |d| try f.retain(pageScope(path, d));
+                        while (try v.next()) |b| {
+                            const depth = std.fmt.parseInt(usize, b.name["route".len..], 10) catch continue;
+                            if (depth >= router.len) continue; // popped: nothing left to draw it from
+                            const page = u.top_make.?(u.app, u, depth);
+                            if (u.failed) |e| return e;
+                            try f.beginRetained(pageScope(path, depth));
+                            defer f.endRetained();
+                            try u.buildOne(page.any, childPath(path, depth, .navigation, 0), b.rect, true);
+                        }
+                        try v.end();
+                        router.sync();
+                    }
+                }.build,
+            };
+            return n;
+        }
+
         /// `format` with `args` in the frame's arena.
         pub fn fmt(ui: *Self, comptime format: []const u8, args: anytype) []const u8 {
             return std.fmt.allocPrint(ui.f.arena, format, args) catch {
@@ -2074,7 +2123,7 @@ pub fn Ui(comptime App: type) type {
                         // ponytail: a field's fit width is fixed; size it with `width`.
                         .text_field => st.content = try w.fixedContent(f, @round(200 * s), ch),
                         .custom => {},
-                        .component => {
+                        .component, .navigation => {
                             if (p.width.kind == .fit) st.width = .grow;
                             if (p.height.kind == .fit) st.height = .grow;
                         },
@@ -2327,7 +2376,7 @@ pub fn Ui(comptime App: type) type {
             if (builtin.mode == .debug and (r.w < 1 or r.h < 1)) switch (a.kind) {
                 // #1141: a widget its parent left no room: drawn nowhere,
                 // taking no click, with nothing said of why.
-                .row, .column, .grid, .dialog, .separator, .custom, .component => {},
+                .row, .column, .grid, .dialog, .separator, .custom, .component, .navigation => {},
                 .label => if (a.text.len > 0) f.devWarn(a.path, "builder: a label (\"{s}\") is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.text, r.w, r.h }),
                 else => f.devWarn(a.path, "builder: a {t} is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.kind, r.w, r.h }),
             };
@@ -2413,6 +2462,12 @@ pub fn Ui(comptime App: type) type {
                             try ui.build(l, page);
                         },
                         .component => if (a.comp) |c| try c.build(c.ctx, ui, r, a.path),
+                        .navigation => if (a.comp) |c| {
+                            const was = ui.top_make;
+                            ui.top_make = a.row_fn;
+                            defer ui.top_make = was;
+                            try c.build(c.ctx, ui, r, a.path);
+                        },
                         .custom => if (a.custom) |c| {
                             // Its widgets' ids under its own: one draw function, many nodes.
                             try f.pushId(f.id(@src(), a.path));
@@ -5887,4 +5942,70 @@ test "#1134: a tab not shown keeps its widgets' state until shown again" {
     }
     try testing.expect(with_one > 0);
     try testing.expect(t.ui.store.entries.count() >= with_one);
+}
+
+const Nav1135 = struct {
+    const Home = struct {
+        pub fn title(_: *const Home) []const u8 {
+            return "Home";
+        }
+    };
+    const Form = struct {
+        dirty: bool = false,
+        pub fn title(_: *const Form) []const u8 {
+            return "Form";
+        }
+        pub fn canLeave(f: *const Form) bool {
+            return !f.dirty;
+        }
+    };
+    const Route = union(enum) { home: Home, form: Form };
+    router: @import("../core/router.zig").Router(Route, 4) = .init(testing.allocator, .{ .home = .{} }),
+    pub const Msg = enum { open };
+    pub fn update(app: *Nav1135, f: *Frame, msg: Msg) !void {
+        switch (msg) {
+            .open => try app.router.push(f, .{ .form = .{ .dirty = true } }),
+        }
+    }
+    fn page(app: *const Nav1135, ui: *Ui(Nav1135), depth: usize) Ui(Nav1135).Node {
+        const r: *@TypeOf(@constCast(app).router) = @constCast(&app.router);
+        return switch (r.at(depth).*) {
+            .home => ui.button("Open").on(.click, .open).node(),
+            .form => ui.label("Editing").node(),
+        };
+    }
+    fn screen(_: *const Nav1135, ui: *Ui(Nav1135)) void {
+        _ = ui.root().mount(.{ui.navigation(.router, page)});
+    }
+};
+
+test "#1135: a navigation node over a router: a page pushed by a message, Back refused while its route won't leave, then popped" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Nav1135 = .{};
+    defer app.router.deinit();
+    var f = try t.frame(400, 300, 1);
+    try render(&f, &app, Nav1135.screen);
+    const open = center((nodeOf(&f, .button, "Open") orelse return error.NoButton).bounds);
+    try f.end();
+    t_ui.click(&t.ui, open[0], open[1]);
+    f = try t.frame(400, 300, 1);
+    try render(&f, &app, Nav1135.screen);
+    try f.end();
+    try testing.expectEqual(2, app.router.len);
+    // The form is dirty: Back is there but disabled, Alt+Left does nothing.
+    f = try t.frame(400, 300, 1);
+    try render(&f, &app, Nav1135.screen);
+    const back = nodeOf(&f, .button, "Back") orelse return error.NoBack;
+    try testing.expect(back.state.disabled);
+    try f.end();
+    app.router.top().form.dirty = false;
+    t_ui.click(&t.ui, center(back.bounds)[0], center(back.bounds)[1]);
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        try render(&f, &app, Nav1135.screen);
+        try f.end();
+    }
+    try testing.expectEqual(1, app.router.len);
 }

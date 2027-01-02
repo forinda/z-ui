@@ -60,6 +60,14 @@ pub const Entry = struct {
         return e.title_buf[0..e.title_len];
     }
 
+    /// #1135: its title, cut at `max_title` on a character.
+    pub fn setTitle(e: *Entry, heading: []const u8) void {
+        var n = @min(heading.len, max_title);
+        while (n > 0 and n < heading.len and heading[n] & 0xC0 == 0x80) n -= 1;
+        @memcpy(e.title_buf[0..n], heading[0..n]);
+        e.title_len = @intCast(n);
+    }
+
     fn of(page: []const u8, heading: []const u8, from: Id) error{TooLong}!Entry {
         if (page.len > max_name or heading.len > max_title) return error.TooLong;
         var e: Entry = .{ .name_len = @intCast(page.len), .title_len = @intCast(heading.len), .from = from };
@@ -85,6 +93,9 @@ pub const Navigation = struct {
     /// Counts pushes and pops: a change while the view is built asks
     /// for a frame to show it (`NavigationView.end`).
     changes: u32 = 0,
+    /// #1135: the page shown won't be left (a `zui.Router` route's
+    /// `canLeave`): `pop` does nothing, the back button is disabled.
+    locked: bool = false,
 
     /// A stack holding the page `page` titled `heading`. Panics on a
     /// name or title past `max_name`/`max_title` (comptime-known, as a
@@ -109,7 +120,7 @@ pub const Navigation = struct {
 
     /// Pops the page shown, back to the one under it; the root stays.
     pub fn pop(n: *Navigation) void {
-        if (n.len <= 1) return;
+        if (n.len <= 1 or n.locked) return;
         n.len -= 1;
         n.popped = n.entries[n.len];
         n.back = true;
@@ -184,7 +195,7 @@ pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocatio
     if (nav.len > 1) {
         // At the header's start: its right, right to left.
         const bx = if (f.direction == .rtl) head.x + head.w - bar_h else head.x;
-        if (try button.iconButton(f, back_src, .{ .x = bx, .y = head.y, .w = bar_h, .h = head.h }, lucide.chevron_left, "Back", .{ .key = @intFromPtr(nav), .directional = true })) nav.pop();
+        if (try button.iconButton(f, back_src, .{ .x = bx, .y = head.y, .w = bar_h, .h = head.h }, lucide.chevron_left, "Back", .{ .key = @intFromPtr(nav), .directional = true, .disabled = nav.locked })) nav.pop();
     }
     // The mouse's back button over the view.
     for (f.events) |e| switch (e) {

@@ -478,6 +478,9 @@ pub const Settings = @import("core/Settings.zig");
 /// after changes, a file that doesn't read kept aside (#838,
 /// `Persisted.load`, `changed`, `poll`, `save`).
 pub const Persisted = @import("core/Persisted.zig").Persisted;
+/// #1135: an app's typed back stack of screens (`core/router.zig`).
+pub const Router = @import("core/router.zig").Router;
+pub const Routes = @import("core/router.zig").Routes;
 /// Undo and redo of an app's own changes, as commands grouped into
 /// steps; the Edit menu and Ctrl+Z go to a focused text widget first
 /// (#837, `History.do`, `undo`, `redo`, `actions`, `edit`).
@@ -636,6 +639,7 @@ test {
     _ = @import("core/state.zig");
     _ = @import("core/Resource.zig");
     _ = @import("core/asset_cache.zig");
+    _ = @import("core/router.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");
