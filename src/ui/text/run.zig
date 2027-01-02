@@ -290,8 +290,10 @@ pub const Shaping = struct {
     /// `max_features`.
     features: []const [4]u8 = &.{},
 
+    /// At most this many `features` are passed to the shaper.
     pub const max_features = 8;
 
+    /// Whether it changes nothing: no tracking, no features.
     pub fn none(s: Shaping) bool {
         return s.tracking == 0 and s.features.len == 0;
     }
@@ -302,17 +304,38 @@ pub fn shapeWith(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, s
     var r = try shapeInner(gpa, faces, all, size, base, spans, shaping.features[0..@min(shaping.features.len, Shaping.max_features)]);
     const t = if (std.math.isFinite(shaping.tracking)) std.math.clamp(shaping.tracking, -1, 1) * size else 0;
     if (t != 0 and r.glyphs.len > 0) {
-        // In visual order: each glyph moved by the spacing added before it.
+        // In visual order (glyphs stay in byte order: right to left runs
+        // are placed backwards): each glyph moved by the spacing of the
+        // glyphs left of it. A mark (no advance) moves with its base:
+        // counted by the glyphs ending left of its pen, its base not.
         const glyphs: []Glyph = @constCast(r.glyphs);
-        var added: f32 = 0;
-        for (glyphs) |*g| {
-            g.x += added;
-            if (g.advance > 0) {
-                g.advance += t;
-                added += t;
+        errdefer gpa.free(r.glyphs);
+        var starts: std.ArrayList(f32) = .empty;
+        defer starts.deinit(gpa);
+        var ends: std.ArrayList(f32) = .empty;
+        defer ends.deinit(gpa);
+        for (glyphs) |g| if (g.advance > 0) {
+            try starts.append(gpa, g.x);
+            try ends.append(gpa, g.x + g.advance);
+        };
+        std.sort.pdq(f32, starts.items, {}, std.sort.asc(f32));
+        std.sort.pdq(f32, ends.items, {}, std.sort.asc(f32));
+        const below = struct {
+            fn n(xs: []const f32, v: f32) usize {
+                return std.sort.partitionPoint(f32, xs, v, struct {
+                    fn lt(w: f32, x: f32) bool {
+                        return x < w;
+                    }
+                }.lt);
             }
+        }.n;
+        const eps = 1e-3 * size;
+        for (glyphs) |*g| {
+            const left: usize = if (g.advance > 0) below(starts.items, g.x) else below(ends.items, g.x - eps);
+            g.x += t * @as(f32, @floatFromInt(left));
+            if (g.advance > 0) g.advance += t;
         }
-        r.width += added;
+        r.width += t * @as(f32, @floatFromInt(starts.items.len));
     }
     return r;
 }
@@ -2869,6 +2892,12 @@ test "#1151: tracking widens a run by its glyphs and moves its carets; tnum give
     try testing.expectApproxEqAbs(plain.width + 3 * 2, wide.width, 1e-3);
     try testing.expectApproxEqAbs(plain.glyphs[2].x + 2 * 2, wide.glyphs[2].x, 1e-3);
     try testing.expectApproxEqAbs(@import("hit.zig").caretX(&plain, "AVA", 2) + 4, @import("hit.zig").caretX(&wide, "AVA", 2), 1e-3);
+    // A mark stays over its base: moved with it.
+    const acc = try shape(testing.allocator, &faces, "x\u{301}y", 20, null);
+    defer testing.allocator.free(acc.glyphs);
+    const acc_t = try shapeWith(testing.allocator, &faces, "x\u{301}y", 20, null, &.{}, .{ .tracking = 0.1 });
+    defer testing.allocator.free(acc_t.glyphs);
+    try testing.expectApproxEqAbs(acc.glyphs[1].x - acc.glyphs[0].x, acc_t.glyphs[1].x - acc_t.glyphs[0].x, 1e-3);
     // Hostile spacing held to ±1 em.
     const mad = try shapeWith(testing.allocator, &faces, "A", 20, null, &.{}, .{ .tracking = std.math.inf(f32) });
     defer testing.allocator.free(mad.glyphs);

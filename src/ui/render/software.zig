@@ -1462,21 +1462,29 @@ fn frost(gpa: std.mem.Allocator, from: Surface, within: Clip, layer: Clip, px: [
     }
 }
 
-/// #1156: how much smaller a backdrop's steps may be worked out: only
-/// blurs and colour changes (no offsets or composites, which pixels
-/// place), the narrowest blur's σ over 4, 1 to `max_shrink`.
+/// #1156: how much smaller a backdrop's steps may be worked out: a
+/// chain that blurs first, then only blurs and colour changes, each on
+/// the step before (no offsets or composites, which pixels place; no
+/// colour change before the blur, which averaging wouldn't commute
+/// with; none reading the sharp source past the blur), the narrowest
+/// blur's σ over 4, 1 to `max_shrink`.
 fn shrinkFor(steps: []const DrawList.FilterStep) usize {
+    if (steps.len == 0 or steps[0].op != .blur) return 1;
     var least: f32 = std.math.inf(f32);
-    for (steps) |st| switch (st.op) {
-        .blur => |b| {
-            if (!std.math.isFinite(b.x) or !std.math.isFinite(b.y)) return 1;
-            least = @min(least, @min(b.x, b.y));
-        },
-        .saturate, .brightness => {},
-        else => return 1,
-    };
+    for (steps) |st| {
+        if (st.in != .previous) return 1;
+        switch (st.op) {
+            .blur => |b| {
+                if (!std.math.isFinite(b.x) or !std.math.isFinite(b.y)) return 1;
+                least = @min(least, @min(b.x, b.y));
+            },
+            .saturate, .brightness => {},
+            else => return 1,
+        }
+    }
     if (!(least >= 8) or !std.math.isFinite(least)) return 1;
-    return @min(max_shrink, @as(usize, @intFromFloat(least / 4)));
+    // Held before it's made a whole number: a hostile σ of 1e30.
+    return @intFromFloat(@min(@as(f32, max_shrink), @floor(least / 4)));
 }
 
 /// #1156: the most a backdrop is shrunk.

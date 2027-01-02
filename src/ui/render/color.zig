@@ -213,6 +213,8 @@ pub const Oklab = struct {
         return .{ .r = e(v[0]), .g = e(v[1]), .b = e(v[2]), .a = a };
     }
 
+    /// As OKLCH: chroma the length of (a, b), hue its angle in degrees
+    /// (0 for a gray).
     pub fn lch(o: Oklab) Oklch {
         const c = @sqrt(o.a * o.a + o.b * o.b);
         var h = std.math.radiansToDegrees(std.math.atan2(o.b, o.a));
@@ -228,6 +230,7 @@ pub const Oklch = struct {
     c: f32,
     h: f32,
 
+    /// As OKLab: (a, b) the chroma along the hue.
     pub fn lab(o: Oklch) Oklab {
         const r = std.math.degreesToRadians(o.h);
         return .{ .l = o.l, .a = o.c * @cos(r), .b = o.c * @sin(r) };

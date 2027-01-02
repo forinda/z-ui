@@ -482,6 +482,8 @@ const PaintSnap = struct {
     center: Style.Point = .{ .x = 0.5, .y = 0.5 },
     stops: [Style.max_stops]path.Stop = @splat(.{ .offset = 0, .color = .hexa(0) }),
     len: u8 = 0,
+    /// Where a gradient's stops mix, kept through a transition.
+    space: path.Space = .srgb,
 };
 
 /// A transition's moves (#955), kept per widget: from what was drawn
@@ -508,17 +510,20 @@ fn paintSnap(p: ?Style.Paint) PaintSnap {
         },
         .linear => |g| blk: {
             out.kind = .linear;
+            out.space = g.space;
             out.size = fin(g.angle, 180);
             break :blk g.stops;
         },
         .radial => |g| blk: {
             out.kind = .radial;
+            out.space = g.space;
             out.size = fin(g.radius, 1);
             out.center = .{ .x = fin(g.center.x, 0.5), .y = fin(g.center.y, 0.5) };
             break :blk g.stops;
         },
         .conic => |g| blk: {
             out.kind = .conic;
+            out.space = g.space;
             out.size = fin(g.angle, 0);
             out.center = .{ .x = fin(g.center.x, 0.5), .y = fin(g.center.y, 0.5) };
             break :blk g.stops;
@@ -627,9 +632,9 @@ fn paintOf(f: *Ui.Frame, p: PaintSnap) error{OutOfMemory}!?Style.Paint {
     return switch (p.kind) {
         .none => null,
         .solid => .{ .solid = p.color },
-        .linear => .{ .linear = .{ .angle = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]) } },
-        .radial => .{ .radial = .{ .center = p.center, .radius = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]) } },
-        .conic => .{ .conic = .{ .center = p.center, .angle = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]) } },
+        .linear => .{ .linear = .{ .angle = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]), .space = p.space } },
+        .radial => .{ .radial = .{ .center = p.center, .radius = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]), .space = p.space } },
+        .conic => .{ .conic = .{ .center = p.center, .angle = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]), .space = p.space } },
     };
 }
 

@@ -81,7 +81,7 @@ pub const Options = struct {
 
 /// #1151: what a label's options and role add to its shaping.
 fn shapingOf(f: *Ui.Frame, style: Theme.TextStyle, opts: Options) error{OutOfMemory}!text_run.Shaping {
-    const n = @min(opts.features.len, text_run.Shaping.max_features - 1);
+    const n = @min(opts.features.len, text_run.Shaping.max_features - @as(usize, @intFromBool(opts.tabular)));
     const feats = try f.arena.alloc([4]u8, n + @intFromBool(opts.tabular));
     @memcpy(feats[0..n], opts.features[0..n]);
     if (opts.tabular) feats[n] = "tnum".*;
@@ -291,8 +291,11 @@ fn shaping(f: *Ui.Frame, weight: measure.Weight) error{OutOfMemory}!Shaping {
     if (weight == .medium) {
         const med = if (f.faces[0].styles) |s| s.medium else null;
         const m = med orelse return .{ .faces = f.faces, .bold = false, .metrics = f.faces };
-        const faces = try f.arena.dupe(measure.Face, f.faces);
+        // Before the regular face, which stays the fallback for what
+        // the medium face lacks.
+        const faces = try f.arena.alloc(measure.Face, f.faces.len + 1);
         faces[0] = m;
+        @memcpy(faces[1..], f.faces);
         return .{ .faces = faces, .bold = false, .metrics = faces };
     }
     const semi = if (weight == .semibold) if (f.faces[0].styles) |s| s.semibold else null else null;

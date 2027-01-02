@@ -1055,10 +1055,20 @@ fn stopsAt(g: Gradient, t_in: f32) Color {
 /// #1150: `a` to `b` by `f` in OKLab, premultiplied as `mix` is (a stop
 /// fading out keeps its hue).
 fn mixOk(a: Color, b: Color, f: f32) Color {
-    if (a.a == 0 and b.a == 0) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    const x = if (a.a == 0) Color{ .r = b.r, .g = b.g, .b = b.b, .a = 0 } else a;
-    const y = if (b.a == 0) Color{ .r = a.r, .g = a.g, .b = a.b, .a = 0 } else b;
-    return Color.mixOklab(x, y, f);
+    if (!(f > 0)) return a;
+    if (f >= 1) return b;
+    const aa: f32 = @as(f32, @floatFromInt(a.a)) / 255;
+    const ba: f32 = @as(f32, @floatFromInt(b.a)) / 255;
+    const alpha = aa + (ba - aa) * f;
+    if (!(alpha > 0)) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    // Each stop's OKLab weighted by its alpha, then divided out: a stop
+    // fading out counts for less and keeps its hue.
+    const x = a.toOklab();
+    const y = b.toOklab();
+    const l = (x.l * aa + (y.l * ba - x.l * aa) * f) / alpha;
+    const ca = (x.a * aa + (y.a * ba - x.a * aa) * f) / alpha;
+    const cb = (x.b * aa + (y.b * ba - x.b * aa) * f) / alpha;
+    return Color.fromOklab(.{ .l = l, .a = ca, .b = cb }, @intFromFloat(@round(alpha * 255)));
 }
 
 /// `a` to `b` by `f`, premultiplied (CSS Images 3): a stop's color

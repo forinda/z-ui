@@ -143,6 +143,8 @@ fn factor(v: f32) ?f32 {
     return std.math.clamp(v, 0, max_factor);
 }
 
+/// A premultiplied sRGB ARGB8888 pixel as `Px`: premultiplied
+/// linear-light channels and alpha, 0..1.
 pub fn toLinear(p: u32) Px {
     const a8: u8 = @truncate(p >> 24);
     if (a8 == 0) return .{ 0, 0, 0, 0 };
@@ -156,6 +158,8 @@ pub fn toLinear(p: u32) Px {
     return out;
 }
 
+/// `toLinear` back: premultiplied linear light to a premultiplied sRGB
+/// ARGB8888 pixel, held to 0..1.
 pub fn fromLinear(v: Px) u32 {
     const al = std.math.clamp(v[3], 0, 1);
     const a8: u8 = @intFromFloat(@round(al * 255));
