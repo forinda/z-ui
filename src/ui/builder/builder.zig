@@ -1897,6 +1897,7 @@ pub fn Ui(comptime App: type) type {
                         const top = C.view(state, &sub);
                         if (sub.failed) |e| return e;
                         if (top.any.dead) return;
+                        const group_at = f.semantics.nodes.items.len;
                         try f.beginNode(.{ .role = .group, .label = K.name, .bounds = r });
                         defer f.endNode();
                         try sub.collect(top.any, false);
@@ -1909,6 +1910,13 @@ pub fn Ui(comptime App: type) type {
                         try sub.build(&l, top.any);
                         for (sub.dialogs.items) |d| try sub.buildDialog(d);
                         if (sub.failed) |e| return e;
+                        // #1134: its actions, while the focus is in it (what
+                        // it built); those inside it took theirs already.
+                        if (comptime @hasDecl(C, "actions")) {
+                            const own_actions = state.actions();
+                            for (try @import("../core/action.zig").dispatchWithin(f, own_actions, f.semantics.nodes.items[group_at..])) |h|
+                                try sub.sent.append(f.arena, .{ .at = h.event orelse f.events.len, .msg = .{ .action = own_actions[h.action].name } });
+                        }
                         // Its messages to its own update, in the order of the
                         // events behind them; its events on to the parent's at
                         // the same place.
@@ -2394,6 +2402,12 @@ pub fn Ui(comptime App: type) type {
                                 if (kid.node != .none) break kid;
                             } else return;
                             const shown = @min(a.index.?.*, a.labels.len -| 1);
+                            // #1134: the pages not shown keep their widgets'
+                            // state (scroll, selection) until shown again.
+                            for (a.kids.items, 0..) |kid, i| if (kid != page) try f.retain(pageScope(a.path, i));
+                            const at = std.mem.indexOfScalar(*Any, a.kids.items, page).?;
+                            try f.beginRetained(pageScope(a.path, at));
+                            defer f.endRetained();
                             try f.beginNode(.{ .id = panel_id, .role = .tab_panel, .label = if (shown < a.labels.len) a.labels[shown] else "", .bounds = l.rect(page.node) });
                             defer f.endNode();
                             try ui.build(l, page);
@@ -2918,6 +2932,11 @@ const zero_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
 fn childPath(parent: u64, key: ?u64, kind: Kind, index: usize) u64 {
     const parts: [3]u64 = if (key) |k| .{ 1, k, 0 } else .{ 0, @backingInt(kind), index };
     return std.hash.Wyhash.hash(parent, std.mem.asBytes(&parts));
+}
+
+/// #1134: the scope a page's state is kept under (`Frame.retain`).
+fn pageScope(parent: u64, index: usize) u64 {
+    return std.hash.Wyhash.hash(parent ^ 0x7061676573636f70, std.mem.asBytes(&index)) | 1;
 }
 
 /// A dock's panel's path: by its id, wherever it's docked.
@@ -5766,4 +5785,106 @@ test "#1133: components keep their own state and ids; their messages go to their
     try testing.expectEqual(0, app.left.count);
     try testing.expectEqual(2, app.right.count);
     try testing.expectEqualSlices(u32, &.{102}, app.heard.items);
+}
+
+/// #1134: a component with an action of the same shortcut as the app's.
+const Pane1134 = struct {
+    heard: u32 = 0,
+    pub const name = "Pane";
+    pub const Msg = union(enum) { action: []const u8, noop };
+    pub const Event = void;
+    const own = [_]@import("../core/action.zig").Action{.{ .name = "pane.refresh", .label = "Refresh", .shortcut = .{ .key = .r, .mods = .{ .ctrl = true } } }};
+    pub fn actions(_: *const Pane1134) []const @import("../core/action.zig").Action {
+        return &own;
+    }
+    pub fn update(p: *Pane1134, msg: Pane1134.Msg) ?void {
+        if (msg == .action) p.heard += 1;
+        return null;
+    }
+    pub fn view(_: *const Pane1134, ui: *Ui(Pane1134)) Ui(Pane1134).Node {
+        return ui.button("Here").on(.click, .noop).node();
+    }
+};
+
+const Scoped1134 = struct {
+    a: Pane1134 = .{},
+    b: Pane1134 = .{},
+    app_heard: u32 = 0,
+    pub const Msg = union(enum) { action: []const u8, noop };
+    const app_actions = [_]@import("../core/action.zig").Action{.{ .name = "app.refresh", .label = "Refresh All", .shortcut = .{ .key = .r, .mods = .{ .ctrl = true } } }};
+    pub fn update(app: *Scoped1134, msg: Msg) void {
+        if (msg == .action) app.app_heard += 1;
+    }
+    fn screen(app: *const Scoped1134, ui: *Ui(Scoped1134)) void {
+        const s: *Scoped1134 = @constCast(app);
+        ui.actions(&app_actions);
+        _ = ui.root().mount(.{
+            ui.button("Outside").on(.click, .noop),
+            ui.row().set(.height, .fixed(60)).mount(.{ ui.component(&s.a, .none), ui.component(&s.b, .none) }),
+        });
+    }
+};
+
+test "#1134: a component's shortcut fires only while the focus is inside it; outside, the app's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Scoped1134 = .{};
+    var f = try t.frame(400, 200, 1);
+    try render(&f, &app, Scoped1134.screen);
+    var heres: [2]semantics.Node = undefined;
+    try testing.expectEqual(2, buttonsNamed(&f, "Here", &heres));
+    // Focus on the second pane's button, then Ctrl+R.
+    f.focus(heres[1].id);
+    try f.end();
+    t_ui.keyWith(&t.ui, .r, .{ .ctrl = true });
+    f = try t.frame(400, 200, 1);
+    try render(&f, &app, Scoped1134.screen);
+    try testing.expectEqual(0, app.a.heard);
+    try testing.expectEqual(1, app.b.heard);
+    try testing.expectEqual(0, app.app_heard); // taken by the nearest
+    try f.end();
+    // Focus outside both: the app's.
+    f = try t.frame(400, 200, 1);
+    try render(&f, &app, Scoped1134.screen);
+    f.focus((nodeOf(&f, .button, "Outside") orelse return error.NoButton).id);
+    try f.end();
+    t_ui.keyWith(&t.ui, .r, .{ .ctrl = true });
+    f = try t.frame(400, 200, 1);
+    try render(&f, &app, Scoped1134.screen);
+    try testing.expectEqual(1, app.b.heard);
+    try testing.expectEqual(1, app.app_heard);
+    try f.end();
+}
+
+const Tabs1134 = struct {
+    tab: usize = 0,
+    pub const Msg = enum { noop };
+    pub fn update(_: *Tabs1134, _: Msg) void {}
+    fn screen(_: *const Tabs1134, ui: *Ui(Tabs1134)) void {
+        _ = ui.root().mount(.{ui.tabs(&.{ "One", "Two" }, .tab).mount(.{
+            ui.scroll().set(.height, .fixed(50)).mount(.{ui.label("Long page")}),
+            ui.label("Other"),
+        })});
+    }
+};
+
+test "#1134: a tab not shown keeps its widgets' state until shown again" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Tabs1134 = .{};
+    var f = try t.frame(300, 200, 1);
+    try render(&f, &app, Tabs1134.screen);
+    try f.end();
+    const with_one = t.ui.store.entries.count();
+    // Page two shown for a few frames: page one's state stays.
+    app.tab = 1;
+    for (0..3) |_| {
+        f = try t.frame(300, 200, 1);
+        try render(&f, &app, Tabs1134.screen);
+        try f.end();
+    }
+    try testing.expect(with_one > 0);
+    try testing.expect(t.ui.store.entries.count() >= with_one);
 }

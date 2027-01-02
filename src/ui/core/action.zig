@@ -33,6 +33,7 @@
 const std = @import("std");
 const Ui = @import("Ui.zig");
 const Id = @import("id.zig").Id;
+const semantics = @import("semantics.zig");
 const keys = @import("../platform/key.zig");
 const Key = keys.Key;
 const Mods = keys.Mods;
@@ -127,7 +128,7 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     const activations = if (f.dispatched) &.{} else f.activations;
     const tray = if (f.dispatched) &.{} else f.tray_events;
     const global = if (f.dispatched) &.{} else f.global_shortcuts;
-    for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key) and !f.keysKept(n)) {
+    for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key) and !f.keysKept(n) and std.mem.indexOfScalar(usize, f.taken_keys.items, n) == null) {
         for (actions, 0..) |a, k| if (a.enabled) if (a.shortcut) |s| if (s.matches(e.key)) {
             try out.append(f.arena, .{ .action = k, .event = n });
         };
@@ -141,6 +142,39 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     // The debug server hears each (#943) and keeps the list (#946).
     if (f.debug) |d| d.seeActions(@backingInt(f.window_id), f.serial, actions);
     if (f.debug) |d| for (out.items) |h| d.note(.{ .action = .{ .window = @backingInt(f.window_id), .name = actions[h.action].name } });
+    return out.items;
+}
+
+/// #1134: the actions of a part of the frame (a component's): the
+/// shortcuts pressed while the key went to a widget among `nodes` (the
+/// part's semantic nodes, built already), and those fired by name
+/// (`Frame.fire`: a menu, the palette). Each is taken: a key from the
+/// app's later `dispatch` (`Frame.taken_keys`), a fire from `fired`, so
+/// the nearest scope hears it alone. A part built inside another takes
+/// first: its dispatch runs before the outer's.
+pub fn dispatchWithin(f: *Ui.Frame, actions: []const Action, nodes: []const semantics.Node) error{OutOfMemory}![]const Heard {
+    var out: std.ArrayList(Heard) = .empty;
+    if (f.dispatched) return out.items;
+    for (f.events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key) and !f.keysKept(n) and std.mem.indexOfScalar(usize, f.taken_keys.items, n) == null) {
+        const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |i| i.focused else Id.none;
+        if (to == .none) continue;
+        const inside = for (nodes) |node| {
+            if (node.id == to) break true;
+        } else false;
+        if (!inside) continue;
+        for (actions, 0..) |a, k| if (a.enabled) if (a.shortcut) |s| if (s.matches(e.key)) {
+            try out.append(f.arena, .{ .action = k, .event = n });
+            try f.taken_keys.append(f.arena, n);
+            break;
+        };
+    };
+    var i: usize = 0;
+    while (i < f.fired.items.len) {
+        if (named(actions, f.fired.items[i])) |k| {
+            try out.append(f.arena, .{ .action = k, .event = null });
+            _ = f.fired.orderedRemove(i);
+        } else i += 1;
+    }
     return out.items;
 }
 

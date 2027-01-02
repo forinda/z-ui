@@ -1412,6 +1412,9 @@ pub const Frame = struct {
     /// `action.dispatch` ran: this frame's shortcuts and activations
     /// were heard.
     dispatched: bool = false,
+    /// #1134: key events a scope's actions took (`action.dispatchWithin`):
+    /// the app's `dispatch` passes them by, so the nearest scope wins.
+    taken_keys: std.ArrayList(usize) = .empty,
     /// The focus group being built (`beginFocusGroup`), or null.
     focus_group: ?focus_group.Open = null,
     /// Which of the app's windows this frame is for: `.main`, or one
@@ -3147,6 +3150,26 @@ pub const Frame = struct {
     pub fn popId(f: *Frame) void {
         std.debug.assert(f.scopes.items.len > 0); // a popId without pushId
         _ = f.scopes.pop();
+    }
+
+    /// #1134: from here until `endRetained`, widget state is used in
+    /// `scope` (not 0), so `retain(scope)` can keep it while what holds
+    /// it isn't built: a tab not shown, a page under the one pushed.
+    /// Nested scopes keep theirs with the one around them.
+    pub fn beginRetained(f: *Frame, scope: u64) error{OutOfMemory}!void {
+        if (f.store) |st| try st.pushTag(scope);
+    }
+
+    /// Ends the scope `beginRetained` started.
+    pub fn endRetained(f: *Frame) void {
+        if (f.store) |st| st.popTag();
+    }
+
+    /// #1134: keeps the state last built in `scope` (and the scopes
+    /// inside it) through this frame, though nothing builds it; at most
+    /// `Store.max_kept` scopes a frame. Let go by not asking.
+    pub fn retain(f: *Frame, scope: u64) error{OutOfMemory}!void {
+        if (f.store) |st| try st.keep(scope);
     }
 
     /// Registers `widget` as interactive over `rect` (pixels) for the

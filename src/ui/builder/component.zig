@@ -22,7 +22,13 @@
 //! sees it); what `update` returns, an `Event`, reaches the parent's
 //! `update` as the parent's `Msg` variant of the name it was mounted
 //! with. `Event` may be `void` (a component the parent never hears).
-//! Optional: `deinit(self, gpa)`, and `actions` (#1134).
+//! Optional: `deinit(self, gpa)`, and (#1134) `actions(self) []const
+//! zui.Action`: live while the focus is inside it (the nearest component
+//! around the focus first, then the app's), heard as its `Msg`'s
+//! `.action` with the action's name.
+// ponytail: the menu bar and palette list the app's actions, not those
+// in scope; a frame's scoped actions kept for the next one's lists would
+// do it.
 //!
 //! The contract is checked at compile time (`Component`); each piece
 //! missing or of the wrong shape is an error naming the type, the piece
@@ -30,6 +36,7 @@
 //! error too, never an optional piece silently left out.
 
 const std = @import("std");
+const Action = @import("../core/action.zig").Action;
 
 /// Checks `C` against the component contract (`Ui` is the builder's
 /// `Ui` function, so `view`'s type can be named) and gives what the
@@ -56,6 +63,11 @@ pub fn Component(comptime C: type, comptime Ui: fn (type) type) type {
         signature(C, "update", fn (*C, C.Msg) ?C.Event);
         signature(C, "view", fn (*const C, *Ui(C)) Ui(C).Node);
         if (@hasDecl(C, "deinit")) signature(C, "deinit", fn (*C, std.mem.Allocator) void);
+        if (@hasDecl(C, "actions")) {
+            signature(C, "actions", fn (*const C) []const Action);
+            if (@typeInfo(C.Msg) != .@"union" or !@hasField(C.Msg, "action") or @FieldType(C.Msg, "action") != []const u8)
+                @compileError(name ++ " has actions: its Msg needs action: []const u8, the name of the one chosen (pub const Msg = union(enum) { action: []const u8, ... })");
+        }
     }
     return struct {
         pub const Msg = C.Msg;
