@@ -7,3 +7,6 @@ docs/superpowers/
 *.diff.png
 .claude/settings.local.json
 __pycache__/
+
+# zui dev's restart state (#1149)
+.zui/

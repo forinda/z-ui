@@ -62,6 +62,9 @@ pub const Theme = struct {
     /// `line-height`, #959); null, the default, the font's own line.
     /// Inherited: a style's `line_height` sets it for what it holds.
     line_height: ?f32 = null,
+    /// #1151: letter spacing by size (`Tracking`); `none`, the default,
+    /// the font's own.
+    tracking: Tracking = .none,
     /// How code is colored, by what each token is (`Syntax`). The
     /// presets' colors are held to 4.5:1 on `colors.background` only.
     // ponytail: selected code keeps its colors, some under 4.5:1 on
@@ -159,35 +162,78 @@ pub const Theme = struct {
     pub const Radii = struct { sm: f32 = 2, md: f32 = 4, lg: f32 = 8, full: f32 = 9999 };
 
     /// Text sizes: captions, body text, code, section headings, titles.
-    pub const TextSizes = struct { caption: f32 = 12, body: f32 = 14, code: f32 = 14, heading: f32 = 15, title: f32 = 20 };
+    /// #1151: the scale's eight steps, largest first: display 36,
+    /// headline 28, title 20, subtitle 17, heading 15, body 14, caption
+    /// 12, overline 11 (and code 14).
+    pub const TextSizes = struct { overline: f32 = 11, caption: f32 = 12, body: f32 = 14, code: f32 = 14, heading: f32 = 15, subtitle: f32 = 17, title: f32 = 20, headline: f32 = 28, display: f32 = 36 };
+
+    /// #1151: how letters are spaced by size: `none` (the font's), or
+    /// `inter`: Inter's dynamic metrics (rsms.me/inter/dynmetrics:
+    /// -0.0223 + 0.185·e^(-0.1745·size) em), tighter as text grows, for
+    /// the bundled sans.
+    pub const Tracking = enum { none, inter };
 
     /// The type scale: what a piece of text is, for its size, weight and
     /// color (`textStyle`; `widgets.label`'s `role`).
     pub const TextRole = enum {
+        /// #1151: the largest: a hero number, a welcome.
+        display,
+        /// #1151: a screen's big title: a profile's name, a page's banner.
+        headline,
         /// A page's or dialog's title.
         title,
+        /// #1151: under a title, larger than body: a card's title.
+        subtitle,
         /// A section's heading: a group of settings, a sidebar's part.
         heading,
         body,
         /// Secondary text under or beside something: a hint, a subtitle.
         caption,
+        /// #1151: small capitals over a heading (an eyebrow): uppercase,
+        /// spaced out.
+        overline,
     };
+
+    /// #1151: how a role's text is transformed before shaping.
+    pub const TextTransform = enum { none, uppercase };
 
     /// A role's text: size in logical pixels, weight and color, and its
     /// lines' spacing as a multiple of its size (`Theme.line_height`; null
     /// the font's line).
-    pub const TextStyle = struct { size: f32, weight: Weight, color: Color, line_height: ?f32 = null };
+    pub const TextStyle = struct {
+        size: f32,
+        weight: Weight,
+        color: Color,
+        line_height: ?f32 = null,
+        /// #1151: letter spacing in ems (`text_run.Shaping.tracking`).
+        tracking: f32 = 0,
+        transform: TextTransform = .none,
+    };
 
     /// `role`'s style in this theme: a title bold at `text_sizes.title`, a
     /// heading semibold at `text_sizes.heading`, body text regular, a caption
     /// at `text_sizes.caption` in `text_muted` (libadwaita's `.title-2`,
     /// `.heading`, `.caption`).
     pub fn textStyle(t: Theme, role: TextRole) TextStyle {
-        return switch (role) {
+        var st: TextStyle = switch (role) {
+            .display => .{ .size = t.text_sizes.display, .weight = .bold, .color = t.colors.text, .line_height = t.line_height },
+            .headline => .{ .size = t.text_sizes.headline, .weight = .bold, .color = t.colors.text, .line_height = t.line_height },
             .title => .{ .size = t.text_sizes.title, .weight = .bold, .color = t.colors.text, .line_height = t.line_height },
+            .subtitle => .{ .size = t.text_sizes.subtitle, .weight = .semibold, .color = t.colors.text, .line_height = t.line_height },
             .heading => .{ .size = t.text_sizes.heading, .weight = .semibold, .color = t.colors.text, .line_height = t.line_height },
             .body => .{ .size = t.text_sizes.body, .weight = .regular, .color = t.colors.text, .line_height = t.line_height },
             .caption => .{ .size = t.text_sizes.caption, .weight = .regular, .color = t.colors.text_muted, .line_height = t.line_height },
+            .overline => .{ .size = t.text_sizes.overline, .weight = .semibold, .color = t.colors.text_muted, .line_height = t.line_height, .tracking = 0.08, .transform = .uppercase },
+        };
+        st.tracking += trackingAt(t.tracking, st.size);
+        return st;
+    }
+
+    /// #1151: `tracking`'s spacing at `size` px, in ems.
+    pub fn trackingAt(tracking: Tracking, size: f32) f32 {
+        return switch (tracking) {
+            .none => 0,
+            .inter => -0.0223 + 0.185 * @exp(-0.1745 * size),
         };
     }
 
@@ -547,14 +593,15 @@ pub const Theme = struct {
         const beneaths: []const Color = if (s.backdrop != null) &.{ .hex(0x000000), .hex(0xffffff) } else &.{a.beneath};
         for (beneaths) |under| {
             a.beneath = under;
-            // Every state but disabled, alone and together: bits 0..15
-            // over checked, focused, hover, pressed.
-            for (0..16) |bits| {
-                const st: Style.State = .{ .checked = bits & 1 != 0, .focused = bits & 2 != 0, .hover = bits & 4 != 0, .pressed = bits & 8 != 0 };
+            // Every state but disabled, alone and together: bits 0..63
+            // over checked, group hover, group focus, focused, hover,
+            // pressed.
+            for (0..64) |bits| {
+                const st: Style.State = .{ .checked = bits & 1 != 0, .group_hover = bits & 2 != 0, .group_focus = bits & 4 != 0, .focused = bits & 8 != 0, .hover = bits & 16 != 0, .pressed = bits & 32 != 0 };
                 // The last state set that has a variant: a look of its
                 // own, else one already read.
                 var last: ?StateName = null;
-                inline for (.{ "checked", "focused", "hover", "pressed" }) |name| if (@field(st, name) and @field(s.states, name) != null) {
+                inline for (.{ "checked", "group_hover", "group_focus", "focused", "hover", "pressed" }) |name| if (@field(st, name) and @field(s.states, name) != null) {
                     last = @field(StateName, name);
                 };
                 if (bits != 0 and last == null) continue;
@@ -568,7 +615,7 @@ pub const Theme = struct {
                 // background gave way: the widget's own selection shows,
                 // which isn't the style's to read.
                 var gave_way = false;
-                if (st.checked and r.background_from != .checked) inline for (.{ "focused", "hover", "pressed" }) |name| {
+                if (st.checked and r.background_from != .checked) inline for (.{ "group_hover", "group_focus", "focused", "hover", "pressed" }) |name| {
                     if (@field(st, name)) if (@field(s.states, name)) |v| if (v.background != null) {
                         gave_way = true;
                     };
@@ -577,6 +624,8 @@ pub const Theme = struct {
                 // A chosen fill in the accent's place is the mark: told
                 // apart from the paint it replaces.
                 if (own_mark) a.paintOnPaint(r.style.background.?, s.background);
+                // Layers drawn over the background: text read on each.
+                for (r.style.layers) |layer| a.look(&th, use, .{ .background = layer, .border = null, .outline = null }, false);
             }
         }
         return buf[0..a.n];
@@ -618,6 +667,7 @@ pub const Theme = struct {
             return switch (p) {
                 .solid => &.{},
                 .linear => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
+                .conic => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
                 .radial => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
             };
         }
@@ -902,9 +952,11 @@ pub const Theme = struct {
     }
 
     /// This theme with `s`'s overrides laid over it (`Style`).
-    /// Colors `s` names replace the theme's; its radius, padding and
-    /// text size set the medium token of their scale and the other
-    /// steps keep their ratio to it. Negative sizes are 0.
+    /// Colors `s` names replace the theme's; its radius and text size
+    /// set the medium token of their scale and the other steps keep
+    /// their ratio to it. Negative sizes are 0. Its `padding` isn't a
+    /// token (#1158): the widget given the style reads it, so what a
+    /// card holds keeps the theme's spacing.
     pub fn styled(t: Theme, s: Style) Theme {
         var out = t;
         inline for (@typeInfo(ColorOverrides).@"struct".field_names) |name|
@@ -912,8 +964,7 @@ pub const Theme = struct {
                 @field(out.colors, name) = c;
             };
         if (s.radius) |r| scaleTo(&out.radii, "md", r, &.{ "sm", "md", "lg" });
-        if (s.padding) |p| scaleTo(&out.spacing, "md", p, &.{ "xs", "sm", "md", "lg", "xl", "xxl" });
-        if (s.text_size) |z| scaleTo(&out.text_sizes, "body", z, &.{ "caption", "body", "code", "heading", "title" });
+        if (s.text_size) |z| scaleTo(&out.text_sizes, "body", z, &.{ "overline", "caption", "body", "code", "subtitle", "heading", "title", "headline", "display" });
         if (s.control_height) |h| out.control_height = @max(0, h);
         if (s.line_height) |l| out.line_height = l;
         return out;
@@ -954,10 +1005,13 @@ pub const Style = struct {
     /// (`radii.md`, buttons, fields, panels) becomes this, its small and
     /// large ones scaled with it (`full` stays).
     radius: ?f32 = null,
-    /// Padding in logical pixels: the theme's medium spacing
-    /// (`spacing.md`, inside fields and panels, around rows) becomes
-    /// this, the other steps scaled with it.
+    /// The widget's own padding in logical pixels (a panel's inside its
+    /// edge; `paddingOr`), in place of the theme's `spacing.md`. Only
+    /// the widget given the style reads it: the spacing of what it holds
+    /// stays the theme's (#1158: a card of `padding = 0` once zeroed
+    /// every gap inside it).
     padding: ?f32 = null,
+
     /// Text size in logical pixels: the theme's body size
     /// (`text_sizes.body`) becomes this, the caption, code and title sizes
     /// scaled with it.
@@ -970,6 +1024,9 @@ pub const Style = struct {
 
     /// What fills the widget's box (#952); null the theme's fill.
     background: ?Paint = null,
+    /// #1156: paints over `background`, first lowest (CSS's several
+    /// background layers, listed top first there); at most `max_layers`.
+    layers: []const Paint = &.{},
     /// The box's edge (#952); null the theme's.
     border: ?Border = null,
     /// Shadows under (or, `inset`, inside) the box, first on top as CSS
@@ -988,6 +1045,9 @@ pub const Style = struct {
     transition: ?Transition = null,
     /// What's behind the box blurred and tinted through it (#956).
     backdrop: ?Backdrop = null,
+    /// #1154: the whole box's opacity (0..1) before any state's: 0 with
+    /// a `group_hover` of 1 is an overlay shown on its group's hover.
+    opacity: ?f32 = null,
 
     /// Gradient stops a paint draws at most; past it left out.
     pub const max_stops = 8;
@@ -1000,15 +1060,45 @@ pub const Style = struct {
         /// Along `angle` degrees as CSS's `linear-gradient`: 180 top to
         /// bottom, 90 left to right; the line long enough that the
         /// corners take the end stops.
-        linear: struct { angle: f32 = 180, stops: []const path.Stop },
+        /// #1150: `space` where its stops mix (CSS's `in oklab`).
+        linear: struct { angle: f32 = 180, stops: []const path.Stop, space: path.Space = .srgb },
         /// Out from `center` (0..1 of the box) to `radius` (a fraction of
         /// half its diagonal): a circle.
-        radial: struct { center: Point = .{ .x = 0.5, .y = 0.5 }, radius: f32 = 1, stops: []const path.Stop },
+        radial: struct { center: Point = .{ .x = 0.5, .y = 0.5 }, radius: f32 = 1, stops: []const path.Stop, space: path.Space = .srgb },
+        /// #1156: round `center` from `angle` degrees, clockwise, as
+        /// CSS's `conic-gradient(from <angle>)`: 0 up.
+        conic: struct { center: Point = .{ .x = 0.5, .y = 0.5 }, angle: f32 = 0, stops: []const path.Stop, space: path.Space = .srgb },
     };
 
     /// A point in fractions of a box: 0,0 its top left, 1,1 its bottom
     /// right.
     pub const Point = struct { x: f32, y: f32 };
+
+    /// #1156: at most this many `layers` drawn.
+    pub const max_layers = 4;
+
+    /// #1156: elevation presets (Material's levels, two shadows each:
+    /// a tight key and a soft ambient one), black; 0 none, past 5 the
+    /// fifth. ponytail: black only; a tinted set when a design asks.
+    pub fn elevation(level: u8) []const Shadow {
+        const Lvl = [2]Shadow;
+        const levels = comptime [5]Lvl{
+            .{ .{ .y = 1, .blur = 2, .color = .hexa(0x0000004d) }, .{ .y = 1, .blur = 3, .spread = 1, .color = .hexa(0x00000026) } },
+            .{ .{ .y = 1, .blur = 2, .color = .hexa(0x0000004d) }, .{ .y = 2, .blur = 6, .spread = 2, .color = .hexa(0x00000026) } },
+            .{ .{ .y = 1, .blur = 3, .color = .hexa(0x0000004d) }, .{ .y = 4, .blur = 8, .spread = 3, .color = .hexa(0x00000026) } },
+            .{ .{ .y = 2, .blur = 3, .color = .hexa(0x0000004d) }, .{ .y = 6, .blur = 10, .spread = 4, .color = .hexa(0x00000026) } },
+            .{ .{ .y = 4, .blur = 4, .color = .hexa(0x0000004d) }, .{ .y = 8, .blur = 12, .spread = 6, .color = .hexa(0x00000026) } },
+        };
+        if (level == 0) return &.{};
+        return &levels[@min(level, 5) - 1];
+    }
+
+    /// #1156: an inner radius concentric with `outer` inset by `inset`
+    /// (a button inside a card): `outer − inset`, never under 0.
+    pub fn concentric(outer: f32, inset: f32) f32 {
+        if (!std.math.isFinite(outer) or !std.math.isFinite(inset)) return 0;
+        return @max(0, outer - inset);
+    }
 
     /// The box's edge: `width` on every side unless `sides` gives each
     /// (top, right, bottom, left), in `paint`.
@@ -1024,6 +1114,14 @@ pub const Style = struct {
 
     /// What a state changes (#953): a style's look less its states, so
     /// a state holds no state of its own.
+    /// #1152: `top` laid over `base`, field by field (what `top` sets
+    /// wins; nested fields and state variants merged the same way; a
+    /// list it gives in place of `base`'s): named styles composed left
+    /// to right, `"card activatable"`.
+    pub fn over(base: Style, top: Style) Style {
+        return overlayOf(Style, base, top);
+    }
+
     pub const Variant = struct {
         colors: ColorOverrides = .{},
         background: ?Paint = null,
@@ -1046,6 +1144,12 @@ pub const Style = struct {
         /// Checked, chosen, selected: a tab shown, a row picked, a
         /// segment on.
         checked: ?Variant = null,
+        /// #1154: while the group around it (a card, a tile) is hovered
+        /// (Tailwind's `group-hover`): a tile's overlay shown.
+        group_hover: ?Variant = null,
+        /// #1154: while the keyboard's focus is anywhere in its group
+        /// (CSS's `:focus-within` on the group): the same shown by keys.
+        group_focus: ?Variant = null,
     };
 
     /// CSS's transform as one shape (#954): about `origin` (fractions of
@@ -1071,7 +1175,11 @@ pub const Style = struct {
         disabled: bool = false,
         /// Checked, chosen, selected, on.
         checked: bool = false,
-        _: u3 = 0,
+        /// #1154: the group it's in (`Frame.beginGroup`) is hovered.
+        group_hover: bool = false,
+        /// #1154: the keyboard's focus is in its group (focus within).
+        group_focus: bool = false,
+        _: u1 = 0,
     };
 
     /// A style in a state (`resolve`).
@@ -1102,9 +1210,9 @@ pub const Style = struct {
     /// checked variant's, else none, so the widget's own selection fill
     /// shows.
     pub fn resolve(s: Style, st: State) Resolved {
-        var out: Resolved = .{ .style = s };
+        var out: Resolved = .{ .style = s, .opacity = s.opacity orelse 1 };
         out.style.states = .{};
-        inline for (.{ "checked", "focused", "hover", "pressed", "disabled" }) |name| if (@field(st, name)) if (@field(s.states, name)) |v| {
+        inline for (.{ "checked", "group_hover", "group_focus", "focused", "hover", "pressed", "disabled" }) |name| if (@field(st, name)) if (@field(s.states, name)) |v| {
             inline for (@typeInfo(ColorOverrides).@"struct".field_names) |c|
                 if (@field(v.colors, c)) |col| {
                     @field(out.style.colors, c) = col;
@@ -1145,19 +1253,25 @@ pub const Style = struct {
     /// saturated (0 gray, 1 as it is) and brightened (1 as it is).
     pub const Backdrop = struct { blur: f32 = 0, saturate: f32 = 1, brightness: f32 = 1 };
 
+    /// `padding` (at least 0), else `fallback`.
+    pub fn paddingOr(s: Style, fallback: f32) f32 {
+        return if (s.padding) |p| (if (std.math.isFinite(p)) @max(0, p) else fallback) else fallback;
+    }
+
     /// Whether `s` sets any of the theme's tokens (`Theme.styled`): what
     /// `Frame.pushStyle` lays over the theme.
     pub fn hasTokens(s: Style) bool {
         inline for (@typeInfo(ColorOverrides).@"struct".field_names) |name|
             if (@field(s.colors, name) != null) return true;
-        return s.radius != null or s.padding != null or s.text_size != null or s.control_height != null or s.line_height != null;
+        return s.radius != null or s.text_size != null or s.control_height != null or s.line_height != null;
     }
 
     /// Whether `s` overrides nothing: no token and no look. By hand, as
     /// `std.meta.eql` compares slices by their address.
     pub fn isEmpty(s: Style) bool {
         if (s.hasTokens() or s.shadows.len > 0) return false;
-        if (s.background != null or s.border != null or s.outline != null or s.transform != null or s.transition != null or s.backdrop != null) return false;
+        if (s.layers.len > 0 or s.padding != null) return false;
+        if (s.background != null or s.border != null or s.outline != null or s.transform != null or s.transition != null or s.backdrop != null or s.opacity != null) return false;
         inline for (@typeInfo(States).@"struct".field_names) |name|
             if (@field(s.states, name) != null) return false;
         return true;
@@ -1224,6 +1338,65 @@ pub const Warned = struct {
 };
 
 /// `Theme.Colors` with every role optional: a `Style`'s colors.
+fn overlayOf(comptime T: type, base: T, top: T) T {
+    var out = base;
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        const F = @FieldType(T, name);
+        const a = @field(base, name);
+        const b = @field(top, name);
+        @field(out, name) = switch (@typeInfo(F)) {
+            .optional => |o| blk: {
+                const bv = b orelse break :blk a;
+                const av = a orelse break :blk bv;
+                // Nested records merged (a state's variant); values whole.
+                break :blk if (comptime mergeable(o.child)) overlayOf(o.child, av, bv) else bv;
+            },
+            .pointer => if (b.len > 0) b else a,
+            .@"struct" => if (comptime mergeable(F)) overlayOf(F, a, b) else b,
+            else => b,
+        };
+    }
+    return out;
+}
+
+/// Records whose fields are all optionals, lists or such records:
+/// merged field by field; anything else (a color, a paint) replaced whole.
+fn mergeable(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        const F = @FieldType(T, name);
+        switch (@typeInfo(F)) {
+            .optional, .pointer => {},
+            .@"struct" => if (!mergeable(F)) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+test "#1154: a group's hover and focus-within variants; a base opacity" {
+    const tile: Style = .{ .opacity = 0, .states = .{ .group_hover = .{ .opacity = 1 }, .group_focus = .{ .opacity = 1 } } };
+    try std.testing.expectEqual(@as(f32, 0), tile.resolve(.{}).opacity);
+    try std.testing.expectEqual(@as(f32, 1), tile.resolve(.{ .group_hover = true }).opacity);
+    try std.testing.expectEqual(@as(f32, 1), tile.resolve(.{ .group_focus = true }).opacity);
+    // A state of its own over the group's.
+    const own: Style = .{ .states = .{ .group_hover = .{ .opacity = 0.5 }, .hover = .{ .opacity = 0.8 } } };
+    try std.testing.expectEqual(@as(f32, 0.8), own.resolve(.{ .group_hover = true, .hover = true }).opacity);
+}
+
+test "#1152: a style laid over another: what the top sets wins, variants merged" {
+    const red = Color.hex(0xff0000);
+    const blue = Color.hex(0x0000ff);
+    const card: Style = .{ .radius = 12, .colors = .{ .surface = red }, .states = .{ .hover = .{ .opacity = 0.5 } } };
+    const act: Style = .{ .colors = .{ .text = blue }, .states = .{ .hover = .{ .colors = .{ .surface = blue } } } };
+    const both = card.over(act);
+    try std.testing.expectEqual(@as(?f32, 12), both.radius);
+    try std.testing.expectEqual(red, both.colors.surface.?);
+    try std.testing.expectEqual(blue, both.colors.text.?);
+    try std.testing.expectEqual(@as(?f32, 0.5), both.states.hover.?.opacity);
+    try std.testing.expectEqual(blue, both.states.hover.?.colors.surface.?);
+}
+
 pub const ColorOverrides = struct {
     background: ?Color = null,
     surface: ?Color = null,
@@ -1826,17 +1999,21 @@ test "a style overrides only the colors it names" {
     try testing.expectEqual(Theme.light, Theme.light.styled(.{}));
 }
 
-test "a style's radius, padding and text size set the medium token and scale the rest with it" {
+test "a style's radius and text size set the medium token and scale the rest with it" {
     const t = Theme.dark.styled(.{ .radius = 8, .padding = 4, .text_size = 21 });
     try testing.expectEqual(Theme.Radii{ .sm = 4, .md = 8, .lg = 16, .full = 9999 }, t.radii);
-    try testing.expectEqual(Theme.Spacing{ .xs = 1, .sm = 2, .md = 4, .lg = 6, .xl = 8, .xxl = 12 }, t.spacing);
-    try testing.expectEqual(Theme.TextSizes{ .caption = 18, .body = 21, .code = 21, .heading = 22.5, .title = 30 }, t.text_sizes);
+    // #1158: padding is the widget's own, not a token: spacing stays.
+    try testing.expectEqual(Theme.dark.spacing, t.spacing);
+    try testing.expectEqual(4, (Style{ .padding = 4 }).paddingOr(8));
+    try testing.expectEqual(0, (Style{ .padding = -5 }).paddingOr(8));
+    try testing.expectEqual(8, (Style{ .padding = std.math.nan(f32) }).paddingOr(8));
+    try testing.expectEqual(8, (Style{}).paddingOr(8));
+    try testing.expectEqual(Theme.TextSizes{ .overline = 16.5, .caption = 18, .body = 21, .code = 21, .subtitle = 25.5, .heading = 22.5, .title = 30, .headline = 42, .display = 54 }, t.text_sizes);
     // A theme whose medium token is 0 takes the value for every step;
     // a negative one is 0.
     var flat = Theme.dark;
     flat.radii = .{ .sm = 0, .md = 0, .lg = 0 };
     try testing.expectEqual(Theme.Radii{ .sm = 3, .md = 3, .lg = 3, .full = 9999 }, flat.styled(.{ .radius = 3 }).radii);
-    try testing.expectEqual(0, Theme.dark.styled(.{ .padding = -5 }).spacing.xl);
 }
 
 test "ColorOverrides names every color role, in Colors' order" {
@@ -2010,4 +2187,16 @@ test "review of #953: a checked paint that's the mark is read against the paint 
     const far: Style = .{ .background = .{ .solid = .hex(0xffffff) }, .colors = .{ .text = .hex(0x000000) }, .states = .{ .checked = .{ .background = .{ .solid = t.colors.accent }, .colors = .{ .text = t.colors.on_accent } } } };
     try testing.expectEqual(0, t.auditStyle(far, .{ .mark = .accent, .checked_mark = true }, &buf).len);
     try testing.expectEqual(1, t.auditStyle(far, .{ .mark = .accent }, &buf).len);
+}
+
+test "#1151: eight roles, largest first; Inter's tracking tighter as text grows; an overline uppercase and spaced" {
+    const t = Theme.dark;
+    const order = [_]Theme.TextRole{ .display, .headline, .title, .subtitle, .heading, .body, .caption, .overline };
+    for (order[0 .. order.len - 1], order[1..]) |a, b| try std.testing.expect(t.textStyle(a).size > t.textStyle(b).size);
+    try std.testing.expectEqual(Theme.TextTransform.uppercase, t.textStyle(.overline).transform);
+    try std.testing.expectEqual(@as(f32, 0), t.textStyle(.body).tracking);
+    var i = t;
+    i.tracking = .inter;
+    try std.testing.expect(i.textStyle(.display).tracking < i.textStyle(.body).tracking);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.0223 + 0.185 * @exp(-0.1745 * 14.0)), i.textStyle(.body).tracking, 1e-5);
 }

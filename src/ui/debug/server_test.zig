@@ -1174,6 +1174,193 @@ test "#943: events streams input as the frame takes it, then the frame shown; on
     }
 }
 
+test "#1142: frames lists frames alone with why each was built; kinds refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    _ = try s.reply(arena);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"frames\",\"params\":{}}");
+    try s.run();
+    const kept = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expect(kept.len >= 2);
+    var first = false;
+    var input = false;
+    for (kept) |e| {
+        try testing.expectEqualStrings("frame", e.object.get("kind").?.string);
+        try testing.expect(e.object.get("slowest") != null);
+        for (e.object.get("reasons").?.array.items) |r| {
+            first = first or std.mem.eql(u8, r.string, "first");
+            input = input or std.mem.eql(u8, r.string, "input");
+        }
+    }
+    try testing.expect(first and input);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"frames\",\"params\":{\"kinds\":[\"key\"]}}");
+    try s.run();
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
+test "#1143: counts turn on, reset and off; overlay set; bad params refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"counts\",\"params\":{\"on\":true}}");
+    try runFields(&s, &app);
+    const on = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expect(on.get("on").?.bool);
+    try testing.expect(on.get("nodes").? == .array);
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"counts\",\"params\":{\"reset\":true}}");
+    try runFields(&s, &app);
+    try testing.expectEqual(0, (try s.reply(arena)).object.get("result").?.object.get("frames").?.integer);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"counts\",\"params\":{\"on\":false}}");
+    try runFields(&s, &app);
+    try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"overlay\",\"params\":{\"damage\":true}}");
+    try runFields(&s, &app);
+    const o = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expect(o.get("damage").?.bool and !o.get("widgets").?.bool);
+    for ([_][]const u8{ "counts\",\"params\":{\"on\":1}", "overlay\",\"params\":{\"widgets\":\"yes\"}" }, 10..) |m, i| {
+        var line: [256]u8 = undefined;
+        s.send(try std.fmt.bufPrint(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}}}", .{ i, m }));
+    }
+    try runFields(&s, &app);
+    for (0..2) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
+test "#1143 #1144: read-only refuses counting, the overlay and a profile's start; reading them still answers" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.ui.debug_read_only = true;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"counts\",\"params\":{\"on\":true}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"overlay\",\"params\":{\"widgets\":true}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"profile\",\"params\":{\"action\":\"start\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"counts\",\"params\":{}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"overlay\",\"params\":{}}");
+    try runFields(&s, &app);
+    for (0..3) |_| try testing.expectEqualStrings(Server.read_only_message, (try s.reply(arena)).object.get("error").?.object.get("message").?.string);
+    try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
+    try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("widgets").?.bool);
+    try testing.expect(!s.ui.counts.on and !s.ui.overlay.damage and !s.ui.overlay.widgets and s.ui.overlay.connected == .read_only and !s.ui.profile.on);
+    // A profile a writable client started isn't stopped by a read-only one.
+    s.ui.profile.start(0);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"profile\",\"params\":{\"action\":\"stop\"}}");
+    try runFields(&s, &app);
+    try testing.expectEqualStrings(Server.read_only_message, (try s.reply(arena)).object.get("error").?.object.get("message").?.string);
+    try testing.expect(s.ui.profile.on);
+}
+
+test "#1144: a profile over a few frames: a Chrome trace of frames and phases, a summary" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"profile\",\"params\":{\"action\":\"start\"}}");
+    try runFields(&s, &app);
+    _ = try s.reply(arena);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    _ = try s.reply(arena);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"profile\",\"params\":{\"action\":\"stop\",\"budget_ms\":1000}}");
+    try runFields(&s, &app);
+    const r = (try s.reply(arena)).object.get("result").?.object;
+    const summary = r.get("summary").?.object;
+    try testing.expect(summary.get("frames").?.integer >= 1);
+    try testing.expectEqual(0, summary.get("over_budget").?.integer);
+    var phases: usize = 0;
+    for (r.get("trace").?.object.get("traceEvents").?.array.items) |e| {
+        if (e.object.get("cat")) |c| phases += @intFromBool(std.mem.eql(u8, c.string, "phase"));
+    }
+    try testing.expect(phases >= 3);
+    for ([_][]const u8{ "{}", "{\"action\":\"go\"}", "{\"action\":\"stop\",\"budget_ms\":0}" }, 10..) |p, i| {
+        var line: [256]u8 = undefined;
+        s.send(try std.fmt.bufPrint(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"profile\",\"params\":{s}}}", .{ i, p }));
+    }
+    try runFields(&s, &app);
+    for (0..3) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
+test "#1145: perf answers the audit of the frames kept; a bad budget refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    // Frames known to be slow: 50 ms each to build, over a 1 ms budget.
+    for (0..12) |_| s.ui.frame_times.add(.{ .build_ns = 50 * std.time.ns_per_ms, .render_ns = 0, .present_ns = 0 });
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"perf\",\"params\":{\"budget_ms\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"perf\",\"params\":{\"budget_ms\":0}}");
+    try runFields(&s, &app);
+    const items = (try s.reply(arena)).object.get("result").?.object.get("items").?.array.items;
+    var slow = false;
+    for (items) |d| {
+        const code = d.object.get("code").?.string;
+        try testing.expect(std.mem.startsWith(u8, code, "ZUI-4"));
+        slow = slow or std.mem.eql(u8, code, "ZUI-4001");
+    }
+    try testing.expect(slow);
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
+test "#1146: inspect picks the region and semantic node at a point, read-only too (pick mode not); bad points refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.ui.debug_read_only = true;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"inspect\",\"params\":{\"on\":true}}");
+    try runFields(&s, &app);
+    try testing.expectEqualStrings(Server.read_only_message, (try s.reply(arena)).object.get("error").?.object.get("message").?.string);
+    try testing.expect(!s.ui.inspector.on);
+    s.ui.debug_read_only = false;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"inspect\",\"params\":{\"on\":true}}");
+    try runFields(&s, &app);
+    try testing.expect((try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
+    try runFields(&s, &app);
+    s.ui.debug_read_only = true;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"inspect\",\"params\":{\"x\":1,\"y\":1}}");
+    try runFields(&s, &app);
+    const r = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expect(r.get("region").? == .object);
+    try testing.expect(r.get("state").? == .object);
+    for ([_][]const u8{ "{\"x\":1}", "{\"x\":\"a\",\"y\":1}", "{\"on\":2}" }, 10..) |p, i| {
+        var line: [256]u8 = undefined;
+        s.send(try std.fmt.bufPrint(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"inspect\",\"params\":{s}}}", .{ i, p }));
+    }
+    try runFields(&s, &app);
+    for (0..3) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
 test "#943: text typed only for a client asking for it, never in a backlog; nothing routed to a password field" {
     var s: Setup = .{};
     try s.init();
@@ -1518,7 +1705,7 @@ test "#944: wanted: ZUI_DEBUG set, not empty or 0, and the mode lets it; auto on
     for ([_][]const u8{ "1", "yes" }) |v| {
         try env.put("ZUI_DEBUG", v);
         try testing.expect(Server.wanted(.auto, true, &env));
-        try testing.expect(!Server.wanted(.auto, false, &env)); // a release build: never by the variable alone
+        try testing.expect(Server.wanted(.auto, false, &env)); // #1148: a release build: read-only (`startsReadOnly`)
         try testing.expect(Server.wanted(.allow, false, &env));
         try testing.expect(!Server.wanted(.never, true, &env));
     }

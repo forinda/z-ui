@@ -24,6 +24,8 @@ const Theme = @import("../core/theme.zig").Theme;
 const DrawList = @import("../render/DrawList.zig");
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
+const utf8 = @import("../text/utf8.zig");
+const case = @import("../text/case.zig");
 const text_run = @import("../text/run.zig");
 const common = @import("common.zig");
 const wrap = @import("../text/wrap.zig");
@@ -67,7 +69,39 @@ pub const Options = struct {
     // ponytail: no wrapping into more columns, no highlight; shaped each
     // frame (not in the run cache).
     vertical: bool = false,
+    /// #1151: figures all one width (`tnum`): numbers line up in a
+    /// column.
+    tabular: bool = false,
+    /// #1151: letter spacing in ems in place of the role's.
+    tracking: ?f32 = null,
+    /// #1151: OpenType features beside the default ones (`ss01`,
+    /// `smcp`...); at most `text_run.Shaping.max_features` with `tabular`.
+    features: []const [4]u8 = &.{},
 };
+
+/// #1151: what a label's options and role add to its shaping.
+fn shapingOf(f: *Ui.Frame, style: Theme.TextStyle, opts: Options) error{OutOfMemory}!text_run.Shaping {
+    const n = @min(opts.features.len, text_run.Shaping.max_features - @as(usize, @intFromBool(opts.tabular)));
+    const feats = try f.arena.alloc([4]u8, n + @intFromBool(opts.tabular));
+    @memcpy(feats[0..n], opts.features[0..n]);
+    if (opts.tabular) feats[n] = "tnum".*;
+    return .{ .tracking = opts.tracking orelse style.tracking, .features = feats };
+}
+
+/// #1151: the text as a role's transform writes it (uppercase for an
+/// overline), in the frame's arena; else as it is.
+fn transformed(f: *Ui.Frame, text: []const u8, style: Theme.TextStyle) error{OutOfMemory}![]const u8 {
+    if (style.transform == .none) return text;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(f.arena, text.len);
+    var it: utf8.Iterator = .{ .bytes = text };
+    while (it.next()) |cp| {
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(case.upper(cp), &buf) catch std.unicode.utf8Encode(0xfffd, &buf) catch unreachable;
+        try out.appendSlice(f.arena, buf[0..n]);
+    }
+    return out.items;
+}
 
 const ellipsis = "\u{2026}";
 
@@ -75,23 +109,25 @@ const ellipsis = "\u{2026}";
 /// Draws nothing but the description in a frame without fonts.
 pub fn label(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!void {
     const level: u8 = opts.level orelse switch (opts.role) {
-        .title => 1,
-        .heading => 2,
-        .body, .caption => 0,
+        .display, .headline, .title => 1,
+        .subtitle, .heading => 2,
+        .body, .caption, .overline => 0,
     };
-    const heading = opts.role == .title or opts.role == .heading;
+    const heading = level > 0;
     try f.describe(.{ .role = if (heading) .heading else .label, .label = text, .bounds = rect, .level = level });
     try draw(f, rect, text, opts);
 }
 
 /// `label` without describing it: for widgets whose own node says the
 /// text (a button's label).
-pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!void {
+pub fn draw(f: *Ui.Frame, rect: Rect, text_in: []const u8, opts: Options) error{OutOfMemory}!void {
     if (f.faces.len == 0) return;
     const style = f.theme.textStyle(opts.role);
+    const text = try transformed(f, text_in, style);
     const size = (opts.size orelse style.size) * f.scale;
     const color = opts.color orelse style.color;
-    const sh = try shaping(f, opts.weight orelse style.weight);
+    var sh = try shaping(f, opts.weight orelse style.weight);
+    sh.extra = try shapingOf(f, style, opts);
     if (opts.vertical) return drawVertical(f, rect, text, size, color, sh, opts.@"align");
     const lines = try splitLines(f, sh, text, size, if (opts.wrap) rect.w else std.math.inf(f32));
     // A style's line height for wrapped text (#959); one line keeps the
@@ -181,12 +217,14 @@ fn columns(f: *Ui.Frame, sh: Shaping, text: []const u8, size: f32) error{OutOfMe
 
 /// A label's size for layout: its widths (whole pixels, rounded up), and
 /// its height at a width (`layout.Content`). Valid for the frame.
-pub fn content(f: *Ui.Frame, text: []const u8, opts: Options) error{OutOfMemory}!layout.Content {
+pub fn content(f: *Ui.Frame, text_in: []const u8, opts: Options) error{OutOfMemory}!layout.Content {
     const c = try f.arena.create(Measured);
     const style = f.theme.textStyle(opts.role);
+    const text = if (f.faces.len == 0) text_in else try transformed(f, text_in, style);
     c.* = .{ .f = f, .text = text, .size = (opts.size orelse style.size) * f.scale, .wrap = opts.wrap, .line_height = if (opts.wrap) style.line_height else null, .sh = .{ .faces = f.faces, .bold = false, .metrics = f.faces } };
     if (f.faces.len == 0) return .{ .ctx = c, .max_width = 0, .min_width = 0, .height = Measured.height };
     c.sh = try shaping(f, opts.weight orelse style.weight);
+    c.sh.extra = try shapingOf(f, style, opts);
     if (opts.vertical) {
         const col = try columns(f, c.sh, text, c.size);
         const w = col.width * @as(f32, @floatFromInt(col.runs.len));
@@ -231,11 +269,14 @@ const Shaping = struct {
     /// The faces whose line metrics the text takes: `faces`, or for
     /// semibold, each family's semibold before its regular face.
     metrics: []const measure.Face,
+    /// #1151: tracking and features.
+    extra: text_run.Shaping = .{},
 
     fn run(sh: Shaping, f: *Ui.Frame, text: []const u8, size: f32, dir: ?bidi.Direction) error{OutOfMemory}!*const text_run.Run {
-        if (!sh.bold) return f.textRun(sh.faces, text, size, dir);
         const whole = [_]text_run.Colored{.{ .start = 0, .end = @intCast(text.len), .color = .hex(0), .style = .{ .bold = true } }};
-        return f.textRunStyled(sh.faces, text, size, dir, &whole);
+        const spans: []const text_run.Colored = if (sh.bold) &whole else &.{};
+        if (sh.extra.none()) return if (sh.bold) f.textRunStyled(sh.faces, text, size, dir, spans) else f.textRun(sh.faces, text, size, dir);
+        return f.textRunWith(sh.faces, text, size, dir, spans, sh.extra);
     }
 };
 
@@ -245,6 +286,18 @@ const Shaping = struct {
 /// heaviest face up to semibold, and a character that face lacks is
 /// its regular glyph made bold (`measure.pickStyled`).
 fn shaping(f: *Ui.Frame, weight: measure.Weight) error{OutOfMemory}!Shaping {
+    // #1151: medium, the family's medium face where it has one, else
+    // regular (never a made-up bold).
+    if (weight == .medium) {
+        const med = if (f.faces[0].styles) |s| s.medium else null;
+        const m = med orelse return .{ .faces = f.faces, .bold = false, .metrics = f.faces };
+        // Before the regular face, which stays the fallback for what
+        // the medium face lacks.
+        const faces = try f.arena.alloc(measure.Face, f.faces.len + 1);
+        faces[0] = m;
+        @memcpy(faces[1..], f.faces);
+        return .{ .faces = faces, .bold = false, .metrics = faces };
+    }
     const semi = if (weight == .semibold) if (f.faces[0].styles) |s| s.semibold else null else null;
     if (semi == null) return .{ .faces = f.faces, .bold = weight != .regular, .metrics = f.faces };
     const faces = try f.arena.dupe(measure.Face, f.faces);

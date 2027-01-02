@@ -1090,6 +1090,16 @@ pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
     return w.sendDialog();
 }
 
+/// #1137: a splash screen (EWMH's _NET_WM_WINDOW_TYPE_SPLASH): the
+/// window manager shows it undecorated, over the app's others, without
+/// giving it the focus. Before it maps (`Ui.run` asks as it opens it);
+/// no room in the out buffer: `Stalled`, nothing sent.
+pub fn setSplash(w: *Window) Error!void {
+    if (w.gone or w.orphaned) return;
+    if (!w.conn.fits(28)) return error.Stalled;
+    try w.changeProperty(w.atoms.net_wm_window_type, p.atom, 32, std.mem.asBytes(&w.atoms.net_wm_window_type_splash));
+}
+
 /// Bytes `sendDialog` sends at most: two ChangeProperty (or a
 /// DeleteProperty and one), then _NET_WM_STATE's or a client message.
 const dialog_bytes = 2 * 28 + (24 + 16) + 44;

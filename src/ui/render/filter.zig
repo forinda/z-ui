@@ -24,7 +24,7 @@ const Step = DrawList.FilterStep;
 const Input = DrawList.FilterInput;
 
 /// Premultiplied linear light, r g b a, a pixel each.
-const Px = [4]f32;
+pub const Px = [4]f32;
 
 /// Runs `steps` over `pixels` (premultiplied ARGB8888, `w` × `h`, rows
 /// `w` apart) and writes the last one's result back. The steps' lengths
@@ -143,7 +143,9 @@ fn factor(v: f32) ?f32 {
     return std.math.clamp(v, 0, max_factor);
 }
 
-fn toLinear(p: u32) Px {
+/// A premultiplied sRGB ARGB8888 pixel as `Px`: premultiplied
+/// linear-light channels and alpha, 0..1.
+pub fn toLinear(p: u32) Px {
     const a8: u8 = @truncate(p >> 24);
     if (a8 == 0) return .{ 0, 0, 0, 0 };
     const al = @as(f32, @floatFromInt(a8)) / 255;
@@ -156,7 +158,9 @@ fn toLinear(p: u32) Px {
     return out;
 }
 
-fn fromLinear(v: Px) u32 {
+/// `toLinear` back: premultiplied linear light to a premultiplied sRGB
+/// ARGB8888 pixel, held to 0..1.
+pub fn fromLinear(v: Px) u32 {
     const al = std.math.clamp(v[3], 0, 1);
     const a8: u8 = @intFromFloat(@round(al * 255));
     if (a8 == 0) return 0;

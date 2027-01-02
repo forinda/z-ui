@@ -447,6 +447,10 @@ const Interp = struct {
                     r.gradient.transform = r.gradient.transform.then(to_path);
                     r.gradient.stops = withAlpha(it.a, r.gradient.stops, alpha) catch r.gradient.stops;
                 },
+                .conic => |*r| {
+                    r.gradient.transform = r.gradient.transform.then(to_path);
+                    r.gradient.stops = withAlpha(it.a, r.gradient.stops, alpha) catch r.gradient.stops;
+                },
             }
             return pt;
         }
@@ -1492,6 +1496,7 @@ const Interp = struct {
                     .solid => |*c| c.a = alpha,
                     .linear => |*l| l.gradient.stops = try withAlpha(it.a, l.gradient.stops, alpha),
                     .radial => |*r| r.gradient.stops = try withAlpha(it.a, r.gradient.stops, alpha),
+                    .conic => |*r| r.gradient.stops = try withAlpha(it.a, r.gradient.stops, alpha),
                 }
                 // The shading covers what is clipped: a big rectangle, or its BBox.
                 const sd = try it.file.dictOf(so) orelse return;

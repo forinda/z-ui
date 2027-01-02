@@ -15,8 +15,11 @@
 //!
 //! The file holds `Theme`'s and `Style`'s fields as their ZON, colors as
 //! strings: `"#rgb"`, `"#rrggbb"` or `"#rrggbbaa"` (`FileOf`). Both parts
-//! are optional; a theme, when there, is whole (every color, every kind
-//! of code token: what `Theme.dark` spells), a style only what it sets.
+//! are optional; a style holds only what it sets, and so does a theme
+//! (#1158): it's laid over a preset, `.base = .light` (the default) or
+//! `.dark`, whose values fill in whatever it leaves out, nested fields
+//! too (`.colors = .{ .accent = "#e01b24" }` alone is the preset with
+//! that accent).
 //!
 //! Files are untrusted: `Styles.load` bounds their size, nesting, number
 //! of styles, stops and shadows, and refuses numbers that aren't finite or
@@ -81,6 +84,10 @@ pub const Styles = struct {
     /// The styles' names, in the file's order, beside `styles`.
     names: []const []const u8 = &.{},
     styles: []const Style = &.{},
+    /// #1152: a widget kind's default style (`.kinds = .{ .button =
+    /// .{...} }`), by the builder's kind names, beside `kind_styles`.
+    kind_names: []const []const u8 = &.{},
+    kind_styles: []const Style = &.{},
 
     /// Frees the set: its theme, names and styles go with it.
     pub fn deinit(s: *Styles) void {
@@ -91,8 +98,28 @@ pub const Styles = struct {
     /// The style named `name`; null when the file has none of it.
     // ponytail: a scan of at most `max_styles` names; a map if a frame
     // asks for many.
+    /// #1152: names apart by spaces compose, left to right, each laid
+    /// over the ones before (`Style.over`): `"card activatable"`; null
+    /// when any is missing.
     pub fn get(s: *const Styles, name: []const u8) ?Style {
+        var it = std.mem.tokenizeScalar(u8, name, ' ');
+        var out: ?Style = null;
+        while (it.next()) |word| {
+            const st = s.byName(word) orelse return null;
+            out = if (out) |o| o.over(st) else st;
+        }
+        return out;
+    }
+
+    fn byName(s: *const Styles, name: []const u8) ?Style {
         for (s.names, s.styles) |n, st| if (std.mem.eql(u8, n, name)) return st;
+        return null;
+    }
+
+    /// #1152: the default style of widget kind `kind` (the builder's
+    /// names: `button`, `panel`...); null for one the file doesn't give.
+    pub fn forKind(s: *const Styles, kind: []const u8) ?Style {
+        for (s.kind_names, s.kind_styles) |n, st| if (std.mem.eql(u8, n, kind)) return st;
         return null;
     }
 
@@ -143,12 +170,29 @@ pub const Styles = struct {
         var top = try ser.beginStruct(.{});
         if (s.theme) |t| {
             try top.fieldPrefix("theme");
-            try put(&ser, t);
+            // #1158: over the preset of its scheme, what equals it left out.
+            const base: Theme = if (t.scheme == .dark) .dark else .light;
+            var th = try ser.beginStruct(.{});
+            if (t.scheme == .dark) {
+                try th.fieldPrefix("base");
+                try ser.ident("dark");
+            }
+            try putFields(&ser, &th, t, base);
+            try th.end();
         }
         if (s.names.len > 0) {
             try top.fieldPrefix("styles");
             var all = try ser.beginStruct(.{});
             for (s.names, s.styles) |n, st| {
+                try all.fieldPrefix(n);
+                try put(&ser, st);
+            }
+            try all.end();
+        }
+        if (s.kind_names.len > 0) {
+            try top.fieldPrefix("kinds");
+            var all = try ser.beginStruct(.{});
+            for (s.kind_names, s.kind_styles) |n, st| {
                 try all.fieldPrefix(n);
                 try put(&ser, st);
             }
@@ -170,6 +214,7 @@ pub const Styles = struct {
         var buf: [Theme.max_findings]Theme.Finding = undefined;
         var base_buf: [Theme.max_findings]Theme.Finding = undefined;
         var look_buf: [64]Theme.StyleFinding = undefined;
+        var name_buf: [max_name + 8]u8 = undefined;
         if (s.theme) |*t| for (t.audit(&buf)) |x| {
             try w.print("theme: {f}\n", .{t.describe(x)});
             n += 1;
@@ -177,7 +222,11 @@ pub const Styles = struct {
         const presets = [_]Theme{ .dark, .light };
         const one = [_]Theme{s.theme orelse .dark};
         const bases: []const Theme = if (s.theme != null) &one else &presets;
-        for (s.names, s.styles) |name, st| {
+        // Named styles, then the kinds' defaults (`kind button`).
+        for (0..s.names.len + s.kind_names.len) |i| {
+            const kind = i >= s.names.len;
+            const name = if (kind) std.fmt.bufPrint(&name_buf, "kind {s}", .{s.kind_names[i - s.names.len]}) catch unreachable else s.names[i];
+            const st = if (kind) s.kind_styles[i - s.names.len] else s.styles[i];
             for (bases) |*base| {
                 for (base.auditStyle(st, .{}, &look_buf)) |x| {
                     if (s.theme == null)
@@ -281,6 +330,34 @@ fn Mirror(comptime T: type, comptime C: type) type {
     };
 }
 
+/// #1158: `T` as a theme in a file may write it: every field optional,
+/// a struct's fields too (an `EnumArray`'s by key), so what it leaves out
+/// is the preset's; leaves (colors, numbers, slices, unions) as `In`.
+fn Partial(comptime T: type) type {
+    @setEvalBranchQuota(1_000_000);
+    if (T == Color) return Zoir.Node.Index;
+    const info = @typeInfo(T);
+    if (info != .@"struct") return In(T);
+    const names = if (isEnumArray(T)) std.meta.fieldNames(T.Key) else info.@"struct".field_names;
+    var types: [names.len]type = undefined;
+    var attrs: [names.len]std.lang.Type.Struct.FieldAttributes = undefined;
+    for (names, &types, &attrs) |n, *t, *a| {
+        const F = if (isEnumArray(T)) T.Value else @FieldType(T, n);
+        // Already optional: null keeps the preset's (ZON has no `??T`).
+        const P = if (@typeInfo(F) == .optional) Partial(F) else ?Partial(F);
+        t.* = P;
+        a.* = .{ .default_value_ptr = @ptrCast(&@as(P, null)) };
+    }
+    return @Struct(.auto, null, names, &types, &attrs);
+}
+
+/// A file's theme: `Partial(Theme)` and the preset it's laid over.
+const ThemeIn = blk: {
+    const P = @typeInfo(Partial(Theme)).@"struct";
+    const Base = enum { light, dark };
+    break :blk @Struct(.auto, null, P.field_names ++ .{"base"}, P.field_types ++ .{?Base}, P.field_attrs ++ .{std.lang.Type.Struct.FieldAttributes{ .default_value_ptr = @ptrCast(&@as(?Base, null)) }});
+};
+
 /// What the file read before its colors are: each a node, so a wrong
 /// one is said where it is.
 fn In(comptime T: type) type {
@@ -347,8 +424,12 @@ fn hexOf(c: Color, buf: *[9]u8) []const u8 {
     return if (c.a == 255) buf[0..7] else buf[0..9];
 }
 
-/// `"#rgb"`, `"#rrggbb"` or `"#rrggbbaa"` (either case); else null.
+/// `"#rgb"`, `"#rrggbb"` or `"#rrggbbaa"` (either case), or (#1150)
+/// `"oklch(L C H)"` and `"oklab(L a b)"` as CSS Color 4 writes them (L
+/// 0..1 or a percent, H degrees, `/ alpha` 0..1 or a percent; gamut
+/// mapped by chroma); else null.
 fn parseColor(s: []const u8) ?Color {
+    if (std.mem.startsWith(u8, s, "oklch(") or std.mem.startsWith(u8, s, "oklab(")) return parseOk(s);
     if (s.len < 1 or s[0] != '#') return null;
     const h = s[1..];
     var v: [8]u8 = undefined;
@@ -369,6 +450,90 @@ fn parseColor(s: []const u8) ?Color {
         out[i] = hi << 4 | lo;
     }
     return .{ .r = out[0], .g = out[1], .b = out[2], .a = out[3] };
+}
+
+fn parseOk(s: []const u8) ?Color {
+    if (s.len > 64 or s[s.len - 1] != ')') return null;
+    const lch = s[3] == 'c';
+    var parts = std.mem.tokenizeAny(u8, s[6 .. s.len - 1], " \t");
+    var v: [3]f32 = undefined;
+    for (&v, 0..) |*x, i| {
+        var t = parts.next() orelse return null;
+        var scale: f32 = 1;
+        if (std.mem.endsWith(u8, t, "%")) {
+            t = t[0 .. t.len - 1];
+            // L 100% is 1; a percent chroma 100% is 0.4, a/b 0.4 (CSS).
+            scale = if (i == 0) 0.01 else 0.004;
+        } else if (i == 2 and lch and std.mem.endsWith(u8, t, "deg")) t = t[0 .. t.len - 3];
+        x.* = (std.fmt.parseFloat(f32, t) catch return null) * scale;
+        if (!std.math.isFinite(x.*) or @abs(x.*) > 1e4) return null;
+    }
+    var alpha: f32 = 1;
+    if (parts.next()) |slash| {
+        if (!std.mem.eql(u8, slash, "/")) return null;
+        var t = parts.next() orelse return null;
+        var scale: f32 = 1;
+        if (std.mem.endsWith(u8, t, "%")) {
+            t = t[0 .. t.len - 1];
+            scale = 0.01;
+        }
+        alpha = (std.fmt.parseFloat(f32, t) catch return null) * scale;
+        if (!std.math.isFinite(alpha)) return null;
+        if (parts.next() != null) return null;
+    }
+    const a: u8 = @intFromFloat(@round(std.math.clamp(alpha, 0, 1) * 255));
+    return if (lch) Color.fromOklch(.{ .l = v[0], .c = v[1], .h = v[2] }, a) else Color.fromOklab(.{ .l = v[0], .a = v[1], .b = v[2] }, a);
+}
+
+test "#1156: a conic background and layers read from a styles file and written back" {
+    var s = try Styles.load(testing.allocator,
+        \\.{ .styles = .{ .ring = .{ .shadows = .{.{ .blur = 2, .color = "#000000" }}, .layers = .{ .{ .conic = .{ .angle = 90, .stops = .{ .{ .offset = 0, .color = "#ff0000" }, .{ .offset = 1, .color = "#0000ff" } } } } } } } }
+    , null);
+    defer s.deinit();
+    const r = s.get("ring").?;
+    try testing.expectEqual(@as(usize, 1), r.layers.len);
+    try testing.expectEqual(@as(f32, 90), r.layers[0].conic.angle);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try s.write(&out.writer);
+    var again = try Styles.load(testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expectEqual(@as(f32, 90), again.get("ring").?.layers[0].conic.angle);
+}
+
+test "#1152: tokens named in colors, styles composed by name, a default style per kind; a missing token refused" {
+    var s = try Styles.load(testing.allocator,
+        \\.{ .tokens = .{ .brand = "#3584e4" },
+        \\  .styles = .{ .card = .{ .radius = 12, .shadows = .{.{ .blur = 4, .color = "$brand" }} }, .loud = .{ .control_height = 40 } },
+        \\  .kinds = .{ .button = .{ .radius = 4 } } }
+    , null);
+    defer s.deinit();
+    const both = s.get("card loud").?;
+    try testing.expectEqual(@as(?f32, 12), both.radius);
+    try testing.expectEqual(Color.hex(0x3584e4), both.shadows[0].color);
+    try testing.expectEqual(@as(?f32, 40), both.control_height);
+    try testing.expect(s.get("card nope") == null);
+    try testing.expectEqual(@as(?f32, 4), s.forKind("button").?.radius);
+    try testing.expect(s.forKind("label") == null);
+    // Written and read back: the kinds kept (tokens written as colors).
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try s.write(&out.writer);
+    var again = try Styles.load(testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expectEqual(@as(?f32, 4), again.forKind("button").?.radius);
+    try refused(".{ .styles = .{ .card = .{ .colors = .{ .surface = \"$nope\" } } } }", error.InvalidStyle, "no token");
+    try refused(".{ .tokens = .{ .brand = \"blue\" } }", error.InvalidStyle, "a token is a color");
+}
+
+test "#1150: oklch() and oklab() colors in a styles file" {
+    try std.testing.expectEqual(Color.hex(0xffffff), parseColor("oklch(1 0 0)").?);
+    const red = parseColor("oklch(62.8% 0.2577 29.23deg)").?;
+    try std.testing.expect(red.r >= 253 and red.g <= 3 and red.b <= 3);
+    try std.testing.expectEqual(@as(u8, 128), parseColor("oklab(0.5 0 0 / 50%)").?.a);
+    for ([_][]const u8{ "oklch(1 0)", "oklch(a b c)", "oklch(1 0 0 0)", "oklch(1 0 0 / )", "oklch(nan 0 0)", "oklab(1 0 0 / 1 2)", "oklch(" }) |bad| {
+        try std.testing.expect(parseColor(bad) == null);
+    }
 }
 
 /// Whether `n` is a style's name: 1 to `max_name` letters, digits and
@@ -402,6 +567,45 @@ fn same(comptime T: type, a: T, b: T) bool {
 
 /// Writes `v` as ZON: colors as strings, enum arrays by key, struct
 /// fields at their defaults left out.
+/// `v`'s fields that differ from `base`'s into `s`: structs (not
+/// `EnumArray`s) by their own fields again, so a theme's file holds only
+/// what it changes of its preset.
+// ponytail: an optional the preset sets can't be written back as null
+// (null is "the preset's" when read); a `none` value if a theme needs it.
+fn putFields(ser: *Serializer, s: *Serializer.Struct, v: anytype, base: @TypeOf(v)) Serializer.Error!void {
+    const T = @TypeOf(v);
+    inline for (@typeInfo(T).@"struct".field_names) |n| {
+        const F = @FieldType(T, n);
+        const x = @field(v, n);
+        const b = @field(base, n);
+        if (!same(F, x, b)) {
+            try s.fieldPrefix(n);
+            if (comptime @typeInfo(F) == .@"struct" and !isEnumArray(F) and F != Color) {
+                var inner = try ser.beginStruct(.{});
+                try putFields(ser, &inner, x, b);
+                try inner.end();
+            } else if (comptime isEnumArray(F)) {
+                var inner = try ser.beginStruct(.{});
+                inline for (comptime std.meta.fieldNames(F.Key)) |k| {
+                    const key = @field(F.Key, k);
+                    if (!same(F.Value, x.get(key), b.get(key))) {
+                        try inner.fieldPrefix(k);
+                        // An entry of fields (a syntax token's style)
+                        // against the preset's own: `bold = false` over a
+                        // bold preset is written.
+                        if (comptime @typeInfo(F.Value) == .@"struct" and F.Value != Color) {
+                            var entry = try ser.beginStruct(.{});
+                            try putFields(ser, &entry, x.get(key), b.get(key));
+                            try entry.end();
+                        } else try put(ser, x.get(key));
+                    }
+                }
+                try inner.end();
+            } else try put(ser, x);
+        }
+    }
+}
+
 fn put(ser: *Serializer, v: anytype) Serializer.Error!void {
     const T = @TypeOf(v);
     if (T == Color) {
@@ -462,19 +666,66 @@ const Cx = struct {
     zoir: *Zoir,
     diag: std.zon.parse.Diagnostics = .{ .errors = &.{} },
 
-    const Top = struct { theme: ?Zoir.Node.Index = null, styles: ?Zoir.Node.Index = null };
+    /// #1152: the file's tokens, `"$name"` in any color (names as a
+    /// style's).
+    tokens: []const Token = &.{},
+
+    const Token = struct { name: []const u8, color: Color };
+    const Top = struct { theme: ?Zoir.Node.Index = null, styles: ?Zoir.Node.Index = null, tokens: ?Zoir.Node.Index = null, kinds: ?Zoir.Node.Index = null };
 
     fn read(cx: *Cx, s: *Styles) LoadError!void {
         const top = try cx.parse(Top, .root);
+        if (top.tokens) |n| try cx.readTokens(n);
         if (top.theme) |n| {
-            const t = try cx.real(Theme, try cx.parse(In(Theme), n));
+            const tin = try cx.parse(ThemeIn, n);
+            var part: Partial(Theme) = undefined;
+            inline for (@typeInfo(Partial(Theme)).@"struct".field_names) |name| @field(part, name) = @field(tin, name);
+            const base: Theme = switch (tin.base orelse .light) {
+                .light => .light,
+                .dark => .dark,
+            };
+            const t = try cx.overlay(Theme, base, part);
             var at: Path = .{};
             try cx.check(Theme, t, n, &at);
             s.theme = t;
         }
+        if (top.kinds) |k| {
+            const got = try cx.named(k);
+            s.kind_names = got.names;
+            s.kind_styles = got.styles;
+        }
         const n = top.styles orelse return;
+        const got = try cx.named(n);
+        s.names = got.names;
+        s.styles = got.styles;
+    }
+
+    /// #1152: `.tokens = .{ .brand = "oklch(...)" }`: colors by name.
+    fn readTokens(cx: *Cx, n: Zoir.Node.Index) LoadError!void {
         const lit = switch (n.get(cx.zoir)) {
             .empty_literal => return,
+            .struct_literal => |l| l,
+            else => return cx.fail(n, error.Malformed, "expected tokens by name: .{{ .brand = \"#3584e4\" }}", .{}),
+        };
+        if (lit.names.len > max_styles) return cx.fail(n, error.TooMany, "more than {d} tokens", .{max_styles});
+        const out = try cx.a.alloc(Token, lit.names.len);
+        for (lit.names, out, 0..) |nm, *t, i| {
+            const node = lit.vals.at(@intCast(i));
+            const text = nm.get(cx.zoir);
+            if (!validName(text)) return cx.fail(node, error.InvalidStyle, "a token's name is 1 to {d} letters, digits and underscores, not starting with a digit", .{max_name});
+            const v = switch (node.get(cx.zoir)) {
+                .string_literal => |x| x,
+                else => "",
+            };
+            t.* = .{ .name = try cx.a.dupe(u8, text), .color = parseColor(v) orelse return cx.fail(node, error.InvalidStyle, "a token is a color: \"#rrggbb\", \"oklch(...)\"", .{}) };
+        }
+        cx.tokens = out;
+    }
+
+    /// Styles by name, as `.styles` and `.kinds` hold them.
+    fn named(cx: *Cx, n: Zoir.Node.Index) LoadError!struct { names: []const []const u8, styles: []const Style } {
+        const lit = switch (n.get(cx.zoir)) {
+            .empty_literal => return .{ .names = &.{}, .styles = &.{} },
             .struct_literal => |l| l,
             else => return cx.fail(n, error.Malformed, "expected styles by name: .{{ .card = .{{ ... }} }}", .{}),
         };
@@ -491,8 +742,35 @@ const Cx = struct {
             _ = at.push(text);
             try cx.check(Style, st.*, node, &at);
         }
-        s.names = names;
-        s.styles = styles;
+        return .{ .names = names, .styles = styles };
+    }
+
+    /// `base` with what `v` gives laid over it, field by field, nested
+    /// structs too; a leaf it gives read as `real` does.
+    fn overlay(cx: *Cx, comptime T: type, base: T, v: Partial(T)) LoadError!T {
+        if (T == Color) return cx.real(Color, v);
+        switch (@typeInfo(T)) {
+            .@"struct" => |st| {
+                var out = base;
+                if (comptime isEnumArray(T)) {
+                    inline for (comptime std.meta.fieldNames(T.Key)) |n| if (@field(v, n)) |x| {
+                        const k = @field(T.Key, n);
+                        out.set(k, try cx.overlay(T.Value, base.get(k), x));
+                    };
+                    return out;
+                }
+                inline for (st.field_names) |n| {
+                    const F = @FieldType(T, n);
+                    if (comptime @typeInfo(F) == .optional) {
+                        if (@field(v, n) != null) @field(out, n) = try cx.real(F, @field(v, n));
+                    } else if (@field(v, n)) |x| {
+                        @field(out, n) = try cx.overlay(F, @field(base, n), x);
+                    }
+                }
+                return out;
+            },
+            else => return cx.real(T, v),
+        }
     }
 
     /// `node` read as a `T`.
@@ -531,7 +809,11 @@ const Cx = struct {
                 .string_literal => |t| t,
                 else => "",
             };
-            return parseColor(text) orelse cx.fail(v, error.InvalidStyle, "expected a color: \"#rgb\", \"#rrggbb\" or \"#rrggbbaa\"", .{});
+            if (text.len > 1 and text[0] == '$') {
+                for (cx.tokens) |t| if (std.mem.eql(u8, t.name, text[1..])) return t.color;
+                return cx.fail(v, error.InvalidStyle, "no token of that name: {s}", .{text});
+            }
+            return parseColor(text) orelse cx.fail(v, error.InvalidStyle, "expected a color: \"#rgb\", \"#rrggbb\", \"#rrggbbaa\", \"oklch(...)\" or a token, \"$name\"", .{});
         }
         if (comptime !hasColor(T)) return v;
         switch (@typeInfo(T)) {
@@ -922,4 +1204,45 @@ test "#957: bounds at their edges: a 64-byte name taken, 65 refused; a scale or 
     try refused(".{ .styles = .{ ." ++ long ++ "a = .{} } }", error.InvalidStyle, null);
     try refused(".{ .styles = .{ .s = .{ .transform = .{ .scale = .{ -17, 1 } } } } }", error.InvalidStyle, "scale");
     try refused(".{ .styles = .{ .s = .{ .states = .{ .hover = .{ .opacity = -0.5 } } } } }", error.InvalidStyle, "opacity");
+}
+
+test "#1158: a theme names what it changes of a preset: the rest is the preset's, light by default, nested fields too" {
+    var s = try Styles.load(testing.allocator, ".{ .theme = .{ .colors = .{ .accent = \"#e01b24\" } } }", null);
+    defer s.deinit();
+    var want = Theme.light;
+    want.colors.accent = .hex(0xe01b24);
+    try testing.expect(same(Theme, want, s.theme.?));
+    // Its spacing and code colors the preset's, not zero or missing.
+    try testing.expectEqual(Theme.light.spacing, s.theme.?.spacing);
+
+    var d = try Styles.load(testing.allocator, ".{ .theme = .{ .base = .dark, .spacing = .{ .md = 12 }, .syntax = .{ .keyword = .{ .bold = true } } } }", null);
+    defer d.deinit();
+    var dw = Theme.dark;
+    dw.spacing.md = 12;
+    dw.syntax.getPtr(.keyword).bold = true;
+    try testing.expect(same(Theme, dw, d.theme.?));
+
+    // Written back: the base named, only what differs from it.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try d.write(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), ".base=.dark") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), ".background") == null);
+    var again = try Styles.load(testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expect(same(Theme, dw, again.theme.?));
+
+    // A preset's bold heading turned off survives writing and reading.
+    var h = try Styles.load(testing.allocator, ".{ .theme = .{ .base = .dark, .syntax = .{ .heading = .{ .bold = false } } } }", null);
+    defer h.deinit();
+    try testing.expect(!h.theme.?.syntax.get(.heading).bold);
+    var hout: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer hout.deinit();
+    try h.write(&hout.writer);
+    var hagain = try Styles.load(testing.allocator, hout.written(), null);
+    defer hagain.deinit();
+    try testing.expect(!hagain.theme.?.syntax.get(.heading).bold);
+
+    // A base that isn't one is refused.
+    try testing.expectError(error.ParseZon, Styles.load(testing.allocator, ".{ .theme = .{ .base = .sepia } }", null));
 }

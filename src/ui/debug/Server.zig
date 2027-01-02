@@ -129,6 +129,11 @@ const sock = @import("sock.zig");
 const Events = @import("events.zig");
 const Values = @import("Values.zig");
 const Methods = @import("Methods.zig");
+const Counts = @import("../core/counts.zig").Counts;
+const Overlay = @import("../core/Ui.zig").Overlay;
+const Profile = @import("../core/profile.zig").Profile;
+const inspect = @import("../core/inspect.zig");
+const Inspector = inspect.Inspector;
 const action = @import("../core/action.zig");
 
 /// What `note` takes (#943).
@@ -192,6 +197,31 @@ pid: i32 = 0,
 /// The app's values the console reads and sets (#946, `Ui.values`):
 /// `run` sets it before each poll.
 values: ?*Values = null,
+/// #1140: the diagnostics the app raised lately (`Ui.diagnostics`), for
+/// `diagnostics`; set by `Ui.run` before each poll.
+diagnostics: ?*const @import("../core/diagnostic.zig").Recent = null,
+/// #1143: the build counts (`Ui.counts`) and the overlay (`Ui.overlay`),
+/// for `counts` and `overlay`; set by `Ui.run` before each poll.
+counts: ?*Counts = null,
+overlay: ?*Overlay = null,
+/// #1145: the frames' times (`Ui.frame_times`), for `perf`.
+frame_times: ?*const @import("../core/stats.zig").FrameTimes = null,
+/// #1146: the inspector and the input routing (`Ui.inspector`,
+/// `Ui.input`), for `inspect`.
+inspector: ?*Inspector = null,
+input: ?*const @import("../core/input.zig").Input = null,
+/// #1144: the profile (`Ui.profile`), for `profile`; set by `Ui.run`.
+profile: ?*Profile = null,
+/// #1149: `dev_quit` asked: `Ui.run` writes the dev state and returns.
+quit_asked: bool = false,
+/// #1149: the failing build's output `zui dev` sent (`dev_error`), shown
+/// over the app until a build works; cut at `max_dev_error`.
+dev_error: [max_dev_error]u8 = undefined,
+dev_error_len: usize = 0,
+/// Bumped at each `dev_error`: a frame shows it.
+dev_error_serial: u32 = 0,
+/// The overlay changed since `Ui.run` last looked: a frame shows it.
+overlay_changed: bool = false,
 /// The app's own methods (#1027, `Ui.methods`): `run` sets it before
 /// each poll.
 methods: ?*Methods = null,
@@ -411,14 +441,50 @@ pub const Mode = enum {
     never,
 };
 
+/// #1148: whether a server `wanted` starts read-only: in a build that
+/// isn't Debug, unless the app allows it (`Mode.allow`) and the
+/// variable says `ZUI_DEBUG=write`.
+pub fn startsReadOnly(mode: Mode, debug_build: bool, env: *const std.process.Environ.Map) bool {
+    if (debug_build) return false;
+    const v = env.get("ZUI_DEBUG") orelse return true;
+    return !(mode == .allow and std.mem.eql(u8, v, "write"));
+}
+
+/// #1149: the build error `zui dev` sent; empty none.
+pub fn devError(s: *const Server) []const u8 {
+    return s.dev_error[0..s.dev_error_len];
+}
+
+/// At most what a `dev_error` keeps.
+pub const max_dev_error = 4096;
+
+/// #1148: how many clients are connected.
+pub fn clientCount(s: *const Server) usize {
+    var n: usize = 0;
+    for (s.clients) |slot| n += @intFromBool(slot != null);
+    return n;
+}
+
+test "#1148: a release build's server starts read-only unless ZUI_DEBUG=write" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("ZUI_DEBUG", "1");
+    try std.testing.expect(!startsReadOnly(.auto, true, &env));
+    try std.testing.expect(startsReadOnly(.auto, false, &env));
+    try std.testing.expect(wanted(.auto, false, &env)); // started, read-only
+    try env.put("ZUI_DEBUG", "write");
+    try std.testing.expect(startsReadOnly(.auto, false, &env)); // the app didn't allow it
+    try std.testing.expect(!startsReadOnly(.allow, false, &env));
+}
+
 /// Whether `ZUI_DEBUG` in `env` starts a server: set, not empty and not
 /// "0", and `mode` lets it (`debug_build`: a Debug build).
 pub fn wanted(mode: Mode, debug_build: bool, env: *const std.process.Environ.Map) bool {
     const v = env.get("ZUI_DEBUG") orelse return false;
     if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+    _ = debug_build; // #1148: a release build's starts read-only (`startsReadOnly`)
     return switch (mode) {
-        .auto => debug_build,
-        .allow => true,
+        .auto, .allow => true,
         .never => false,
     };
 }
@@ -1012,10 +1078,24 @@ fn eventParams(params: ?std.json.ObjectMap, f: *EventFilter, last: *?usize, foll
 /// Answers `events` (#943): those kept (text never), then (with
 /// `follow`) the client follows from there.
 fn eventsRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    return s.eventsOf(client, id, params, null);
+}
+
+/// #1142: `frames {window?, last?, follow?}`: the `events` stream's
+/// frames alone (times by phase, why each was built, its slowest phase).
+fn framesRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    return s.eventsOf(client, id, params, .frame);
+}
+
+fn eventsOf(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap, only: ?Events.Kind) error{OutOfMemory}!bool {
     var filter: EventFilter = .{};
     var last: ?usize = null;
     var follows = false;
     if (!eventParams(params, &filter, &last, &follows)) return s.invalid(client, id);
+    if (only) |k| {
+        if (params) |p| if (p.get("kinds") != null) return s.invalid(client, id);
+        filter.kinds = .initMany(&.{k});
+    }
     // Text typed before the client asked isn't told: only what comes
     // while it follows.
     var past = filter;
@@ -1390,6 +1470,38 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyResult(client, id, About{ .app_id = s.appId(), .pid = s.pid, .title = title, .windows = targets.len });
         return false;
     }
+    if (std.mem.eql(u8, m, "counts")) return s.countsRequest(client, id, arena, params);
+    if (std.mem.eql(u8, m, "overlay")) return s.overlayRequest(client, id, params);
+    if (std.mem.eql(u8, m, "profile")) return s.profileRequest(client, id, arena, params);
+    if (std.mem.eql(u8, m, "perf")) return s.perfRequest(client, id, arena, params);
+    if (std.mem.eql(u8, m, "dev_error")) {
+        // #1149: a failing build's output, shown over the app; empty
+        // clears it. A write.
+        const text = string(params, "text") orelse return s.invalid(client, id);
+        if (!std.unicode.utf8ValidateSlice(text)) return s.invalid(client, id);
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+        var n = @min(text.len, max_dev_error);
+        while (n > 0 and n < text.len and (text[n] & 0xc0) == 0x80) n -= 1;
+        @memcpy(s.dev_error[0..n], text[0..n]);
+        s.dev_error_len = n;
+        s.dev_error_serial +%= 1;
+        try s.replyResult(client, id, true);
+        return true;
+    }
+    if (std.mem.eql(u8, m, "dev_quit")) {
+        // #1149: `zui dev`'s restart: the app writes its dev state and
+        // ends `run`, as a close would. A write.
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+        s.quit_asked = true;
+        try s.replyResult(client, id, true);
+        return true;
+    }
+    if (std.mem.eql(u8, m, "diagnostics")) {
+        try s.replyResult(client, id, DiagnosticList{ .recent = s.diagnostics });
+        return false;
+    }
     if (std.mem.eql(u8, m, "values")) {
         try s.replyResult(client, id, ValueList{ .values = s.values });
         return false;
@@ -1408,6 +1520,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     if (std.mem.startsWith(u8, m, Methods.prefix)) return s.appMethod(client, id, arena, m, req.object.get("params"));
     if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
     if (std.mem.eql(u8, m, "events")) return s.eventsRequest(client, id, params);
+    if (std.mem.eql(u8, m, "frames")) return s.framesRequest(client, id, params);
     if (std.mem.eql(u8, m, "wait_idle")) {
         const notified = id orelse return false; // nobody to answer
         const owned = try s.gpa.dupe(u8, notified);
@@ -1429,6 +1542,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyResult(client, id, Tree{ .nodes = target.nodes });
         return false;
     }
+    if (std.mem.eql(u8, m, "inspect")) return s.inspectRequest(client, id, params, target.id, target.nodes);
     if (std.mem.eql(u8, m, "actions")) {
         try s.replyResult(client, id, ActList{ .acts = s.actsFor(target.id) });
         return false;
@@ -1458,9 +1572,11 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         const x = number(params, "x") orelse return s.invalid(client, id);
         const y = number(params, "y") orelse return s.invalid(client, id);
         const button: Event.MouseButton = if (string(params, "button")) |b| std.meta.stringToEnum(Event.MouseButton, b) orelse return s.invalid(client, id) else .left;
+        // Held with its modifiers (a Shift-click, replayed).
+        const mods = modsOf(params) orelse return s.invalid(client, id);
         window.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
-        window.inject(.{ .pointer_button = .{ .button = button, .pressed = true, .x = x, .y = y } });
-        window.inject(.{ .pointer_button = .{ .button = button, .pressed = false, .x = x, .y = y } });
+        window.inject(.{ .pointer_button = .{ .button = button, .pressed = true, .x = x, .y = y, .mods = mods } });
+        window.inject(.{ .pointer_button = .{ .button = button, .pressed = false, .x = x, .y = y, .mods = mods } });
     } else if (std.mem.eql(u8, m, "type")) {
         const text = string(params, "text") orelse return s.invalid(client, id);
         if (text.len > max_text or !std.unicode.utf8ValidateSlice(text)) return s.invalid(client, id);
@@ -1604,6 +1720,231 @@ fn has(params: ?std.json.ObjectMap, name: []const u8) bool {
     return if (params) |p| p.get(name) != null else false;
 }
 
+/// A bool param: `.absent` when not given, `.bad` when not a bool.
+fn boolParam(params: ?std.json.ObjectMap, name: []const u8) union(enum) { absent, bad, v: bool } {
+    const p = params orelse return .absent;
+    const v = p.get(name) orelse return .absent;
+    return if (v == .bool) .{ .v = v.bool } else .bad;
+}
+
+/// #1143: `counts {on?, reset?}`: turns counting on or off, resets it,
+/// then answers `{on, frames, dropped, nodes: [{id, kind, text, built,
+/// skipped, ns}]}`, the most built first.
+fn countsRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    const on = boolParam(params, "on");
+    const reset = boolParam(params, "reset");
+    if (on == .bad or reset == .bad) return s.invalid(client, id);
+    const c = s.counts orelse return s.fail(client, id, -32000, "no counts in this app");
+    // Turning counting on or off, or resetting it, is a write; reading isn't.
+    if (on == .v or reset == .v) {
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+    }
+    switch (on) {
+        .v => |v| c.set(v),
+        else => {},
+    }
+    if (reset == .v and reset.v) c.reset();
+    try s.replyResult(client, id, .{ .on = c.on, .frames = c.frames, .dropped = c.dropped, .nodes = try c.list(arena) });
+    return false;
+}
+
+/// #1144: `profile {action: "start"|"stop", budget_ms?}`: start drops a
+/// last one and starts another; stop answers `{summary, trace}` (the
+/// Chrome trace as an object), `budget_ms` (1 to 10000, default 16.7)
+/// the summary's budget.
+fn profileRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    const what = string(params, "action") orelse return s.invalid(client, id);
+    var budget: f64 = @import("../core/profile.zig").default_budget_ms;
+    if (params.?.get("budget_ms")) |b| budget = switch (b) {
+        .integer => |n| @floatFromInt(n),
+        .float => |x| x,
+        else => return s.invalid(client, id),
+    };
+    if (!(budget >= 1 and budget <= 10_000)) return s.invalid(client, id);
+    const p = s.profile orelse return s.fail(client, id, -32000, "no profile in this app");
+    if (std.mem.eql(u8, what, "start")) {
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+        p.start(0);
+        try s.replyResult(client, id, .{ .on = true });
+        return false;
+    }
+    if (!std.mem.eql(u8, what, "stop")) return s.invalid(client, id);
+    // Stopping ends a recording someone started: a write too.
+    if (!try s.mayWrite(client, id)) return false;
+    s.wrote(client);
+    p.stop();
+    var trace: std.Io.Writer.Allocating = .init(arena);
+    p.write(&trace.writer) catch return error.OutOfMemory;
+    try s.replyResult(client, id, .{ .summary = p.summary(budget), .trace = Raw{ .json = trace.written() } });
+    return false;
+}
+
+/// #1146: `inspect {on?, x?, y?, window?}`: `on` starts or ends pick
+/// mode (the builder's nodes recorded each frame); `x, y` (window pixels)
+/// picks from the last frame shown: `{on, node, region, semantic, state}`,
+/// each null when nothing's there. `on` is refused to read-only clients;
+/// a pick isn't.
+fn inspectRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap, window: u32, nodes: []const semantics.Node) error{OutOfMemory}!bool {
+    const ins = s.inspector orelse return s.fail(client, id, -32000, "no inspector in this app");
+    const on = boolParam(params, "on");
+    const x = numberParam(params, "x");
+    const y = numberParam(params, "y");
+    if (on == .bad or x == .bad or y == .bad or (x == .v) != (y == .v)) return s.invalid(client, id);
+    // Pick mode on or off is a write (it records every frame); a pick
+    // reads only.
+    if (on == .v) {
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+        ins.set(on.v);
+    }
+    if (x != .v) {
+        try s.replyResult(client, id, .{ .on = ins.on });
+        // Pick mode just on: a frame records the nodes to pick from.
+        return on == .v and on.v;
+    }
+    const px = x.v;
+    const py = y.v;
+    const node = if (window == 0) ins.nodeAt(px, py) else null;
+    // Regions and input state are the main window's alone (another's
+    // are swapped in only to build its frames): none for another.
+    const in = if (window == 0) s.input else null;
+    const region = if (in) |i| inspect.regionAt(i.regions.items, px, py) else null;
+    const sem = inspect.semanticAt(nodes, px, py);
+    try s.replyResult(client, id, Inspected{ .on = ins.on, .node = node, .region = region, .semantic = if (sem) |k| &nodes[k] else null, .semantic_index = sem, .nodes = nodes, .input = in });
+    return false;
+}
+
+/// A number param: `.absent`, `.bad` (not a finite number), or its value.
+fn numberParam(params: ?std.json.ObjectMap, name: []const u8) union(enum) { absent, bad, v: f32 } {
+    const p = params orelse return .absent;
+    const v = p.get(name) orelse return .absent;
+    const f: f64 = switch (v) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        else => return .bad,
+    };
+    if (!std.math.isFinite(f) or @abs(f) > 1e7) return .bad;
+    return .{ .v = @floatCast(f) };
+}
+
+const Inspected = struct {
+    on: bool,
+    node: ?inspect.Picked,
+    region: ?@import("../core/input.zig").Region,
+    semantic: ?*const semantics.Node,
+    /// Its place in the tree `tree` gives (its ancestors by `parent`).
+    semantic_index: ?usize = null,
+    /// The tree it's in, this snapshot's: its ancestors' roles and labels
+    /// written with it (`ancestors`), so a client tells whether it lies
+    /// inside a node it named without a second read.
+    nodes: []const semantics.Node = &.{},
+    input: ?*const @import("../core/input.zig").Input,
+
+    pub fn jsonStringify(x: Inspected, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("on");
+        try w.write(x.on);
+        try w.objectField("node");
+        if (x.node) |n| {
+            try w.write(.{ .kind = n.kind, .style = n.style[0..n.style_len], .text = n.text[0..n.text_len], .id = n.path, .rect = n.rect });
+        } else try w.write(null);
+        try w.objectField("region");
+        if (x.region) |r| {
+            try w.write(.{ .id = @backingInt(r.id), .rect = r.rect, .sense = r.sense });
+        } else try w.write(null);
+        try w.objectField("semantic");
+        if (x.semantic) |n| {
+            try w.beginObject();
+            try w.objectField("role");
+            try w.write(@tagName(n.role));
+            try w.objectField("label");
+            try w.write(n.label);
+            try w.objectField("value");
+            try w.write(n.value);
+            try w.objectField("description");
+            try w.write(n.description);
+            try w.objectField("state");
+            try w.write(n.state);
+            try w.objectField("bounds");
+            try w.write(n.bounds);
+            try w.objectField("index");
+            try w.write(x.semantic_index);
+            try w.objectField("ancestors");
+            try w.beginArray();
+            var at = if (x.semantic_index) |k| if (k < x.nodes.len) x.nodes[k].parent else null else null;
+            var steps: usize = 0;
+            while (at) |p| : (steps += 1) {
+                if (p >= x.nodes.len or steps > x.nodes.len) break;
+                try w.write(.{ .role = @tagName(x.nodes[p].role), .label = x.nodes[p].label });
+                at = x.nodes[p].parent;
+            }
+            try w.endArray();
+            try w.endObject();
+        } else try w.write(null);
+        try w.objectField("state");
+        if (x.region) |r| if (x.input) |in| {
+            try w.write(.{ .hovered = in.hovered == r.id, .pressed = in.active == r.id, .focused = in.focused == r.id });
+        } else try w.write(null) else try w.write(null);
+        try w.endObject();
+    }
+};
+
+/// #1145: `perf {budget_ms?}`: the performance audit of the frames kept,
+/// `{items: [diagnostic JSON]}`.
+fn perfRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    var opts: @import("../core/perf_audit.zig").Options = .{};
+    if (params) |p| if (p.get("budget_ms")) |b| {
+        opts.budget_ms = switch (b) {
+            .integer => |n| @floatFromInt(n),
+            .float => |x| x,
+            else => return s.invalid(client, id),
+        };
+    };
+    if (!(opts.budget_ms >= 1 and opts.budget_ms <= 10_000)) return s.invalid(client, id);
+    const times = s.frame_times orelse return s.fail(client, id, -32000, "no frames in this app");
+    const found = try @import("../core/perf_audit.zig").ofTimes(arena, times, opts);
+    try s.replyResult(client, id, PerfList{ .items = found });
+    return false;
+}
+
+const PerfList = struct {
+    items: []const @import("../core/diagnostic.zig").Diagnostic,
+
+    pub fn jsonStringify(x: PerfList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("items");
+        try w.beginArray();
+        for (x.items) |d| {
+            try w.beginWriteRaw();
+            d.writeJson(w.writer) catch return error.WriteFailed;
+            w.endWriteRaw();
+        }
+        try w.endArray();
+        try w.endObject();
+    }
+};
+
+/// #1143: `overlay {damage?, widgets?}`: what's outlined over each frame
+/// shown; answers the overlay as it is then.
+fn overlayRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    const damage = boolParam(params, "damage");
+    const widgets = boolParam(params, "widgets");
+    if (damage == .bad or widgets == .bad) return s.invalid(client, id);
+    const o = s.overlay orelse return s.fail(client, id, -32000, "no overlay in this app");
+    // Changing what's drawn over the app is a write; reading isn't.
+    if (damage == .v or widgets == .v) {
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+    }
+    if (damage == .v) o.damage = damage.v;
+    if (widgets == .v) o.widgets = widgets.v;
+    s.overlay_changed = s.overlay_changed or damage == .v or widgets == .v;
+    try s.replyResult(client, id, o.*);
+    return false;
+}
+
 fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const v = (params orelse return null).get(name) orelse return null;
     return if (v == .string) v.string else null;
@@ -1643,6 +1984,26 @@ const ValueJson = struct {
             try w.objectField("cut");
             try w.write(true);
         }
+        try w.endObject();
+    }
+};
+
+/// #1140: `diagnostics`' answer: `{total, items: [diagnostic JSON]}`.
+const DiagnosticList = struct {
+    recent: ?*const @import("../core/diagnostic.zig").Recent,
+
+    pub fn jsonStringify(x: DiagnosticList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("total");
+        try w.write(if (x.recent) |r| r.total else 0);
+        try w.objectField("items");
+        try w.beginArray();
+        if (x.recent) |r| for (r.slice()) |*st| {
+            try w.beginWriteRaw();
+            st.diagnostic().writeJson(w.writer) catch return error.WriteFailed;
+            w.endWriteRaw();
+        };
+        try w.endArray();
         try w.endObject();
     }
 };

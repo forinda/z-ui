@@ -44,6 +44,12 @@ test "initialize names the server and offers tools; notifications get no reply" 
     try testing.expectEqualStrings(mcp.protocol_version, old.object.get("result").?.object.get("protocolVersion").?.string);
 }
 
+/// The tool `name` in a tools/list reply.
+fn tool(tools: []const std.json.Value, name: []const u8) std.json.ObjectMap {
+    for (tools) |t| if (std.mem.eql(u8, t.object.get("name").?.string, name)) return t.object;
+    @panic("no such tool");
+}
+
 test "tools/list describes every debug method with an input schema" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -51,13 +57,8 @@ test "tools/list describes every debug method with an input schema" {
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
     const tools = r.object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(18, tools.len);
-    try testing.expectEqualStrings("audit", tools[8].object.get("name").?.string);
-    try testing.expectEqualStrings("windows", tools[9].object.get("name").?.string);
-    try testing.expectEqualStrings("logs", tools[10].object.get("name").?.string);
-    try testing.expectEqualStrings("events", tools[11].object.get("name").?.string);
-    try testing.expectEqualStrings("about", tools[12].object.get("name").?.string);
-    for ([_][]const u8{ "actions", "fire", "values", "get", "set" }, 13..) |name, k| try testing.expectEqualStrings(name, tools[k].object.get("name").?.string);
+    try testing.expectEqual(25, tools.len);
+    for ([_][]const u8{ "screenshot", "tree", "click", "type", "key", "scroll", "stats", "wait_idle", "audit", "windows", "logs", "events", "frames", "counts", "overlay", "profile", "perf", "inspect", "diagnostics", "about", "actions", "fire", "values", "get", "set" }, tools) |name, t| try testing.expectEqualStrings(name, t.object.get("name").?.string);
     for (tools) |t| {
         try testing.expect(t.object.get("description").?.string.len > 0);
         try testing.expectEqualStrings("object", t.object.get("inputSchema").?.object.get("type").?.string);
@@ -70,7 +71,7 @@ test "#942: logs is forwarded with its filters; its schema offers no follow" {
     const arena = arena_state.allocator();
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
-    const logs = r.object.get("result").?.object.get("tools").?.array.items[10].object;
+    const logs = tool(r.object.get("result").?.object.get("tools").?.array.items, "logs");
     const props = logs.get("inputSchema").?.object.get("properties").?.object;
     try testing.expect(props.get("level") != null and props.get("scopes") != null and props.get("last") != null);
     try testing.expect(props.get("follow") == null);
@@ -86,7 +87,7 @@ test "#943: events is forwarded with its kinds, window and last; its schema offe
     const arena = arena_state.allocator();
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
-    const events = r.object.get("result").?.object.get("tools").?.array.items[11].object;
+    const events = tool(r.object.get("result").?.object.get("tools").?.array.items, "events");
     const props = events.get("inputSchema").?.object.get("properties").?.object;
     try testing.expect(props.get("kinds") != null and props.get("window") != null and props.get("last") != null);
     try testing.expect(props.get("follow") == null);
@@ -103,7 +104,7 @@ test "#946: the console's tools: set's value of any kind and fire's name are for
     const arena = arena_state.allocator();
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
-    const set = r.object.get("result").?.object.get("tools").?.array.items[17].object;
+    const set = tool(r.object.get("result").?.object.get("tools").?.array.items, "set");
     const schema = set.get("inputSchema").?.object;
     try testing.expectEqual(2, schema.get("required").?.array.items.len);
     const value = schema.get("properties").?.object.get("value").?.object;
@@ -126,7 +127,11 @@ test "#562: every tool but windows and stats takes a window; it is forwarded as 
     for (r.object.get("result").?.object.get("tools").?.array.items) |t| {
         const name = t.object.get("name").?.string;
         const props = t.object.get("inputSchema").?.object.get("properties").?.object;
-        const takes = !std.mem.eql(u8, name, "windows") and !std.mem.eql(u8, name, "stats") and !std.mem.eql(u8, name, "wait_idle") and !std.mem.eql(u8, name, "logs") and !std.mem.eql(u8, name, "about") and !std.mem.eql(u8, name, "values") and !std.mem.eql(u8, name, "get") and !std.mem.eql(u8, name, "set");
+        // The app's as a whole: no window.
+        const global = [_][]const u8{ "windows", "stats", "wait_idle", "logs", "about", "values", "get", "set", "counts", "overlay", "profile", "perf", "diagnostics" };
+        const takes = for (global) |g| {
+            if (std.mem.eql(u8, name, g)) break false;
+        } else true;
         try testing.expectEqual(takes, props.get("window") != null);
         if (takes) try testing.expectEqualStrings("integer", props.get("window").?.object.get("type").?.string);
     }
@@ -319,11 +324,11 @@ test "#1027: the app's methods are tools after zui's, named as MCP takes names; 
     var w: WithMethods = .{};
     const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &w)).?;
     const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(20, tools.len); // zui's 18, then the two good ones once
-    try testing.expectEqualStrings("app-document", tools[18].object.get("name").?.string);
-    try testing.expectEqualStrings("The open document.", tools[18].object.get("description").?.string);
-    try testing.expectEqualStrings("app-set_zoom", tools[19].object.get("name").?.string);
-    try testing.expectEqualStrings("integer", tools[19].object.get("inputSchema").?.object.get("properties").?.object.get("zoom").?.object.get("type").?.string);
+    try testing.expectEqual(27, tools.len); // zui's 25, then the two good ones once
+    try testing.expectEqualStrings("app-document", tools[25].object.get("name").?.string);
+    try testing.expectEqualStrings("The open document.", tools[25].object.get("description").?.string);
+    try testing.expectEqualStrings("app-set_zoom", tools[26].object.get("name").?.string);
+    try testing.expectEqualStrings("integer", tools[26].object.get("inputSchema").?.object.get("properties").?.object.get("zoom").?.object.get("type").?.string);
     const c = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"app-document\",\"arguments\":{}}}", &w)).?;
     try testing.expectEqualStrings("app.document", w.fake.method);
     const content = (try std.json.parseFromSliceLeaky(std.json.Value, arena, c, .{})).object.get("result").?.object.get("content").?.array.items;
@@ -350,7 +355,7 @@ fn toolNames(arena: std.mem.Allocator, w: anytype) ![]const []const u8 {
     const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", w)).?;
     const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
     var out: std.ArrayList([]const u8) = .empty;
-    for (tools[18..]) |t| try out.append(arena, t.object.get("name").?.string);
+    for (tools[25..]) |t| try out.append(arena, t.object.get("name").?.string); // after zui's own
     return out.items;
 }
 

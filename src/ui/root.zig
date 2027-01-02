@@ -189,6 +189,11 @@ pub const testing = struct {
     pub const AuditFindings = auditor.Findings;
     pub const AuditFinding = auditor.Finding;
     pub const AuditRule = auditor.Rule;
+    const perf = @import("core/perf_audit.zig");
+    /// A performance audit of frames' times (`core/perf_audit.zig`,
+    /// #1145): `perfAudit(arena, &ui.frame_times, .{})`, diagnostics 4xxx.
+    pub const perfAudit = perf.ofTimes;
+    pub const PerfOptions = perf.Options;
 };
 /// Contrast and gamma for glyph coverage (`Ui.glyphs.contrast`): text as heavy dark on light as light on dark.
 pub const TextContrast = @import("render/TextContrast.zig");
@@ -478,6 +483,12 @@ pub const Settings = @import("core/Settings.zig");
 /// after changes, a file that doesn't read kept aside (#838,
 /// `Persisted.load`, `changed`, `poll`, `save`).
 pub const Persisted = @import("core/Persisted.zig").Persisted;
+/// #1135: an app's typed back stack of screens (`core/router.zig`).
+pub const Router = @import("core/router.zig").Router;
+/// #1140: what zui tells an app author is wrong, one record (`core/diagnostic.zig`).
+pub const Diagnostic = @import("core/diagnostic.zig").Diagnostic;
+pub const diagnostic = @import("core/diagnostic.zig");
+pub const Routes = @import("core/router.zig").Routes;
 /// Undo and redo of an app's own changes, as commands grouped into
 /// steps; the Edit menu and Ctrl+Z go to a focused text widget first
 /// (#837, `History.do`, `undo`, `redo`, `actions`, `edit`).
@@ -635,6 +646,14 @@ test {
     _ = @import("core/Sources.zig");
     _ = @import("core/state.zig");
     _ = @import("core/Resource.zig");
+    _ = @import("core/asset_cache.zig");
+    _ = @import("core/router.zig");
+    _ = @import("core/diagnostic.zig");
+    _ = @import("core/counts.zig");
+    _ = @import("core/profile.zig");
+    _ = @import("core/perf_audit.zig");
+    _ = @import("core/inspect.zig");
+    _ = @import("core/dev_state.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");
@@ -796,6 +815,7 @@ test {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
         _ = @import("debug/mcp_test.zig");
         _ = @import("debug/cli_test.zig"); // #945
+        _ = @import("debug/dev.zig"); // #1149
         _ = @import("debug/docs_mcp.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/foreign.zig");
@@ -890,6 +910,8 @@ test {
     _ = @import("widgets/image_view.zig");
     _ = @import("widgets/pdf_view.zig");
     _ = @import("widgets/preview.zig");
+    _ = @import("widgets/media_player.zig");
+    _ = @import("widgets/start_screen.zig");
     _ = @import("widgets/gutter.zig");
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/step_indicator.zig");

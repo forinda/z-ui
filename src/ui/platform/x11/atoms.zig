@@ -108,6 +108,8 @@ pub const Atoms = struct {
     zui_xim_3: u32,
     // #929: a dialog window (`setDialog`) and its modal state.
     net_wm_window_type_dialog: u32,
+    // #1137: a splash screen (`setSplash`).
+    net_wm_window_type_splash: u32,
     net_wm_state_modal: u32,
     // #932: the clipboard handed to a clipboard manager at exit
     // (freedesktop ClipboardManager), and ICCCM § 2.6.2's MULTIPLE.

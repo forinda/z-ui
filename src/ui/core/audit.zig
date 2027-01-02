@@ -60,6 +60,19 @@ pub const Rule = enum {
     /// A heading with no words (#1046).
     heading,
 
+    /// #1140: its diagnostic code.
+    pub fn code(r: Rule) @import("diagnostic.zig").Code {
+        return switch (r) {
+            .name => .unnamed,
+            .target_size => .small_target,
+            .contrast => .low_contrast,
+            .focus_order => .focus_order,
+            .hidden_focus => .hidden_focus,
+            .relation => .broken_relation,
+            .heading => .empty_heading,
+        };
+    }
+
     /// The WCAG 2.2 success criterion it checks.
     pub fn criterion(r: Rule) []const u8 {
         return switch (r) {
@@ -82,6 +95,14 @@ pub const Finding = struct {
     bounds: Rect,
     /// What's wrong, in words: "24 × 16 px, under 24 × 24".
     detail: []const u8,
+
+    /// #1140: as a `zui.Diagnostic`: its code, the fix and its page.
+    pub fn diagnostic(x: Finding) @import("diagnostic.zig").Diagnostic {
+        return .{ .code = x.rule.code(), .message = x.detail, .where = .{
+            .node = if (x.node) |n| n.label else "",
+            .bounds = .{ .x = x.bounds.x, .y = x.bounds.y, .w = x.bounds.w, .h = x.bounds.h },
+        } };
+    }
 };
 
 /// What an audit looks at: a frame as built and drawn.
@@ -137,10 +158,7 @@ pub const Findings = struct {
         for (fs.items) |x| {
             if (exempt(x, opts.exempt)) continue;
             failed = true;
-            std.debug.print("zui.testing.audit: {t} ({s}) at {d}x{d}+{d}+{d} \"{s}\": {s}\n", .{
-                x.rule,                          x.rule.criterion(), x.bounds.w, x.bounds.h, x.bounds.x, x.bounds.y,
-                if (x.node) |n| n.label else "", x.detail,
-            });
+            std.debug.print("zui.testing.audit: {f} at {d}x{d}+{d}+{d}\n", .{ x.diagnostic(), x.bounds.w, x.bounds.h, x.bounds.x, x.bounds.y });
         }
         if (failed) return error.Inaccessible;
     }

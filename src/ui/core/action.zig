@@ -33,8 +33,10 @@
 const std = @import("std");
 const Ui = @import("Ui.zig");
 const Id = @import("id.zig").Id;
+const semantics = @import("semantics.zig");
 const keys = @import("../platform/key.zig");
 const Key = keys.Key;
+const builtin = @import("builtin");
 const Mods = keys.Mods;
 const Event = @import("../platform/event.zig").Event;
 
@@ -45,6 +47,12 @@ pub const Shortcut = struct {
     key: Key,
     /// Compared on Shift, Ctrl, Alt and Super only.
     mods: Mods = .{},
+    /// #1138: the platform's main modifier too: Ctrl, Cmd on macOS
+    /// (Ctrl+S everywhere but there, Cmd+S there).
+    primary: bool = false,
+    /// #1138: fires again as the key repeats (a zoom, a step); off, once
+    /// a press.
+    repeat: bool = false,
 
     /// Ctrl and `key`.
     pub fn ctrl(key: Key) Shortcut {
@@ -53,11 +61,27 @@ pub const Shortcut = struct {
 
     /// Whether `e` is this shortcut going down (repeats aren't).
     pub fn matches(s: Shortcut, e: Event.Key) bool {
-        return e.pressed and !e.repeat and e.sym == s.key and held(e.mods) == held(s.mods);
+        if (!e.pressed or (e.repeat and !s.repeat)) return false;
+        if (held(e.mods) != held(s.effective())) return false;
+        if (e.sym == s.key) return true;
+        // #1138: a layout putting no Latin letter on the key (Russian,
+        // Greek): the physical key that carries it on a US layout.
+        return e.sym == .unknown and physical(s.key) != null and physical(s.key).? == e.code;
+    }
+
+    /// Its modifiers, `primary` as the platform's: Ctrl, Cmd on macOS.
+    pub fn effective(s: Shortcut) Mods {
+        var m = s.mods;
+        if (s.primary) {
+            if (builtin.os.tag == .macos) m.super = true else m.ctrl = true;
+        }
+        return m;
     }
 
     /// Writes it as menus show it: "Ctrl+Shift+S", "F3", "Alt+Enter".
-    pub fn format(s: Shortcut, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn format(s_: Shortcut, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var s = s_;
+        s.mods = s_.effective();
         if (s.mods.ctrl) try w.writeAll("Ctrl+");
         if (s.mods.alt) try w.writeAll("Alt+");
         if (s.mods.shift) try w.writeAll("Shift+");
@@ -127,7 +151,7 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     const activations = if (f.dispatched) &.{} else f.activations;
     const tray = if (f.dispatched) &.{} else f.tray_events;
     const global = if (f.dispatched) &.{} else f.global_shortcuts;
-    for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key) and !f.keysKept(n)) {
+    for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key) and !f.keysKept(n) and std.mem.indexOfScalar(usize, f.taken_keys.items, n) == null and !composingAt(f, n)) {
         for (actions, 0..) |a, k| if (a.enabled) if (a.shortcut) |s| if (s.matches(e.key)) {
             try out.append(f.arena, .{ .action = k, .event = n });
         };
@@ -144,9 +168,69 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     return out.items;
 }
 
+/// #1134: the actions of a part of the frame (a component's): the
+/// shortcuts pressed while the key went to a widget among `nodes` (the
+/// part's semantic nodes, built already), and those fired by name
+/// (`Frame.fire`: a menu, the palette). Each is taken: a key from the
+/// app's later `dispatch` (`Frame.taken_keys`), a fire from `fired`, so
+/// the nearest scope hears it alone. A part built inside another takes
+/// first: its dispatch runs before the outer's.
+pub fn dispatchWithin(f: *Ui.Frame, actions: []const Action, nodes: []const semantics.Node) error{OutOfMemory}![]const Heard {
+    var out: std.ArrayList(Heard) = .empty;
+    if (f.dispatched) return out.items;
+    for (f.events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key) and !f.keysKept(n) and std.mem.indexOfScalar(usize, f.taken_keys.items, n) == null and !composingAt(f, n)) {
+        const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |i| i.focused else Id.none;
+        if (to == .none) continue;
+        const inside = for (nodes) |node| {
+            if (node.id == to) break true;
+        } else false;
+        if (!inside) continue;
+        for (actions, 0..) |a, k| if (a.enabled) if (a.shortcut) |s| if (s.matches(e.key)) {
+            try out.append(f.arena, .{ .action = k, .event = n });
+            try f.taken_keys.append(f.arena, n);
+            break;
+        };
+    };
+    var i: usize = 0;
+    while (i < f.fired.items.len) {
+        if (named(actions, f.fired.items[i])) |k| {
+            try out.append(f.arena, .{ .action = k, .event = null });
+            _ = f.fired.orderedRemove(i);
+        } else i += 1;
+    }
+    return out.items;
+}
+
+/// #1138: whether an input method was composing when event `n` came:
+/// its keys are the preedit's, no shortcut's.
+fn composingAt(f: *const Ui.Frame, n: usize) bool {
+    var on = f.composing;
+    for (f.events[0..n]) |e| switch (e) {
+        .preedit => |p| on = p.len > 0,
+        .text => on = false,
+        else => {},
+    };
+    return on;
+}
+
 /// The enabled action named `name`; null for none.
 fn named(actions: []const Action, name: []const u8) ?usize {
     for (actions, 0..) |a, k| if (a.enabled and std.mem.eql(u8, a.name, name)) return k;
+    return null;
+}
+
+/// #1138: the key carrying `k` on a US layout, by the code key events
+/// carry: evdev's on Linux, a scancode (set 1, the same numbers) on
+/// Windows. Letters and digits only.
+// ponytail: macOS's virtual key codes differ; a table of theirs with E9.
+fn physical(k: Key) ?u32 {
+    const letters = [26]u8{ 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44 };
+    const i = @backingInt(k);
+    const a = @backingInt(Key.a);
+    const zero = @backingInt(Key.@"0");
+    if (i >= a and i < a + 26) return letters[i - a];
+    if (i == zero) return 11;
+    if (i > zero and i <= zero + 9) return 1 + (i - zero) + 0;
     return null;
 }
 
@@ -499,4 +583,32 @@ test "dispatch out of memory fails without firing or losing what fired" {
     f.arena = arena;
     try testing.expectEqualSlices(usize, &.{bold}, try dispatch(&f, &acts));
     try f.end();
+}
+
+test "#1138: a primary modifier, a Russian layout's key by where it is, repeats only when asked, none while composing" {
+    const save_key: Shortcut = .{ .key = .s, .primary = true };
+    const ctrl: Mods = .{ .ctrl = true };
+    if (builtin.os.tag != .macos) try std.testing.expect(save_key.matches(.{ .sym = .s, .code = 31, .mods = ctrl, .pressed = true }));
+    // Cyrillic ы on the S key (evdev 31): Ctrl+S still.
+    try std.testing.expect(save_key.matches(.{ .sym = .unknown, .code = 31, .mods = save_key.effective(), .pressed = true }));
+    try std.testing.expect(!save_key.matches(.{ .sym = .unknown, .code = 32, .mods = save_key.effective(), .pressed = true }));
+    // AltGr typing (no Ctrl or Alt said) never fires Ctrl+Alt+E.
+    const euro: Shortcut = .{ .key = .e, .mods = .{ .ctrl = true, .alt = true } };
+    try std.testing.expect(!euro.matches(.{ .sym = .e, .code = 18, .mods = .{}, .pressed = true }));
+    // Repeats.
+    const held_key: Event.Key = .{ .sym = .equal, .code = 13, .mods = ctrl, .pressed = true, .repeat = true };
+    try std.testing.expect(!(Shortcut{ .key = .equal, .mods = ctrl }).matches(held_key));
+    try std.testing.expect((Shortcut{ .key = .equal, .mods = ctrl, .repeat = true }).matches(held_key));
+    // Composing: the key is the input method's.
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(10, 10, 1);
+    defer f.end() catch {};
+    var pe: Event.Preedit = .{ .len = 1 };
+    pe.bytes[0] = 'k';
+    const evs = [_]Event{ .{ .preedit = pe }, .{ .key = .{ .sym = .s, .code = 31, .mods = save_key.effective(), .pressed = true } } };
+    f.events = &evs;
+    const acts = [_]Action{.{ .name = "save", .label = "Save", .shortcut = save_key }};
+    try std.testing.expectEqual(0, (try dispatchAt(&f, &acts)).len);
 }

@@ -1437,7 +1437,19 @@ fn frost(gpa: std.mem.Allocator, from: Surface, within: Clip, layer: Clip, px: [
     defer gpa.free(buf);
     const under = from.view(src);
     for (0..sh) |y| @memcpy(buf[y * sw ..][0..sw], under.pixels[y * under.stride ..][0..sw]);
-    try filters.apply(gpa, buf, sw, sh, steps, 1);
+    // #1156: a wide blur worked out at 1/k the size (k about σ/4, as
+    // KWin's and browsers' backdrops are) and scaled back up: a blur
+    // keeps no detail finer than that.
+    const k = shrinkFor(steps);
+    if (k > 1) {
+        const lw = (sw + k - 1) / k;
+        const lh = (sh + k - 1) / k;
+        const low = try gpa.alloc(u32, lw * lh);
+        defer gpa.free(low);
+        shrink(buf, sw, sh, low, lw, lh, k);
+        try filters.apply(gpa, low, lw, lh, steps, 1 / @as(f32, @floatFromInt(k)));
+        grow(low, lw, lh, buf, sw, sh, k);
+    } else try filters.apply(gpa, buf, sw, sh, steps, 1);
     // The layer's part of it (the layer lies within `within`).
     const put = meet(layer, src);
     const lw: usize = @intCast(layer.x1 - layer.x0);
@@ -1447,6 +1459,85 @@ fn frost(gpa: std.mem.Allocator, from: Surface, within: Clip, layer: Clip, px: [
         const s = @as(usize, @intCast(y - src.y0)) * sw + @as(usize, @intCast(put.x0 - src.x0));
         const d = @as(usize, @intCast(y - layer.y0)) * lw + @as(usize, @intCast(put.x0 - layer.x0));
         @memcpy(px[d..][0..pw], buf[s..][0..pw]);
+    }
+}
+
+/// #1156: how much smaller a backdrop's steps may be worked out: a
+/// chain that blurs first, then only blurs and colour changes, each on
+/// the step before (no offsets or composites, which pixels place; no
+/// colour change before the blur, which averaging wouldn't commute
+/// with; none reading the sharp source past the blur), the narrowest
+/// blur's σ over 4, 1 to `max_shrink`.
+fn shrinkFor(steps: []const DrawList.FilterStep) usize {
+    if (steps.len == 0 or steps[0].op != .blur) return 1;
+    var least: f32 = std.math.inf(f32);
+    for (steps) |st| {
+        if (st.in != .previous) return 1;
+        switch (st.op) {
+            .blur => |b| {
+                if (!std.math.isFinite(b.x) or !std.math.isFinite(b.y)) return 1;
+                least = @min(least, @min(b.x, b.y));
+            },
+            .saturate, .brightness => {},
+            else => return 1,
+        }
+    }
+    if (!(least >= 8) or !std.math.isFinite(least)) return 1;
+    // Held before it's made a whole number: a hostile σ of 1e30.
+    return @intFromFloat(@min(@as(f32, max_shrink), @floor(least / 4)));
+}
+
+/// #1156: the most a backdrop is shrunk.
+const max_shrink = 8;
+
+/// `k` by `k` blocks averaged in linear light (premultiplied), the
+/// edges' part blocks over what they hold.
+fn shrink(src: []const u32, sw: usize, sh: usize, dst: []u32, dw: usize, dh: usize, k: usize) void {
+    for (0..dh) |y| for (0..dw) |x| {
+        var sum: @Vector(4, f32) = @splat(0);
+        var n: f32 = 0;
+        for (y * k..@min(sh, y * k + k)) |yy| for (x * k..@min(sw, x * k + k)) |xx| {
+            sum += linearAt(src[yy * sw + xx]);
+            n += 1;
+        };
+        dst[y * dw + x] = filters.fromLinear(sum / @as(@Vector(4, f32), @splat(n)));
+    };
+}
+
+/// The first of the two samples a point `f` along `n` is read between.
+fn pairStart(f: f32, n: usize) usize {
+    if (n < 2 or !(f > 0)) return 0;
+    return @min(n - 2, @as(usize, @intFromFloat(@floor(f))));
+}
+
+fn linearAt(p: u32) @Vector(4, f32) {
+    return filters.toLinear(p);
+}
+
+/// `src` (1/k the size) scaled back up bilinearly, in linear light,
+/// into `dst`.
+fn grow(src: []const u32, sw: usize, sh: usize, dst: []u32, dw: usize, dh: usize, k: usize) void {
+    const V = @Vector(4, f32);
+    const kf: f32 = @floatFromInt(k);
+    for (0..dh) |y| {
+        // The half block past the first and last centres carries the
+        // slope on (held flat, the edge wouldn't fade as the blur does).
+        const fy = (@as(f32, @floatFromInt(y)) + 0.5) / kf - 0.5;
+        const y0 = pairStart(fy, sh);
+        const y1 = @min(sh - 1, y0 + 1);
+        const ty: V = @splat(std.math.clamp(fy - @as(f32, @floatFromInt(y0)), -1, 2));
+        for (0..dw) |x| {
+            const fx = (@as(f32, @floatFromInt(x)) + 0.5) / kf - 0.5;
+            const x0 = pairStart(fx, sw);
+            const x1 = @min(sw - 1, x0 + 1);
+            const tx: V = @splat(std.math.clamp(fx - @as(f32, @floatFromInt(x0)), -1, 2));
+            const a = linearAt(src[y0 * sw + x0]);
+            const b = linearAt(src[y0 * sw + x1]);
+            const c = linearAt(src[y1 * sw + x0]);
+            const d = linearAt(src[y1 * sw + x1]);
+            const one: V = @splat(1);
+            dst[y * dw + x] = filters.fromLinear((a + (b - a) * tx) * (one - ty) + (c + (d - c) * tx) * ty);
+        }
     }
 }
 
@@ -4304,4 +4395,52 @@ fn draw2(gpa: std.mem.Allocator, cmds: []const DrawList.Command) !void {
     var px: [W * W]u32 = @splat(black);
     var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
     try render(gpa, cmds, &b, &r, &cache);
+}
+
+test "#1156: a wide backdrop blur worked out shrunk is within a few levels of the whole one" {
+    const gpa = std.testing.allocator;
+    const w = 256;
+    const h = 192;
+    var whole: [w * h]u32 = undefined;
+    // Bars and a diagonal: edges a blur smooths away.
+    for (0..h) |y| for (0..w) |x| {
+        const r: u32 = if ((x / 12) % 2 == 0) 230 else 30;
+        const g: u32 = @intCast((x + y) * 255 / (w + h));
+        whole[y * w + x] = 0xff000000 | r << 16 | g << 8 | 120;
+    };
+    var shrunk = whole;
+    const steps = [_]DrawList.FilterStep{ .{ .op = .{ .blur = .{ .x = 16, .y = 16 } } }, .{ .op = .{ .saturate = 1.6 } } };
+    try filters.apply(gpa, &whole, w, h, &steps, 1);
+    const k = shrinkFor(&steps);
+    try std.testing.expectEqual(@as(usize, 4), k);
+    const lw = (w + k - 1) / k;
+    const lh = (h + k - 1) / k;
+    const low = try gpa.alloc(u32, lw * lh);
+    defer gpa.free(low);
+    shrink(&shrunk, w, h, low, lw, lh, k);
+    try filters.apply(gpa, low, lw, lh, &steps, 1 / @as(f32, @floatFromInt(k)));
+    grow(low, lw, lh, &shrunk, w, h, k);
+    // What frost puts on screen lies 3σ inside what it reads (but at the
+    // window's edge): there within 6 levels of 255 (1 from 4σ). At the edge itself,
+    // where both fade into nothing their own way, within 6%.
+    var worst: u32 = 0;
+    var edge: u32 = 0;
+    for (0..h) |y| for (0..w) |x| {
+        const a = whole[y * w + x];
+        const b = shrunk[y * w + x];
+        inline for (0..4) |c| {
+            const sa = a >> (8 * c) & 0xff;
+            const sb = b >> (8 * c) & 0xff;
+            const dd = if (sa > sb) sa - sb else sb - sa;
+            const inner = x >= 48 and y >= 48 and x < w - 48 and y < h - 48;
+            if (inner) worst = @max(worst, dd) else edge = @max(edge, dd);
+        }
+    };
+    try std.testing.expect(worst <= 6);
+    try std.testing.expect(edge <= 16);
+    // Narrow blurs and other steps: not shrunk.
+    try std.testing.expectEqual(@as(usize, 1), shrinkFor(&.{.{ .op = .{ .blur = .{ .x = 4, .y = 4 } } }}));
+    try std.testing.expectEqual(@as(usize, 1), shrinkFor(&.{ .{ .op = .{ .blur = .{ .x = 20, .y = 20 } } }, .{ .op = .{ .offset = .{ .x = 1, .y = 0 } } } }));
+    try std.testing.expectEqual(@as(usize, 1), shrinkFor(&.{.{ .op = .{ .blur = .{ .x = std.math.nan(f32), .y = 20 } } }}));
+    try std.testing.expectEqual(@as(usize, max_shrink), shrinkFor(&.{.{ .op = .{ .blur = .{ .x = 1000, .y = 1000 } } }}));
 }

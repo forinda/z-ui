@@ -60,6 +60,14 @@ pub const Entry = struct {
         return e.title_buf[0..e.title_len];
     }
 
+    /// #1135: its title, cut at `max_title` on a character.
+    pub fn setTitle(e: *Entry, heading: []const u8) void {
+        var n = @min(heading.len, max_title);
+        while (n > 0 and n < heading.len and heading[n] & 0xC0 == 0x80) n -= 1;
+        @memcpy(e.title_buf[0..n], heading[0..n]);
+        e.title_len = @intCast(n);
+    }
+
     fn of(page: []const u8, heading: []const u8, from: Id) error{TooLong}!Entry {
         if (page.len > max_name or heading.len > max_title) return error.TooLong;
         var e: Entry = .{ .name_len = @intCast(page.len), .title_len = @intCast(heading.len), .from = from };
@@ -85,6 +93,13 @@ pub const Navigation = struct {
     /// Counts pushes and pops: a change while the view is built asks
     /// for a frame to show it (`NavigationView.end`).
     changes: u32 = 0,
+    /// #1135: the page shown won't be left (a `zui.Router` route's
+    /// `canLeave`): `pop` does nothing, the back button is disabled.
+    locked: bool = false,
+    /// #1135: `locked` is a router's guard, worked out for the page
+    /// shown: after a pop it holds until the router's `sync` asks the
+    /// new top (two Backs in one frame never pass a guard unasked).
+    guarded: bool = false,
 
     /// A stack holding the page `page` titled `heading`. Panics on a
     /// name or title past `max_name`/`max_title` (comptime-known, as a
@@ -109,12 +124,13 @@ pub const Navigation = struct {
 
     /// Pops the page shown, back to the one under it; the root stays.
     pub fn pop(n: *Navigation) void {
-        if (n.len <= 1) return;
+        if (n.len <= 1 or n.locked) return;
         n.len -= 1;
         n.popped = n.entries[n.len];
         n.back = true;
         n.refocus = n.entries[n.len].from;
         n.changes +%= 1;
+        if (n.guarded) n.locked = true;
     }
 
     /// The page shown, or null for an empty stack.
@@ -162,10 +178,27 @@ pub const NavigationView = struct {
 
 /// Whether `id` had a region last frame within `rect` (overlapping it:
 /// a page still sliding in is partly out).
-fn within(f: *const Ui.Frame, id: Id, rect: Rect) bool {
+pub fn within(f: *const Ui.Frame, id: Id, rect: Rect) bool {
+    return withinBelow(f, id, rect, .none);
+}
+
+/// `within`, and not in a modal opened over the view: no trap (a
+/// dialog's backdrop) lies between `anchor`'s region (the view's own
+/// Back, as of last frame) and `id`'s. A view inside a dialog has its
+/// Back above that dialog's trap, so its pages still count.
+pub fn withinBelow(f: *const Ui.Frame, id: Id, rect: Rect, anchor: Id) bool {
     const in = f.input orelse return false;
     if (id == .none) return false;
-    for (in.regions.items) |reg| if (reg.id == id) {
+    var from: usize = 0;
+    if (anchor != .none) for (in.regions.items, 0..) |reg, i| if (reg.id == anchor) {
+        from = i + 1;
+        break;
+    };
+    for (in.regions.items, 0..) |reg, i| if (reg.id == id) {
+        if (anchor != .none and from > 0) {
+            const lo = @min(from, i);
+            for (in.regions.items[lo..i]) |t| if (t.sense.trap) return false;
+        }
         return reg.rect.x < rect.x + rect.w and rect.x < reg.rect.x + reg.rect.w and reg.rect.y < rect.y + rect.h and rect.y < reg.rect.y + reg.rect.h;
     };
     return false;
@@ -175,16 +208,17 @@ fn within(f: *const Ui.Frame, id: Id, rect: Rect) bool {
 /// the pages `NavigationView.next` gives under it.
 pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, nav: *Navigation, opts: Options) error{OutOfMemory}!NavigationView {
     const id = f.id(src, opts.key);
-    const focused_in = within(f, if (f.input) |in| in.focused else .none, rect);
     // The header: back below the root, the top page's title.
     const bar_h = common.controlHeight(f);
     const head: Rect = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @min(bar_h, rect.h) };
     const back_src = @src();
     const back = f.id(back_src, @intFromPtr(nav));
+    // A dialog over the view (a page's) keeps its keys: not the view's.
+    const focused_in = withinBelow(f, if (f.input) |in| in.focused else .none, rect, back);
     if (nav.len > 1) {
         // At the header's start: its right, right to left.
         const bx = if (f.direction == .rtl) head.x + head.w - bar_h else head.x;
-        if (try button.iconButton(f, back_src, .{ .x = bx, .y = head.y, .w = bar_h, .h = head.h }, lucide.chevron_left, "Back", .{ .key = @intFromPtr(nav), .directional = true })) nav.pop();
+        if (try button.iconButton(f, back_src, .{ .x = bx, .y = head.y, .w = bar_h, .h = head.h }, lucide.chevron_left, "Back", .{ .key = @intFromPtr(nav), .directional = true, .disabled = nav.locked })) nav.pop();
     }
     // The mouse's back button over the view.
     for (f.events) |e| switch (e) {

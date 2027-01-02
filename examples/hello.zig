@@ -37,7 +37,7 @@ pub const App = struct {
     /// big as its content. Sizes are logical pixels; spacing a theme
     /// step.
     fn screen(app: *const App, ui: *Ui) void {
-        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .xl).mount(.{
+        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .xl).set(.cross_align, .start).mount(.{
             text(app, ui),
             ui.button("Click me").set(.kind, .primary).on(.click, .clicked),
         });

@@ -453,7 +453,7 @@ pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemor
     box.backdrop = common.backdropOf(f, opts.style);
     try common.paintBox(f, rect, .all(radius), box, c.surface);
     if (st.look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
-    const pad = @round(f.theme.spacing.md * f.scale);
+    const pad = @round(opts.style.paddingOr(f.theme.spacing.md) * f.scale);
     var top = rect.y + pad;
     if (opts.title.len > 0) {
         const h = @round(f.theme.text_sizes.body * f.scale * 1.5);
@@ -890,6 +890,13 @@ test "a panel draws its surface and title, and gives the room below the title" {
     const plain = try panel(&f, area, .{});
     const pad = f.theme.spacing.md;
     try testing.expectEqual(Rect{ .x = pad, .y = pad, .w = 200 - 2 * pad, .h = 100 - 2 * pad }, plain);
+    // #1158: a card of no padding: its content reaches its edge, and the
+    // spacing inside stays the theme's.
+    f = try t.frame(200, 100, 1);
+    const view = try beginPanel(&f, area, .{ .style = .{ .padding = 0 } });
+    try testing.expectEqual(area, view.rect);
+    try testing.expectEqual(t.ui.theme.spacing.md, f.theme.spacing.md);
+    view.end();
 }
 
 test "#465: a panel begun holds what is built until it ends; a tab panel is labelled" {

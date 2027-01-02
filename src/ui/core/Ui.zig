@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const DrawList = @import("../render/DrawList.zig");
 const subtree = @import("../render/transform.zig");
 const Transform2D = @import("../render/path.zig").Transform;
+const vpath = @import("../render/path.zig");
 const platform_frame = @import("../platform/frame.zig");
 /// zui's title bar and resize borders (`title_bar`): a widget the
 /// frame loop draws itself.
@@ -224,6 +225,12 @@ pub const Style = @import("theme.zig").Style;
 const Id = @import("id.zig").Id;
 const keys = @import("../platform/key.zig");
 const Store = @import("store.zig").Store;
+const diagnostic = @import("diagnostic.zig");
+const counts_ = @import("counts.zig");
+const profile_ = @import("profile.zig");
+const inspect_ = @import("inspect.zig");
+const dev_state = @import("dev_state.zig");
+const scroll_ = @import("scroll.zig");
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
 /// Focus groups: one Tab stop, arrows inside (`Frame.beginFocusGroup`).
@@ -481,6 +488,34 @@ contrast_warned: theme_.Warned = .{},
 styles: ?*const zui_styles.Styles = null,
 /// The names `Frame.style` didn't find, warned of once each.
 style_missing: Missing = .{},
+/// #1141: the development checks warned of (`Frame.devWarn`), once each;
+/// `dev_warnings` counts them (a test's way to see one).
+dev_warned: Missing = .{},
+dev_warnings: u32 = 0,
+/// #1140: the diagnostics raised lately (the Debug checks'), for the
+/// debug server's `diagnostics`.
+diagnostics: diagnostic.Recent = .{},
+/// #1143: build counts per builder node, off until asked
+/// (`Counts.set`, the debug server's `counts`).
+counts: counts_.Counts,
+/// #1149: where `zui dev`'s restart state goes (`ZUI_DEBUG=dev`), owned;
+/// empty when not started so.
+dev_state_path: []u8 = &.{},
+/// #1149: the focus `zui dev` saved, given once a frame built a region of
+/// it (none has any before the first); dropped after `dev_focus_frames`.
+dev_focus: ?Id = null,
+dev_focus_frames: u8 = 0,
+/// #1146: the inspector's pick mode (the debug server's `inspect`).
+inspector: inspect_.Inspector,
+/// #1144: the profile being taken (`Profile.start`, the debug server's
+/// `profile`): spans for each frame's phases and the builder's nodes.
+profile: profile_.Profile,
+/// #1143: outlines drawn over each frame shown (the debug server's
+/// `overlay`): what it repainted, the widgets it built.
+overlay: Overlay = .{},
+/// #1143: whole frames still to draw once the overlay is off (the two
+/// buffers each had outlines).
+overlay_clear: u8 = 0,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
@@ -579,6 +614,12 @@ zoom: f32 = 1,
 /// (`WindowOptions.zoom`), else null: the main window's. Set it for that
 /// window from its frames.
 window_zoom: ?f32 = null,
+/// #1138: an input method's preedit was showing as the last frame
+/// ended: shortcuts wait until it's done.
+composing: bool = false,
+/// #1137: the window whose frame is being built is a splash screen
+/// (`WindowOptions.splash`): no title bar or borders of zui's.
+splash: bool = false,
 /// What the focused widget took in the last frame (`Frame.canEdit`).
 edit_caps: EditCaps = .empty,
 
@@ -702,6 +743,13 @@ pub const WindowOptions = struct {
     /// system has none it doesn't open (`Frame.windowOpen` false). Its
     /// strings are copied.
     layer: ?platform_frame.Layer = null,
+    /// #1137: a splash screen while the app loads: fixed at its size,
+    /// undecorated (no title bar of the system's or zui's), never taking
+    /// the focus where the system can say so (X11's
+    /// `_NET_WM_WINDOW_TYPE_SPLASH`); closed by `run` as soon as another
+    /// window (not a splash) shows a frame. A fast first frame stays the
+    /// better start: open one only when loading takes seconds.
+    splash: bool = false,
 };
 
 /// The app's windows besides the main one (`Ui.windows`): those asked
@@ -916,10 +964,15 @@ const PerWindow = struct {
     keep_awake: Inhibit = .{},
     awake_reason: []const u8 = "",
     window_zoom: ?f32 = null,
+    splash: bool = false,
     edit_caps: EditCaps = .empty,
     debug_focus: Id = .none,
     debug_focus_found: bool = false,
     reads: reactive.Reads,
+    /// #1138: each window's input method its own.
+    composing: bool = false,
+    /// #1143: each window's buffers cleared of the overlay on their own.
+    overlay_clear: u8 = 0,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa), .reads = .{ .gpa = gpa } };
@@ -987,6 +1040,8 @@ const Loop = struct {
     /// The window got the focus back: its text area goes to the window
     /// again (input methods follow the focused window), changed or not.
     resend_text_area: bool = false,
+    /// #1142: why it needs its next frame, gathered until one is shown.
+    why: stats_.Reasons = .{ .first = true },
 
     /// Needs a frame for something new (input, an answer): one built
     /// off screen for the debug server hasn't seen it.
@@ -1102,6 +1157,16 @@ pub const Frame = struct {
     /// compositor's frame callback says one can be shown (vsync), not at
     /// once.
     redraw: bool = false,
+    /// #1142: time the builder spent laying out this frame, in ns.
+    layout_ns: u64 = 0,
+    /// #1143: where the builder counts its nodes, while counting is on.
+    counts: ?*counts_.Counts = null,
+    /// #1144: where the builder puts its nodes' spans, while profiling.
+    profile: ?*profile_.Profile = null,
+    /// #1146: where the builder records its nodes for the inspector.
+    inspector: ?*inspect_.Inspector = null,
+    /// #1154: the groups open (`beginGroup`), innermost last.
+    groups: std.ArrayList(Group) = .empty,
     /// Set by `redrawIn`: a frame this many milliseconds from now.
     redraw_in: ?u32 = null,
     /// Set by `redrawAt`: a frame at this wall-clock time.
@@ -1150,6 +1215,8 @@ pub const Frame = struct {
     /// The names `style` didn't find (`Ui.style_missing`); null in frames
     /// built by hand, which don't warn.
     style_missing: ?*Missing = null,
+    /// `Ui.dev_warned` and its count; null in frames built by hand.
+    dev: ?struct { warned: *Missing, count: *u32, recent: *diagnostic.Recent } = null,
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
     system: *const System = &.{},
@@ -1405,6 +1472,12 @@ pub const Frame = struct {
     /// `action.dispatch` ran: this frame's shortcuts and activations
     /// were heard.
     dispatched: bool = false,
+    /// #1138: an input method was composing as the frame began
+    /// (`Ui.composing`): shortcuts don't fire while it does.
+    composing: bool = false,
+    /// #1134: key events a scope's actions took (`action.dispatchWithin`):
+    /// the app's `dispatch` passes them by, so the nearest scope wins.
+    taken_keys: std.ArrayList(usize) = .empty,
     /// The focus group being built (`beginFocusGroup`), or null.
     focus_group: ?focus_group.Open = null,
     /// Which of the app's windows this frame is for: `.main`, or one
@@ -1634,7 +1707,18 @@ pub const Frame = struct {
 
     /// Appends a draw command to the frame's list (the current layer's).
     pub fn draw(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
-        try f.list.add(f.arena, c);
+        var cmd = c;
+        // #1158: a path's gradient stops and dashes, small and often built
+        // on the caller's stack, copied into the frame: the list borrows
+        // what it's given until it's rendered, and a dangling slice drew
+        // nothing, silently. Its segments stay borrowed (they can be large).
+        if (cmd == .path) try f.ownSmall(&cmd.path);
+        if (builtin.mode == .debug and cmd == .path) {
+            // #1141: what it still borrows, on the caller's stack, is gone
+            // once the caller returns: the render reads garbage.
+            if (onStack(cmd.path.segments.ptr)) f.devWarn(.stack_borrow, 0x5e9, "", "a path's segments", .{});
+        }
+        try f.list.add(f.arena, cmd);
         switch (c) {
             .push_clip => |r| try f.clips.append(f.arena, if (f.clip()) |outer| cut(outer, r) else r),
             .pop_clip => if (f.clip() != null) {
@@ -1642,6 +1726,62 @@ pub const Frame = struct {
             },
             else => {},
         }
+    }
+
+    /// #1141: two nodes of one id in the frame: one widget built twice
+    /// with the same `@src()` and key (a loop without a key), whose state,
+    /// focus and screen reader path the two then share.
+    fn checkIds(f: *Frame) void {
+        if (f.dev == null) return;
+        var seen: std.AutoHashMapUnmanaged(Id, void) = .empty;
+        for (f.semantics.nodes.items) |n| {
+            if (n.id == .none) continue;
+            const got = seen.getOrPut(f.arena, n.id) catch return;
+            if (got.found_existing) f.devWarn(.duplicate_id, @backingInt(n.id), n.label, "a {t}", .{n.role});
+        }
+    }
+
+    /// #1139: every pointer motion of the frame that went to `widget`
+    /// (held, else under the pointer), in the window's pixels, in order:
+    /// a canvas drawing with them all, not the frame's last place.
+    pub fn samples(f: *const Frame, widget: Id) error{OutOfMemory}![]const Event.Point {
+        var out: std.ArrayList(Event.Point) = .empty;
+        if (widget == .none or f.targets.len != f.events.len) return out.items;
+        for (f.events, f.targets) |e, t| if (e == .pointer_motion and t == widget) try out.append(f.arena, .{ .x = e.pointer_motion.x, .y = e.pointer_motion.y });
+        return out.items;
+    }
+
+    /// #1141: a development check's message, once per `key` a run, in
+    /// Debug builds only (`core`, warn): what the type system can't see,
+    /// worded to say the fix. Nothing in other builds.
+    pub fn devWarn(f: *Frame, code: diagnostic.Code, key: u64, node: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (builtin.mode != .debug) return;
+        const d = f.dev orelse return;
+        var k: [8]u8 = undefined;
+        std.mem.writeInt(u64, &k, key ^ @backingInt(code), .little);
+        if (!d.warned.first(&k)) return;
+        d.count.* += 1;
+        var buf: [diagnostic.Recent.max_text]u8 = undefined;
+        const message = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+        // #1140: one record, a line in the log, kept for tools.
+        const dg: diagnostic.Diagnostic = .{ .code = code, .message = message, .where = .{ .node = node, .window = @backingInt(f.window_id) } };
+        d.recent.add(dg);
+        log.warn("{f}", .{dg});
+    }
+
+    /// Slices a path command borrows, at most this long, copied by `draw`.
+    pub const max_copied = 64;
+
+    fn ownSmall(f: *Frame, p: *vpath.Path) error{OutOfMemory}!void {
+        switch (p.paint) {
+            .solid => {},
+            inline .linear, .radial, .conic => |*g| if (g.gradient.stops.len <= max_copied) {
+                g.gradient.stops = try f.arena.dupe(vpath.Stop, g.gradient.stops);
+            },
+        }
+        if (p.stroke) |*st| if (st.dashes.len <= max_copied) {
+            st.dashes = try f.arena.dupe(f32, st.dashes);
+        };
     }
 
     /// From here until `popInputClip`, widgets take the pointer only
@@ -2976,6 +3116,7 @@ pub const Frame = struct {
         std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
         std.debug.assert(f.themes.items.len == 0); // a pushTheme without pop
         if (f.out_of_memory) return error.OutOfMemory;
+        if (builtin.mode == .debug) f.checkIds();
         // A drag shows whether the target under it takes it, and ends
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
@@ -3046,8 +3187,20 @@ pub const Frame = struct {
     /// of that name, warned of once a name (`core`).
     pub fn style(f: *Frame, name: []const u8) ?Style {
         if (f.styles) |set| if (set.get(name)) |st| return st;
-        if (builtin.mode == .debug) if (f.style_missing) |m| if (m.first(name)) log.warn("no style named \"{s}\"", .{name});
+        if (builtin.mode == .debug) if (f.style_missing) |m| if (m.first(name)) {
+            const dg: diagnostic.Diagnostic = .{ .code = .unknown_style, .message = name, .where = .{ .window = @backingInt(f.window_id) } };
+            if (f.dev) |d| d.recent.add(dg);
+            log.warn("{f}", .{dg});
+        };
         return null;
+    }
+
+    /// #1152: the app's default style for widget kind `kind` (its styles
+    /// file's `.kinds`); null for none. The builder lays a node's own
+    /// style over it.
+    pub fn kindStyle(f: *Frame, kind: []const u8) ?Style {
+        const set = f.styles orelse return null;
+        return set.forKind(kind);
     }
 
     /// Makes `source` (and its `highContrast` in high contrast) the
@@ -3089,6 +3242,26 @@ pub const Frame = struct {
         _ = f.scopes.pop();
     }
 
+    /// #1134: from here until `endRetained`, widget state is used in
+    /// `scope` (not 0), so `retain(scope)` can keep it while what holds
+    /// it isn't built: a tab not shown, a page under the one pushed.
+    /// Nested scopes keep theirs with the one around them.
+    pub fn beginRetained(f: *Frame, scope: u64) error{OutOfMemory}!void {
+        if (f.store) |st| try st.pushTag(scope);
+    }
+
+    /// Ends the scope `beginRetained` started.
+    pub fn endRetained(f: *Frame) void {
+        if (f.store) |st| st.popTag();
+    }
+
+    /// #1134: keeps the state last built in `scope` (and the scopes
+    /// inside it) through this frame, though nothing builds it; at most
+    /// `Store.max_kept` scopes a frame. Let go by not asking.
+    pub fn retain(f: *Frame, scope: u64) error{OutOfMemory}!void {
+        if (f.store) |st| try st.keep(scope);
+    }
+
     /// Registers `widget` as interactive over `rect` (pixels) for the
     /// next frame's events, and says how it is being interacted with in
     /// this one (routed to where it was last frame).
@@ -3113,6 +3286,8 @@ pub const Frame = struct {
     pub fn interact(f: *Frame, widget: Id, rect: DrawList.Rect, sense: routing.Sense) error{OutOfMemory}!routing.Interaction {
         const in = f.input.?;
         try in.add(.{ .id = widget, .rect = rect, .sense = sense });
+        // #1139: a long press coming: a frame when it's due.
+        if (sense.long_press) if (in.longPressDue()) |due| if (in.gesture.long == widget) f.redrawIn(@intCast(std.math.clamp(due - f.time_ms, 1, routing.long_press_ms)));
         return if (f.inert) .{} else in.interaction(widget);
     }
 
@@ -3220,6 +3395,39 @@ pub const Frame = struct {
         return f.interaction(widget);
     }
 
+    /// #1154: what a group's widgets see of it (`Style.State.group_hover`,
+    /// `group_focus`).
+    pub const Group = struct { hover: bool = false, focus_within: bool = false };
+
+    /// #1154: starts a group: `beginWithin` (its range hovered over its
+    /// own widgets too), and its hover and focus-within told to the
+    /// styles of what's built inside until `endGroup`. Nested: the
+    /// innermost's.
+    pub fn beginGroup(f: *Frame, widget: Id, rect: DrawList.Rect) error{OutOfMemory}!Group {
+        const i = try f.beginWithin(widget, rect);
+        errdefer f.endWithin();
+        const g: Group = .{ .hover = i.hovered, .focus_within = f.input.?.holdsFocus(widget) and f.focusVisible() };
+        try f.groups.append(f.arena, g);
+        return g;
+    }
+
+    /// Ends the innermost `beginGroup`.
+    pub fn endGroup(f: *Frame) void {
+        _ = f.groups.pop();
+        f.endWithin();
+    }
+
+    /// #1156: one device pixel in logical px (a hairline: a border or
+    /// divider as thin as the screen draws, `1 / scale`).
+    pub fn hairline(f: *const Frame) f32 {
+        return if (f.scale > 0) 1 / f.scale else 1;
+    }
+
+    /// #1154: the innermost group's state; none outside any.
+    pub fn groupState(f: *const Frame) Group {
+        return if (f.groups.items.len > 0) f.groups.items[f.groups.items.len - 1] else .{};
+    }
+
     /// Ends the innermost `beginWithin`.
     pub fn endWithin(f: *Frame) void {
         const start = f.withins.pop() orelse return;
@@ -3250,6 +3458,12 @@ pub const Frame = struct {
         return f.runs.?.getStyled(faces, text, size, base, spans);
     }
 
+    /// #1151: `textRunStyled` with letter spacing and OpenType features
+    /// (`text_run.Shaping`).
+    pub fn textRunWith(f: *Frame, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction, spans: []const text_run.Colored, shaping: text_run.Shaping) error{OutOfMemory}!*const text_run.Run {
+        return f.runs.?.getWith(faces, text, size, base, spans, shaping);
+    }
+
     /// Icon path data `d` (`zui.icons.Shape.d`) as segments: decoded
     /// once and kept while frames draw it. Valid until the next frame.
     pub fn iconPath(f: *Frame, d: []const u8) icons.Error![]const @import("../render/path.zig").Segment {
@@ -3268,6 +3482,17 @@ pub const Frame = struct {
     pub fn asset(f: *Frame, name: []const u8) Assets.Asset {
         const a = f.assets orelse return .{ .failed = .{ .err = error.UnknownAsset } };
         return a.get(name, f.serial, @intCast(@max(0, f.time_ms)));
+    }
+
+    /// #1130: the media at `src`, a file path or an `http`/`https` URL,
+    /// local and remote the same way: added as an asset named by `src`
+    /// the first time it's asked (`Assets.addSource`: a URL only from the
+    /// internet at large, for sources from content), then as `asset`.
+    /// Out of memory adding it: `failed`.
+    pub fn assetAt(f: *Frame, src: []const u8) Assets.Asset {
+        const a = f.assets orelse return .{ .failed = .{ .err = error.UnknownAsset } };
+        if (!a.entries.contains(src)) a.addSource(src, src) catch return .{ .failed = .{ .err = error.OutOfMemory } };
+        return a.get(src, f.serial, @intCast(@max(0, f.time_ms)));
     }
 
     pub fn rank(f: *Frame, owner: Id, query: []const u8, count: usize, ctx: anytype) error{OutOfMemory}![]const usize {
@@ -3471,6 +3696,29 @@ pub const Frame = struct {
         return out.value;
     }
 
+    /// #1155: `k` played under `key` from the first frame asked for (a
+    /// new `run` starts it over: interruptible), on the frame clock, a
+    /// frame asked while it plays. Under reduced motion its resting
+    /// value, no frames.
+    pub fn keyframes(f: *Frame, key: Id, k: animation.Keyframes, run_id: u32) Store.Error!f32 {
+        const p = try f.state(animation.Play, key);
+        if (f.reduceMotion()) return k.rest();
+        if (!p.started or p.run != run_id) p.* = .{ .started = true, .start_ms = f.time_ms, .run = run_id };
+        const out = k.at(f.time_ms - p.start_ms);
+        if (out.moving) f.redraw = true;
+        return out.value;
+    }
+
+    /// #1155: whether a loading state under `key` shows now
+    /// (`animation.Busy`: not before `delay_ms`, then at least `min_ms`),
+    /// a frame asked when that changes.
+    pub fn showBusy(f: *Frame, key: Id, busy: bool, o: animation.Busy.Options) Store.Error!bool {
+        const b = try f.state(animation.Busy, key);
+        const r = b.update(busy, f.time_ms, o);
+        if (r.next_ms) |at| f.redrawIn(@intCast(@max(0, at - f.time_ms)));
+        return r.shown;
+    }
+
     /// As `animate`, but the first frame `key` is asked for starts at
     /// `from` and moves to `target`, where `animate` would give `target`
     /// at once: what appears fades or slides in (`animateFrom(key, 0, 1,
@@ -3493,14 +3741,18 @@ pub const Stats = struct {
         const ui = s.ui;
         const t = &ui.frame_times;
         try w.beginObject();
+        var newest: [stats_newest]FrameTime = undefined;
+        const n = t.newest(stats_newest, &newest);
         try w.objectField("frames");
         try w.write(.{
             .shown = ui.frames_shown,
             .kept = t.len,
             .build_us = t.summary(.build),
+            .layout_us = t.summary(.layout),
             .render_us = t.summary(.render),
             .present_us = t.summary(.present),
             .total_us = t.summary(.total),
+            .newest = newest[0..n],
         });
         try w.objectField("caches");
         try w.write(.{
@@ -3517,6 +3769,10 @@ pub const Stats = struct {
     }
 };
 
+/// How many of the newest frames `stats` lists, each with its reasons
+/// and slowest phase (#1142).
+const stats_newest = 8;
+
 /// The numbers `stats` reports, read now.
 pub fn stats(ui: *const Ui) Stats {
     return .{ .ui = ui };
@@ -3524,7 +3780,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa), .methods = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa), .methods = .init(gpa), .counts = .init(gpa), .profile = .init(gpa), .inspector = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -3535,9 +3791,11 @@ pub const Options = struct {
     /// binary, and a frame drawing text with no faces logs it once.
     bundled_sans: bool = true,
     /// When `run` starts a debug server for `ZUI_DEBUG` (#944): `auto`
-    /// in Debug builds only, so a release app is never debuggable by
-    /// the variable alone; `allow` in any build; `never` not at all (a
-    /// server the app starts itself, `Ui.debug`, still runs).
+    /// and `allow` in any build, a release build's read-only (#1148:
+    /// reading the tree, screenshots, logs; no input, no values set);
+    /// with `allow`, `ZUI_DEBUG=write` lets clients change a release
+    /// app too; `never` not at all (a server the app starts itself,
+    /// `Ui.debug`, still runs).
     debug_server: DebugServer.Mode = .auto,
 };
 
@@ -3554,7 +3812,7 @@ const debug_built = (builtin.os.tag == .linux or builtin.os.tag == .windows) and
 
 /// #944: the debug server `ZUI_DEBUG` in `env` asks for, where tools
 /// find it; anything in the way logged at info, never failing the app.
-fn startDebug(ui: *Ui, env: *const std.process.Environ.Map) void {
+fn startDebug(ui: *Ui, io: std.Io, env: *const std.process.Environ.Map) void {
     if (!DebugServer.wanted(app_options.debug_server, builtin.mode == .debug, env)) return;
     const s = ui.gpa.create(DebugServer) catch {
         log.info("debug server: out of memory, not started", .{});
@@ -3570,6 +3828,44 @@ fn startDebug(ui: *Ui, env: *const std.process.Environ.Map) void {
     };
     ui.debug_owned = s;
     ui.debug = s;
+    // #1148: a release build's server reads, never writes, unless the
+    // variable says so (`ZUI_DEBUG=write`).
+    if (DebugServer.startsReadOnly(app_options.debug_server, builtin.mode == .debug, env)) {
+        ui.debug_read_only = true;
+        log.info("debug server read-only (a release build); ZUI_DEBUG=write lets clients change the app", .{});
+    }
+    // #1149: `zui dev`'s restart: what the last run left.
+    if (std.mem.eql(u8, env.get("ZUI_DEBUG") orelse "", "dev")) ui.restoreDev(io);
+}
+
+/// #1149: the dev state's path (`.zui/dev.state` in the folder the app
+/// runs in: `zui dev`'s project, beside its code, nothing elsewhere),
+/// then what it holds brought back: the focus and scroll offsets.
+fn restoreDev(ui: *Ui, io: std.Io) void {
+    ui.dev_state_path = ui.gpa.dupe(u8, dev_state.path) catch return;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, ui.dev_state_path, ui.gpa, .limited(dev_state.max_bytes)) catch return;
+    defer ui.gpa.free(bytes);
+    const st = dev_state.parse(bytes);
+    ui.dev_focus = st.focus;
+    for (st.scroll_ids[0..st.len], st.scrolls[0..st.len]) |id, xy| {
+        const sc = ui.store.get(scroll_.Scroll, id) catch continue;
+        sc.x = xy[0];
+        sc.y = xy[1];
+    }
+    log.info("dev: restored the focus and {d} scroll offsets", .{st.len});
+}
+
+/// #1149: the focus and scroll offsets written for `zui dev`'s next run.
+fn saveDev(ui: *Ui, io: std.Io) void {
+    if (ui.dev_state_path.len == 0) return;
+    var ids: [dev_state.max_scrolls]Id = undefined;
+    var scrolls: [dev_state.max_scrolls]scroll_.Scroll = undefined;
+    const n = ui.store.valuesOf(scroll_.Scroll, &ids, &scrolls);
+    var buf: [dev_state.max_bytes]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    dev_state.write(&w, ui.input.focused, ids[0..n], scrolls[0..n]) catch return;
+    std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(ui.dev_state_path) orelse ".") catch |e| return log.info("dev: state not written: {t}", .{e});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ui.dev_state_path, .data = w.buffered() }) catch |e| log.info("dev: state not written: {t}", .{e});
 }
 
 /// #888: zui's bundled sans as `faces` when the app set none, set up
@@ -3683,7 +3979,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         f.popup_native = true;
         f.popup_places = try window.popupPlaces(f.arena);
     };
-    const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
+    const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen and !ui.splash;
     // zui's own frame (title bar, borders) at the window's scale: the
     // zoom is the app's content, as browsers and GNOME apps keep theirs.
     const zoomed = f.scale;
@@ -3726,6 +4022,11 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         try ui.syncTray(d, &f);
     };
     if (builtin.os.tag == .linux or builtin.os.tag == .windows) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) try syncShortcuts(d, &f);
+    // #1149: a failing build `zui dev` sent, over the app's top.
+    if (ui.debug) |d| if (ui.building == .main and d.devError().len > 0) {
+        var shown = true;
+        _ = try @import("../widgets/info_bar.zig").infoBar(&f, @src(), .{ .x = f.client.x, .y = f.client.y, .w = f.client.w, .h = f.client.h / 2 }, d.devError(), &shown, .{ .severity = .@"error", .closable = false, .max_height = f.client.h / 2 });
+    };
     // The window's frame goes over the app's, taking presses first.
     f.scale = scale;
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
@@ -3935,6 +4236,23 @@ fn tookInput(f: *const Frame) bool {
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
+/// #1145: whether a list holds a filtered or backdrop group (drawn on
+/// one thread, `software.renderThreaded`).
+fn filteredList(cmds: []const DrawList.Command) bool {
+    for (cmds) |cmd| if (cmd == .push_group and (cmd.push_group.filter.len > 0 or cmd.push_group.backdrop.len > 0)) return true;
+    return false;
+}
+
+/// #1142: the reasons a frame's own content says it was built for:
+/// answers and the app's sources it heard.
+fn reasonsOf(f: *const Frame) stats_.Reasons {
+    return .{
+        .source = f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0,
+        .net = f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0,
+        .portal = f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or f.launch_tokens.len > 0,
+    };
+}
+
 /// Whether `events` hold input widgets act on (presses, keys, text,
 /// scrolls, pastes), which can change the app's state mid-build.
 fn actsOn(events: []const Event) bool {
@@ -3971,6 +4289,18 @@ fn syncOutputs(ui: *Ui, window: anytype, f: *const Frame) !void {
     }
 }
 
+/// Whether `k` types something: letters, digits, space, punctuation,
+/// Enter, Tab, Backspace (what a global shortcut without Ctrl, Alt or
+/// Super would steal from every other app).
+fn typesText(k: @import("../platform/key.zig").Key) bool {
+    const n = @tagName(k);
+    if (n.len == 1) return true; // a..z, 0..9
+    return switch (k) {
+        .space, .enter, .tab, .backspace, .delete, .minus, .equal, .comma, .period, .slash, .semicolon, .apostrophe, .grave, .bracket_left, .bracket_right, .backslash => true,
+        else => false,
+    };
+}
+
 /// Sends the desktop the shortcuts frame `f` asked to bind
 /// (`Frame.globalShortcuts`): each action with a shortcut, by name.
 fn syncShortcuts(d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
@@ -3978,7 +4308,15 @@ fn syncShortcuts(d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
     const Shortcut = if (builtin.os.tag == .windows) @import("../platform/win32/services.zig").Shortcut else @import("../platform/portal/GlobalShortcuts.zig").Shortcut;
     var list: std.ArrayList(Shortcut) = .empty;
     for (f.global_ask) |a| if (a.shortcut) |s| {
-        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}), .key = s.key, .mods = s.mods });
+        // #1138: its modifiers as pressed (`primary` resolved); one that
+        // would take a key as typed everywhere (no Ctrl, Alt or Super)
+        // never bound system wide.
+        const mods = s.effective();
+        if (!mods.ctrl and !mods.alt and !mods.super and typesText(s.key)) {
+            log.warn("global shortcut {s} left out: {f} alone would take that key from every app; give it Ctrl, Alt or Super", .{ a.name, s });
+            continue;
+        }
+        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}), .key = s.key, .mods = mods });
     };
     try d.setShortcuts(list.items);
 }
@@ -4285,6 +4623,10 @@ pub fn deinit(ui: *Ui) void {
     }
     ui.gpa.free(ui.app_id_copy);
     ui.values.deinit();
+    ui.counts.deinit();
+    ui.profile.deinit();
+    ui.inspector.deinit();
+    ui.gpa.free(ui.dev_state_path);
     ui.methods.deinit();
     ui.reads.deinit();
     // A `Resource` or `Persisted` left attached would be polled after it went.
@@ -4294,8 +4636,9 @@ pub fn deinit(ui: *Ui) void {
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
     ui.sign_in.deinit();
-    ui.net.deinit();
+    // Assets first: a URL asset's request is withdrawn from a live Net (#1130).
     ui.assets.deinit();
+    ui.net.deinit();
     ui.windows.deinit();
     if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
@@ -4321,6 +4664,39 @@ pub fn deinit(ui: *Ui) void {
 }
 
 /// Hands `e` to the next frame (`Frame.events`).
+/// Shift with a wheel scrolls sideways, as GTK's, Qt's and browsers':
+/// a wheel's vertical move (no horizontal part) becomes horizontal,
+/// notches too. A touchpad's moves (`finger`, `continuous`) have their
+/// own sideways part and are left as they are.
+fn shiftScroll(sc: Event.Scroll) Event.Scroll {
+    if (!sc.mods.shift or sc.x != 0 or sc.steps_x != 0) return sc;
+    if (sc.source == .finger or sc.source == .continuous) return sc;
+    var out = sc;
+    out.x = sc.y;
+    out.steps_x = sc.steps_y;
+    out.y = 0;
+    out.steps_y = 0;
+    return out;
+}
+
+test "Shift+wheel scrolls sideways; a touchpad's and an unshifted one's stay" {
+    const down: Event.Scroll = .{ .x = 0, .y = 15, .steps_y = 1, .source = .wheel, .mods = .{ .shift = true } };
+    const s = shiftScroll(down);
+    try testing.expectEqual(@as(f32, 15), s.x);
+    try testing.expectEqual(@as(f32, 0), s.y);
+    try testing.expectEqual(@as(f32, 1), s.steps_x);
+    try testing.expect(s.mods.shift);
+    var pad = down;
+    pad.source = .finger;
+    try testing.expectEqual(@as(f32, 15), shiftScroll(pad).y);
+    var plain = down;
+    plain.mods = .{};
+    try testing.expectEqual(@as(f32, 15), shiftScroll(plain).y);
+    var tilt = down;
+    tilt.x = 4;
+    try testing.expectEqual(@as(f32, 15), shiftScroll(tilt).y);
+}
+
 pub fn addEvent(ui: *Ui, e: Event) void {
     switch (e) {
         // The first finger taps and scrolls (`touch.zig`); widgets hear
@@ -4335,9 +4711,13 @@ pub fn addEvent(ui: *Ui, e: Event) void {
         // The mouse has the pointer: a finger held or a fling lets go
         // (its scrolls would go where the mouse is, its lift take the
         // mouse's pointer away), the pointer left to the mouse.
-        .pointer_enter, .pointer_motion, .pointer_button, .scroll => {
+        .pointer_enter, .pointer_motion, .pointer_button => {
             if (ui.touches.active()) ui.touches.reset();
             ui.pending.push(e);
+        },
+        .scroll => |sc| {
+            if (ui.touches.active()) ui.touches.reset();
+            ui.pending.push(.{ .scroll = shiftScroll(sc) });
         },
         // The mouse leaving while a finger has the pointer (unplugged
         // mid-drag): the pointer is the finger's, which leaves as it
@@ -4465,6 +4845,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     const run_assets = ui.assets.io == null;
     if (run_assets) ui.assets.io = io;
     ui.assets.waker = &ui.waker;
+    ui.assets.net = &ui.net;
     ui.running_io = io;
     defer {
         // Widgets' jobs use this Io and the waker: done before it goes.
@@ -4508,12 +4889,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // one; one the app started told the app's id for `about`.
     if (comptime debug_built and @hasDecl(W, "zoneEnv")) if (ui.debug == null and !ui.debug_tried) {
         ui.debug_tried = true;
-        if (window.zoneEnv()) |env| ui.startDebug(env);
+        if (window.zoneEnv()) |env| ui.startDebug(io, env);
     };
     // #1067: Windows' window keeps only what the debug server reads.
     if (comptime debug_built and @hasDecl(W, "debugEnv")) if (ui.debug == null and !ui.debug_tried) {
         ui.debug_tried = true;
-        if (window.debugEnv()) |env| ui.startDebug(env);
+        if (window.debugEnv()) |env| ui.startDebug(io, env);
     };
     if (ui.debug) |d| if (d.appId().len == 0) d.setAppId(ui.app_id);
     // Other windows left open by an earlier run were of this type.
@@ -4570,7 +4951,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Assets that landed: any window may draw them (#880). A stepped
         // clock waits for what started, so it lands in this turn.
         if (!@hasField(W, "wake_fd") and !@hasField(W, "wake_event")) ui.assets.settle();
-        if (ui.assets.poll()) {
+        if (ui.assets.pollAt(@intCast(@max(ui.clock_ms, 0)))) {
             main.touch();
             ui.markOthers(null);
         }
@@ -4583,10 +4964,34 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (ui.debug) |d| {
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
             d.values = &ui.values;
+            d.diagnostics = &ui.diagnostics;
+            d.counts = &ui.counts;
+            d.overlay = &ui.overlay;
+            d.profile = &ui.profile;
+            d.frame_times = &ui.frame_times;
+            d.inspector = &ui.inspector;
+            d.input = &ui.input;
             d.methods = &ui.methods;
             d.read_only = ui.debug_read_only;
             d.read_only_from = &ui.debug_read_only; // read at each request
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
+                main.touch();
+                ui.markOthers(null);
+            }
+            // #1149: `zui dev` rebuilt the app: its state written, gone.
+            if (d.quit_asked) {
+                ui.saveDev(io);
+                return;
+            }
+            // #1148: a client connected or gone shows at once (the bar).
+            const connected: Overlay.Connected = if (d.clientCount() == 0) .none else if (ui.debug_read_only) .read_only else .writable;
+            if (connected != ui.overlay.connected) {
+                ui.overlay.connected = connected;
+                d.overlay_changed = true;
+            }
+            // #1143: an overlay turned on or off shows at once.
+            if (d.overlay_changed) {
+                d.overlay_changed = false;
                 main.touch();
                 ui.markOthers(null);
             }
@@ -4903,6 +5308,12 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             continue;
         };
         x.loop.window_frame = windowFrameOf(w);
+        if (o.splash and o.layer == null) {
+            x.state.splash = true;
+            if (@hasDecl(W, "setDecorations")) w.setDecorations(.client) catch {};
+            if (@hasDecl(W, "setLimits")) w.setLimits(.{ .min_width = o.width, .min_height = o.height, .max_width = o.width, .max_height = o.height }) catch {};
+            if (@hasDecl(W, "setSplash")) w.setSplash() catch |err| log.info("a splash screen's type not set: {t}", .{err});
+        }
         // A dialog of another window: the main one (`window`) or one open.
         if (@hasDecl(W, "setDialog")) if (o.layer == null) if (o.parent) |pid| {
             const parent: ?*W = if (pid == .main) window else if (ws.find(pid)) |px| (if (px.kind == kindOf(W)) @as(*W, @ptrCast(@alignCast(px.window))) else null) else null;
@@ -5166,8 +5577,14 @@ fn sweepPollers(ui: *Ui) void {
 /// The windows whose last frame read a `State` set since (#834), or
 /// lost track of what it read (out of memory), need a new frame.
 fn markReaders(ui: *Ui, main: *Loop) void {
-    if (!ui.windows.main_gone and ui.reads.changed()) main.touch();
-    for (ui.windows.open.items) |x| if (x.state.reads.changed()) x.loop.touch();
+    if (!ui.windows.main_gone and ui.reads.changed()) {
+        main.touch();
+        main.why.state = true;
+    }
+    for (ui.windows.open.items) |x| if (x.state.reads.changed()) {
+        x.loop.touch();
+        x.loop.why.state = true;
+    };
 }
 
 /// Drops every window's reads of `v` (#834): a `State` going away
@@ -5317,10 +5734,12 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     if (loop.deadline) |d| if (ui.clock_ms >= d) {
         loop.deadline = null;
         loop.dirty = true;
+        loop.why.redraw = true;
     };
     if (loop.wall_deadline) |d| if (ui.wall.ns >= d) {
         loop.wall_deadline = null;
         loop.dirty = true;
+        loop.why.redraw = true;
     };
     // Every event gets a frame for now (resize included); widgets
     // will say whether an event changed anything once they exist.
@@ -5340,12 +5759,14 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         if (e == .close and lock_window and !window.gone) continue;
         ui.addEvent(e);
         loop.touch();
+        if (isInput(e)) loop.why.input = true else loop.why.window = true;
         if (e == .close) closing = true;
     }
     // #331: what UI Automation's clients asked of this window's elements, done as its input.
     if (@hasDecl(W, "takeAccessRequests")) for (window.takeAccessRequests()) |r| {
         if (!blocked) ui.applyRequest(r);
         loop.touch();
+        loop.why.input = true;
     };
     if (@hasDecl(W, "accessWantsFrame") and window.accessWantsFrame()) loop.touch();
     // A fling's step, and another frame while it goes on; none under a
@@ -5383,6 +5804,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     if (isFocused(window) != loop.focused) {
         loop.focused = !loop.focused;
         loop.dirty = true;
+        loop.why.window = true;
         if (loop.focused) loop.resend_text_area = true;
     }
     // So does a popup the system placed or closed.
@@ -5404,11 +5826,13 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     if (ui.zoomNow() != loop.zoom) {
         loop.zoom = ui.zoomNow();
         loop.dirty = true;
+        loop.why.window = true;
     }
     // So does maximizing, tiling or who decorates the window.
     if (!std.meta.eql(windowFrameOf(window), loop.window_frame)) {
         loop.window_frame = windowFrameOf(window);
         loop.dirty = true;
+        loop.why.window = true;
     }
     // A headless window's time ran out: no more input will come, so
     // its close is final, not one the app is asked about.
@@ -5433,6 +5857,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     if (loop.dirty and window.canDraw()) {
         const hits = ui.glyphs.hits;
         const misses = ui.glyphs.misses;
+        const runs_before = ui.runs.misses;
+        const images_before = ui.images.misses;
         // ponytail: four clock reads a frame even when the core log
         // is off (~100 ns); gate on the log level if that ever shows.
         const px = try window.frame();
@@ -5442,6 +5868,10 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
         var acted = tookInput(&f);
+        // Why: every build's answers, before a rebuild without them.
+        var why = reasonsOf(&f);
+        // Layout time of every build `build_ns` covers.
+        var layout_sum = f.layout_ns;
         // Events held back for frames of their own (one click a frame,
         // #534): built now, routed where the widgets were shown, and
         // only the last shown, with the first window request asked.
@@ -5451,6 +5881,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             quit = f.close_window;
             acted = acted or tookInput(&f);
+            why = why.with(reasonsOf(&f));
+            layout_sum +|= f.layout_ns;
             if (held_request == null) held_request = f.window_request;
             if (f.foreign_activate) |id| held_activate = id;
         }
@@ -5467,6 +5899,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.hold_events = true;
             defer ui.hold_events = false;
             f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+            layout_sum +|= f.layout_ns;
             if (f.window_request == null) f.window_request = asked;
             if (f.foreign_activate) |id| held_activate = id;
             quit = quit or f.close_window;
@@ -5497,13 +5930,33 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         const glyphs_now: DrawnGlyphs = .{ .contrast = ui.glyphs.contrast, .hint_max_px = ui.glyphs.hint_max_px };
         const glyphs_changed = if (ui.drawn_glyphs) |d| !d.eql(glyphs_now) else false;
         ui.drawn_glyphs = glyphs_now;
+        const overlaid = ui.overlay.on();
         const area = try ui.damage.next(ui.gpa, f.list.commands.items, px.buffer, px.width, px.height, .{
-            .force = window.needsCommit() or glyphs_changed,
+            .force = window.needsCommit() or glyphs_changed or overlaid or ui.overlay_clear > 0,
             .fonts = ui.glyphs.fonts.items,
         });
+        // #1143: under an overlay the whole frame is drawn and shown (the
+        // buffers take turns: a part would keep an older outline), the
+        // outlines over it; once off, two whole frames clear them.
+        var shown_areas: [Damage.Region.max_areas]Damage.Area = undefined;
+        var shown_len: usize = 0;
         if (area) |region| {
             var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
-            for (region.slice()) |a| try ui.renderArea(&f, &b, a);
+            if (overlaid) {
+                const whole: Damage.Area = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(px.width), .y1 = @intCast(px.height) };
+                try ui.renderArea(&f, &b, whole);
+                drawOverlay(ui.overlay, &b, region.slice(), ui.input.next.items, px.scale);
+                shown_areas[0] = whole;
+                shown_len = 1;
+                ui.overlay_clear = 2;
+            } else {
+                for (region.slice()) |a| {
+                    try ui.renderArea(&f, &b, a);
+                    shown_areas[shown_len] = a;
+                    shown_len += 1;
+                }
+                ui.overlay_clear -|= 1;
+            }
         }
         // ponytail: shrunk images (like text runs, `begin`) are kept by
         // the main window's frames: one only another window draws is
@@ -5511,11 +5964,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // over every window's frame, if apps draw big pictures there.
         if (ui.building == ui.windows.hearer()) ui.images.sweep(f.list.commands.items);
         const t2: std.Io.Timestamp = .now(io, .awake);
-        if (area) |region| {
+        if (area != null) {
             const WindowArea = W.Area;
             var shown: [Damage.Region.max_areas]WindowArea = undefined;
-            for (region.slice(), 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
-            try window.present(px, shown[0..region.len]);
+            for (shown_areas[0..shown_len], 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
+            try window.present(px, shown[0..shown_len]);
         } else if (f.redraw) try window.requestFrame();
         if (@hasDecl(W, "syncPopups")) try ui.showPopups(window, &f);
         // #331: UI Automation answers from the frame shown (every window its own provider).
@@ -5530,17 +5983,39 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             if (try a.frame(ui.accessibleViews(loop.focused, &views))) a11y_busy.* = true;
         };
         const t3: std.Io.Timestamp = .now(io, .awake);
+        // The inspector's nodes are this frame's, drawn anew or not (a pick
+        // asked of an idle app).
+        if (ui.inspector.on and is_main) ui.inspector.shownFrame();
         if (area != null) { // shown: a frame that changed nothing wasn't
             ui.frames_shown += 1;
-            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3) };
+            // #1137: another window shows: the splash screens go.
+            if (!ui.splash) for (ui.windows.open.items) |x| if (x.state.splash) {
+                x.close_now = true;
+            };
+            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = layout_sum, .reasons = loop.why.with(why.with(reasonsOf(&f))), .window = @backingInt(ui.building), .runs_shaped = @intCast(@min(ui.runs.misses -| runs_before, std.math.maxInt(u32))), .images_averaged = @intCast(@min(ui.images.misses -| images_before, std.math.maxInt(u32))), .filtered = ui.debug != null and filteredList(f.list.commands.items) };
+            loop.why = .{};
             ui.frame_times.add(ui.last_frame);
+            if (ui.profile.on) {
+                const p = &ui.profile;
+                const wid = ui.last_frame.window;
+                p.add(.{ .name = "frame", .cat = .frame, .window = wid, .ts_ns = t0.nanoseconds, .dur_ns = ns(t0, t3) });
+                p.add(.{ .name = "build", .cat = .phase, .window = wid, .ts_ns = t0.nanoseconds, .dur_ns = ns(t0, t1) });
+                p.add(.{ .name = "render", .cat = .phase, .window = wid, .ts_ns = t1.nanoseconds, .dur_ns = ns(t1, t2) });
+                p.add(.{ .name = "present", .cat = .phase, .window = wid, .ts_ns = t2.nanoseconds, .dur_ns = ns(t2, t3) });
+                p.add(.{ .name = "glyph cache bytes", .cat = .counter, .window = wid, .ts_ns = t3.nanoseconds, .dur_ns = ui.glyphs.bytes });
+                p.add(.{ .name = "image cache bytes", .cat = .counter, .window = wid, .ts_ns = t3.nanoseconds, .dur_ns = ui.images.bytes });
+                p.add(.{ .name = "text runs", .cat = .counter, .window = wid, .ts_ns = t3.nanoseconds, .dur_ns = ui.runs.count() });
+            }
             if (ui.debug) |d| d.note(.{ .frame = .{
                 .window = @backingInt(ui.building),
                 .build_ns = ui.last_frame.build_ns,
+                .layout_ns = ui.last_frame.layout_ns,
                 .render_ns = ui.last_frame.render_ns,
                 .present_ns = ui.last_frame.present_ns,
                 .damage_px = area.?.pixels(),
                 .areas = @intCast(area.?.len),
+                .reasons = @bitCast(ui.last_frame.reasons),
+                .slowest = @backingInt(ui.last_frame.slowest()),
             } });
         }
         log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d} px damaged in {d} areas), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
@@ -5801,6 +6276,16 @@ pub const Missing = struct {
     }
 };
 
+/// #1141: whether `p` is on this thread's stack, above the caller's
+/// frame: a caller's locals (a guess by address, Debug only: within
+/// `stack_guess` bytes above this function's frame).
+fn onStack(p: anytype) bool {
+    const stack_guess = 1 << 20;
+    const here = @frameAddress();
+    const at = @intFromPtr(p);
+    return at > here and at - here < stack_guess;
+}
+
 /// Whether `window` is focused: its `activated`, for backends that have
 /// one; otherwise always.
 /// Now, in ms: a headless window's clock (tests step it), else the
@@ -5922,6 +6407,81 @@ const DrawnGlyphs = struct {
     }
 };
 
+/// #1143: what the debug overlay outlines over each frame shown, drawn
+/// into the window's buffer after the frame, never in its draw list.
+pub const Overlay = struct {
+    /// The areas each frame repainted (red).
+    damage: bool = false,
+    /// Every widget's region built (blue): the whole frame is drawn
+    /// again while it's on.
+    widgets: bool = false,
+    /// #1148: a debug client is connected: a bar across the window's top
+    /// (amber when it may change the app, blue read-only). Set by `run`.
+    connected: Connected = .none,
+
+    pub const Connected = enum { none, writable, read_only };
+
+    pub fn on(o: Overlay) bool {
+        return o.damage or o.widgets or o.connected != .none;
+    }
+};
+
+/// #1143: `area`'s edges, 1 px (2 at 2x), in `c` over `b`.
+fn outline(b: *Bitmap, a: Damage.Area, c: Color, scale: f32) void {
+    const t: i32 = @max(1, @as(i32, @intFromFloat(@round(scale))));
+    const x0 = a.x0;
+    const y0 = a.y0;
+    const x1 = a.x1;
+    const y1 = a.y1;
+    if (x1 <= x0 or y1 <= y0) return;
+    b.fillRect(x0, y0, x1, @min(y1, y0 + t), c);
+    b.fillRect(x0, @max(y0, y1 - t), x1, y1, c);
+    b.fillRect(x0, y0, @min(x1, x0 + t), y1, c);
+    b.fillRect(@max(x0, x1 - t), y0, x1, y1, c);
+}
+
+/// #1143: the overlay over a frame just drawn into `b`: its damage areas
+/// and, asked, its widgets' regions (in `regions`, window pixels).
+fn drawOverlay(o: Overlay, b: *Bitmap, areas: []const Damage.Area, regions: []const routing.Region, scale: f32) void {
+    if (o.widgets) for (regions) |r| {
+        const x0 = @max(0, @floor(r.rect.x));
+        const y0 = @max(0, @floor(r.rect.y));
+        const x1 = @min(@as(f32, @floatFromInt(b.width)), @ceil(r.rect.x + r.rect.w));
+        const y1 = @min(@as(f32, @floatFromInt(b.height)), @ceil(r.rect.y + r.rect.h));
+        if (x1 <= x0 or y1 <= y0) continue;
+        outline(b, .{ .x0 = @intFromFloat(x0), .y0 = @intFromFloat(y0), .x1 = @intFromFloat(x1), .y1 = @intFromFloat(y1) }, overlay_widget, scale);
+    };
+    if (o.damage) for (areas) |a| outline(b, a, overlay_damage, scale);
+    if (o.connected != .none) {
+        const t: i32 = @max(3, @as(i32, @intFromFloat(@round(3 * scale))));
+        b.fillRect(0, 0, @intCast(b.width), @min(t, @as(i32, @intCast(b.height))), if (o.connected == .writable) overlay_connected else overlay_read_only);
+    }
+}
+
+const overlay_connected: Color = .hexa(0xff9f0aff);
+const overlay_read_only: Color = .hexa(0x0a84ffff);
+
+test "#1143: the overlay outlines damage areas and widgets' regions, inside the bitmap" {
+    var px: [16 * 8]u32 = @splat(0);
+    var b: Bitmap = .{ .pixels = &px, .width = 16, .height = 8, .stride = 16 };
+    const regions = [_]routing.Region{.{ .id = @fromBackingInt(@intCast(1)), .rect = .{ .x = 1, .y = 1, .w = 40, .h = 3 }, .sense = .{} }};
+    drawOverlay(.{ .damage = true, .widgets = true }, &b, &.{.{ .x0 = 8, .y0 = 4, .x1 = 12, .y1 = 8 }}, &regions, 1);
+    try testing.expect(px[1 * 16 + 1] != 0); // the widget's corner
+    try testing.expect(px[2 * 16 + 5] == 0); // inside it, nothing
+    try testing.expect(px[4 * 16 + 8] != 0); // the damage's corner
+    try testing.expect(px[6 * 16 + 10] == 0);
+    px = @splat(0);
+    drawOverlay(.{}, &b, &.{.{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 8 }}, &regions, 1);
+    for (px) |p| try testing.expectEqual(0, p);
+    // #1148: a client connected: a bar across the top, nothing under it.
+    drawOverlay(.{ .connected = .read_only }, &b, &.{}, &regions, 1);
+    for (0..16) |x| try testing.expect(px[x] != 0 and px[2 * 16 + x] != 0);
+    for (0..16) |x| try testing.expectEqual(0, px[3 * 16 + x]);
+}
+
+const overlay_damage: Color = .hexa(0xff3b30cc);
+const overlay_widget: Color = .hexa(0x0a84ffaa);
+
 /// Where a shown frame's time went, in nanoseconds.
 pub const FrameTime = struct {
     /// The app's build (widgets, layout) and what follows it before
@@ -5931,10 +6491,42 @@ pub const FrameTime = struct {
     render_ns: u64 = 0,
     /// Handing the buffer to the window.
     present_ns: u64 = 0,
+    /// #1142: of `build_ns`, the builder's layout (`zui.builder`'s
+    /// solve passes); 0 for widgets laid out by hand.
+    layout_ns: u64 = 0,
+    /// #1142: why the frame was built.
+    reasons: stats_.Reasons = .{},
+    /// #1142: the window it was for (`WindowId`'s number, 0 the main).
+    window: u32 = 0,
+    /// #1145: text runs it shaped (cache misses) and images it averaged
+    /// down (shrunk past 2x, not from the cache).
+    runs_shaped: u32 = 0,
+    images_averaged: u32 = 0,
+    /// #1145: its list holds a filter or backdrop: drawn on one thread.
+    filtered: bool = false,
 
     /// Build, render and present time together, in ns.
     pub fn total(t: FrameTime) u64 {
         return t.build_ns + t.render_ns + t.present_ns;
+    }
+
+    /// A frame's phases, the build less its layout apart (#1142).
+    pub const Phase = enum { build, layout, render, present };
+
+    /// The phase that took longest: where a slow frame's time went.
+    pub fn slowest(t: FrameTime) Phase {
+        const parts = [_]u64{ t.build_ns -| t.layout_ns, t.layout_ns, t.render_ns, t.present_ns };
+        var at: usize = 0;
+        for (parts, 0..) |p, i| if (p > parts[at]) {
+            at = i;
+        };
+        return @fromBackingInt(@intCast(at));
+    }
+
+    /// One frame as JSON: its window, times in ns, reasons, slowest
+    /// phase.
+    pub fn jsonStringify(t: FrameTime, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.write(.{ .window = t.window, .build_ns = t.build_ns, .layout_ns = t.layout_ns, .render_ns = t.render_ns, .present_ns = t.present_ns, .reasons = t.reasons, .slowest = @tagName(t.slowest()) });
     }
 };
 
@@ -6066,7 +6658,17 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     }
     const held = ui.input.split;
     if (!ui.hold_events) ui.input.split = rest;
+    ui.input.now_ms = ui.clock_ms;
     ui.input.beginFrame(targets, events, before, scale_before, scale, held);
+    if (ui.dev_focus) |id| {
+        for (ui.input.regions.items) |reg| if (reg.id == id) {
+            ui.input.focused = id;
+            ui.dev_focus = null;
+            break;
+        };
+        ui.dev_focus_frames += 1;
+        if (ui.dev_focus_frames > 4) ui.dev_focus = null;
+    }
     // Drags from other apps start and end as the platform says.
     ui.drags.over = false;
     ui.drags.chosen = null;
@@ -6134,9 +6736,25 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     ui.reads.clear();
     _ = ui.auditTheme();
     ui.frames_begun += 1;
+    // #1138: an input method composing as the frame begins; its events
+    // say when it starts and stops (a frame built again hears the same).
+    const composing = ui.composing;
+    if (!ui.hold_events) for (events) |e| switch (e) {
+        .preedit => |pe| ui.composing = pe.len > 0,
+        .text => ui.composing = false,
+        else => {},
+    };
+    // #1143: the main window's frames counted (ponytail: each window's
+    // own counts once an app needs them; their nodes share paths).
+    if (ui.building == .main) ui.counts.beginFrame();
+    const inspecting = ui.inspector.on and ui.building == .main;
+    if (inspecting) ui.inspector.beginFrame();
     return .{
         .arena = arena,
         .serial = ui.frames_begun,
+        .counts = if (ui.counts.on and ui.building == .main) &ui.counts else null,
+        .profile = if (ui.profile.on) &ui.profile else null,
+        .inspector = if (inspecting) &ui.inspector else null,
         .io = ui.running_io,
         .waker = if (ui.running_io != null) &ui.waker else null,
         .width = width,
@@ -6150,6 +6768,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .edit_caps = ui.edit_caps,
         .local_zone = if (ui.local_zone) |*l| &l.zone else &time.Zone.utc,
         .events = events,
+        .composing = composing,
         .debug = if (ui.hold_events) null else ui.debug,
         .fired = debug_fired,
         .debug_fired = debug_fired.items.len > 0,
@@ -6193,6 +6812,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .styles = ui.styles,
         .styles_slot = &ui.styles,
         .style_missing = &ui.style_missing,
+        .dev = .{ .warned = &ui.dev_warned, .count = &ui.dev_warnings, .recent = &ui.diagnostics },
         .high_contrast = ui.high_contrast orelse (ui.system.contrast == .high),
         .accent = if (ui.follow_system) ui.system.accent else null,
         .contrast_warned = &ui.contrast_warned,
@@ -14300,9 +14920,10 @@ test "#943 review: keys and presses to a password field are never noted, even th
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try testing.expectEqual(0, try testNotes(&server, "key", "backspace", &out));
-    // A press on it neither (a motion goes to no widget: told).
+    // A press on it neither, nor a motion over it (#1139: motions go to
+    // the widget under the pointer).
     try testing.expectEqual(0, try testNotes(&server, "pointer", "\"pressed\":true", &out));
-    try testing.expectEqual(1, try testNotes(&server, "pointer", "pointer_motion", &out));
+    try testing.expectEqual(0, try testNotes(&server, "pointer", "pointer_motion", &out));
 }
 
 const FailingBuild = struct {
@@ -14344,4 +14965,95 @@ test "review of #331: values screen readers set for two widgets before a frame e
     var many: ValueRequests = .{};
     for (0..ValueRequests.max + 3) |i| many.put(.{ .id = @fromBackingInt(@intCast(100 + i)), .value = 1 });
     try testing.expectEqual(@as(u8, ValueRequests.max), many.len);
+}
+
+test "#1158: a path's gradient stops and dashes built on a stack gone before the render still draw: the frame keeps copies" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Card = struct {
+        // Stops and dashes on this function's stack, gone once it returns.
+        fn draw(f: *Frame) !void {
+            const stops = [_]vpath.Stop{ .{ .offset = 0, .color = .hex(0xff0000) }, .{ .offset = 1, .color = .hex(0x0000ff) } };
+            const dashes = [_]f32{ 4, 2 };
+            const square = [_]vpath.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 10, .y = 0 } }, .{ .line = .{ .x = 10, .y = 10 } }, .close };
+            try f.draw(.{ .path = .{
+                .segments = try f.arena.dupe(vpath.Segment, &square),
+                .paint = .{ .linear = .{ .from = .{ .x = 0, .y = 0 }, .to = .{ .x = 10, .y = 0 }, .gradient = .{ .stops = &stops } } },
+                .stroke = .{ .width = 1, .dashes = &dashes },
+            } });
+        }
+    };
+    var f = try t.frame(20, 20, 1);
+    try Card.draw(&f);
+    // Something else on the stack where the stops were.
+    var junk: [64]u8 = @splat(0xAA);
+    std.mem.doNotOptimizeAway(&junk);
+    const p = f.list.commands.items[f.list.commands.items.len - 1].path;
+    try testing.expectEqual(Color.hex(0xff0000), p.paint.linear.gradient.stops[0].color);
+    try testing.expectEqualSlices(f32, &.{ 4, 2 }, p.stroke.?.dashes);
+    try f.end();
+}
+
+test "#1141: Debug checks: a path's segments on the stack, and one widget's id built twice, each warned of once" {
+    if (builtin.mode != .debug) return;
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Drawn = struct {
+        fn onStack(f: *Frame) !void {
+            // `var`: a constant array would live in the binary, not here.
+            var square = [_]vpath.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 4, .y = 4 } }, .close };
+            _ = &square;
+            try f.draw(.{ .path = .{ .segments = &square, .paint = .{ .solid = .hex(0) } } });
+        }
+        fn copied(f: *Frame) !void {
+            const square = [_]vpath.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 4, .y = 4 } }, .close };
+            try f.draw(.{ .path = .{ .segments = try f.arena.dupe(vpath.Segment, &square), .paint = .{ .solid = .hex(0) } } });
+        }
+        fn twice(f: *Frame) !void {
+            for (0..2) |i| _ = try widgets.button(f, @src(), .{ .x = 0, .y = @floatFromInt(i * 30), .w = 80, .h = 24 }, "Same", .{});
+        }
+    };
+    var f = try t.frame(100, 100, 1);
+    try Drawn.copied(&f);
+    try f.end();
+    try testing.expectEqual(0, t.ui.dev_warnings);
+    for (0..2) |_| {
+        f = try t.frame(100, 100, 1);
+        try Drawn.onStack(&f);
+        f.list.commands.items.len -= 1; // not rendered: its segments are gone
+        try f.end();
+    }
+    try testing.expectEqual(1, t.ui.dev_warnings); // once
+    f = try t.frame(100, 100, 1);
+    try Drawn.twice(&f);
+    try f.end();
+    try testing.expectEqual(2, t.ui.dev_warnings);
+}
+
+test "#1137: a splash window opens fixed, undecorated, marked a splash; it goes once another window shows a frame" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    const splash = try ui.openWindow(.{ .title = "Loading", .width = 6, .height = 3, .splash = true });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    // The main window showed its first frame on that turn: the splash is
+    // closed on the next.
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expect(!ui.windows.isOpen(splash));
+}
+
+test "#1138 review: a global shortcut binds its primary modifier; one without Ctrl, Alt or Super on a typing key is left out" {
+    const f1 = (@import("action.zig").Shortcut{ .key = .s, .primary = true }).effective();
+    try testing.expect(f1.ctrl or f1.super);
+    try testing.expect(typesText(.s) and typesText(.space) and !typesText(.f5));
 }

@@ -116,6 +116,18 @@ pub const PdfViewOptions = @import("pdf_view.zig").Options;
 pub const preview = @import("preview.zig").preview;
 pub const Preview = @import("preview.zig").Preview;
 pub const PreviewOptions = @import("preview.zig").Options;
+/// #1131: whatever an asset turned out to be, a video or a sound, played.
+pub const mediaPlayer = @import("media_player.zig").mediaPlayer;
+/// #1137: what an app shows before its document (`start_screen.zig`).
+pub const startScreen = @import("start_screen.zig").startScreen;
+/// What the start screen shows (`startScreen`).
+pub const StartScreenOptions = @import("start_screen.zig").Options;
+/// A recent file or pinned place on the start screen.
+pub const StartEntry = @import("start_screen.zig").Entry;
+/// #1131: a media player's state, kept by the app (`mediaPlayer`).
+pub const MediaPlayer = @import("media_player.zig").MediaPlayer;
+/// `mediaPlayer`'s options: its label, fit, autoplay.
+pub const MediaPlayerOptions = @import("media_player.zig").Options;
 pub const Pixels = image_mod.Pixels;
 pub const Fit = image_mod.Fit;
 pub const animation = image_mod.animation;
@@ -389,6 +401,11 @@ pub const Navigation = navigation_mod.Navigation;
 pub const NavigationView = navigation_mod.NavigationView;
 pub const NavigationOptions = navigation_mod.Options;
 pub const beginNavigationView = navigation_mod.beginNavigationView;
+/// Whether a widget had a region last frame within a rect: keys for a
+/// view its focus is in.
+pub const navigationWithin = navigation_mod.within;
+/// `navigationWithin`, not in a modal opened over the view above `anchor`.
+pub const navigationWithinBelow = navigation_mod.withinBelow;
 /// A button opening a menu, and a split button (`menu_button.zig`, #679).
 pub const menuButton = menu_button_mod.menuButton;
 pub const splitButton = menu_button_mod.splitButton;

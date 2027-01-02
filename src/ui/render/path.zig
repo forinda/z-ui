@@ -174,7 +174,17 @@ pub const Spread = enum {
 /// (a lower offset after a higher one counts as the higher), mixed in
 /// sRGB, premultiplied, as SVG and CSS do. `transform` maps the gradient's space into the
 /// path's (SVG's `gradientTransform`).
-pub const Gradient = struct { stops: []const Stop, spread: Spread = .pad, transform: Transform = .identity };
+pub const Gradient = struct {
+    stops: []const Stop,
+    spread: Spread = .pad,
+    transform: Transform = .identity,
+    /// #1150: where stops are mixed: sRGB's values (SVG, CSS's default)
+    /// or OKLab (CSS's `in oklab`: no grey between hues).
+    space: Space = .srgb,
+};
+
+/// #1150: a gradient's interpolation space.
+pub const Space = enum { srgb, oklab };
 
 /// What a path is filled or stroked with. Points are in the gradient's
 /// space, which its `Gradient.transform` maps into the path's (before the
@@ -187,6 +197,10 @@ pub const Paint = union(enum) {
     /// The last stop on the circle around `center`; the first at
     /// `focus` (the center when null; one outside is pulled in).
     radial: struct { center: Point, radius: f32, focus: ?Point = null, gradient: Gradient },
+    /// #1156: stops round `center`, clockwise (y down) from `angle`
+    /// radians past the +x axis, as CSS's `conic-gradient` (whose 0 is
+    /// up: −π/2 here).
+    conic: struct { center: Point, angle: f32 = 0, gradient: Gradient },
 };
 
 /// A path to draw (the draw list's `path` command): `segments` filled
@@ -915,6 +929,10 @@ pub fn hash(p: Path) u64 {
             put(&h, [2]f32{ r.radius, @floatFromInt(@intFromBool(r.focus != null)) });
             break :blk r.gradient;
         },
+        .conic => |c| blk: {
+            put(&h, [3]f32{ c.center.x, c.center.y, c.angle });
+            break :blk c.gradient;
+        },
     };
     if (grad) |g| {
         put(&h, g.stops.len);
@@ -923,6 +941,7 @@ pub fn hash(p: Path) u64 {
             put(&h, [4]u8{ st.color.r, st.color.g, st.color.b, st.color.a });
         }
         put(&h, @backingInt(g.spread));
+        put(&h, @backingInt(g.space));
         put(&h, transformFloats(g.transform));
     }
     put(&h, @backingInt(p.rule));
@@ -978,6 +997,16 @@ pub fn paintAt(paint: Paint, inverse: Transform, x: f32, y: f32) Color {
             const disc = @max(0, qd * qd - a * qq);
             break :blk stopsAt(r.gradient, (qd - @sqrt(disc)) / a);
         },
+        .conic => |c| blk: {
+            const g = gradientPoint(c.gradient, q) orelse break :blk lastStop(c.gradient);
+            const dx = g.x - c.center.x;
+            const dy = g.y - c.center.y;
+            if (dx == 0 and dy == 0) break :blk stopsAt(c.gradient, 0);
+            const start = if (std.math.isFinite(c.angle)) c.angle else 0;
+            var turn = (std.math.atan2(dy, dx) - start) / (2 * std.math.pi);
+            turn -= @floor(turn);
+            break :blk stopsAt(c.gradient, turn);
+        },
     };
 }
 
@@ -1014,12 +1043,32 @@ fn stopsAt(g: Gradient, t_in: f32) Color {
             @max(off, std.math.clamp(if (std.math.isFinite(g.stops[i + 1].offset)) g.stops[i + 1].offset else 0, 0, 1)) == off;
         if (t <= off and !next_same) {
             if (i == 0 or off == prev_off) return s.color;
-            return mix(prev, s.color, (t - prev_off) / (off - prev_off));
+            const k = (t - prev_off) / (off - prev_off);
+            return if (g.space == .oklab) mixOk(prev, s.color, k) else mix(prev, s.color, k);
         }
         prev_off = off;
         prev = s.color;
     }
     return prev;
+}
+
+/// #1150: `a` to `b` by `f` in OKLab, premultiplied as `mix` is (a stop
+/// fading out keeps its hue).
+fn mixOk(a: Color, b: Color, f: f32) Color {
+    if (!(f > 0)) return a;
+    if (f >= 1) return b;
+    const aa: f32 = @as(f32, @floatFromInt(a.a)) / 255;
+    const ba: f32 = @as(f32, @floatFromInt(b.a)) / 255;
+    const alpha = aa + (ba - aa) * f;
+    if (!(alpha > 0)) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    // Each stop's OKLab weighted by its alpha, then divided out: a stop
+    // fading out counts for less and keeps its hue.
+    const x = a.toOklab();
+    const y = b.toOklab();
+    const l = (x.l * aa + (y.l * ba - x.l * aa) * f) / alpha;
+    const ca = (x.a * aa + (y.a * ba - x.a * aa) * f) / alpha;
+    const cb = (x.b * aa + (y.b * ba - x.b * aa) * f) / alpha;
+    return Color.fromOklab(.{ .l = l, .a = ca, .b = cb }, @intFromFloat(@round(alpha * 255)));
 }
 
 /// `a` to `b` by `f`, premultiplied (CSS Images 3): a stop's color
@@ -1243,6 +1292,23 @@ test "linear gradients: the stops at the ends, mixed between, padded, reflected,
     try testing.expectEqual(lin(.pad, 2), lin(.repeat, 12));
 }
 
+test "#1156: conic gradients round their center from their angle, clockwise" {
+    const stops = [_]Stop{ .{ .offset = 0, .color = .hex(0x000000) }, .{ .offset = 1, .color = .hex(0xffffff) } };
+    const p: Paint = .{ .conic = .{ .center = .{ .x = 0, .y = 0 }, .gradient = .{ .stops = &stops } } };
+    // Along +x the start; a quarter turn down (y down) a quarter of the way.
+    try std.testing.expectEqual(Color.hex(0x000000), paintAt(p, .identity, 10, 0.0001));
+    const quarter = paintAt(p, .identity, 0, 10);
+    const half = paintAt(p, .identity, -10, 0.0001);
+    try std.testing.expect(quarter.r > 0 and quarter.r < half.r);
+    // From the top, as CSS: up is the start.
+    const css: Paint = .{ .conic = .{ .center = .{ .x = 0, .y = 0 }, .angle = -std.math.pi / 2.0, .gradient = .{ .stops = &stops } } };
+    try std.testing.expectEqual(Color.hex(0x000000), paintAt(css, .identity, 0.0001, -10));
+    // Its center, and an angle that isn't a number, still a color.
+    _ = paintAt(p, .identity, 0, 0);
+    const bad: Paint = .{ .conic = .{ .center = .{ .x = 0, .y = 0 }, .angle = std.math.nan(f32), .gradient = .{ .stops = &stops } } };
+    _ = paintAt(bad, .identity, 3, 4);
+}
+
 test "radial gradients: by distance from the center, or from a focus" {
     const stops = [_]Stop{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } };
     const p: Paint = .{ .radial = .{ .center = .{ .x = 0, .y = 0 }, .radius = 10, .gradient = .{ .stops = &stops } } };
@@ -1463,4 +1529,19 @@ test "#1021: ellipseIn: the ellipse touching each side of its rect at its middle
     try std.testing.expect(segs[5] == .close);
     try std.testing.expectEqual(0, ellipseIn(&buf, .{ .x = 0, .y = 0, .w = 0, .h = 10 }).len);
     try std.testing.expectEqual(0, ellipseIn(&buf, .{ .x = std.math.nan(f32), .y = 0, .w = 5, .h = 10 }).len);
+}
+
+test "#1150: a gradient mixed in OKLab keeps its chroma through the middle; its space in the hash" {
+    const stops = [_]Stop{ .{ .offset = 0, .color = Color.hex(0x0000ff) }, .{ .offset = 1, .color = Color.hex(0xffff00) } };
+    var p: Paint = .{ .linear = .{ .from = .{ .x = 0, .y = 0 }, .to = .{ .x = 10, .y = 0 }, .gradient = .{ .stops = &stops } } };
+    const grey = paintAt(p, .identity, 5, 0).toOklch();
+    p.linear.gradient.space = .oklab;
+    const ok = paintAt(p, .identity, 5, 0).toOklch();
+    try testing.expect(ok.c > grey.c);
+    try testing.expectEqual(Color.hex(0x0000ff), paintAt(p, .identity, 0, 0));
+    const seg = [_]Segment{.{ .move = .{ .x = 0, .y = 0 } }};
+    var a: Path = .{ .segments = &seg, .paint = p };
+    const h1 = hash(a);
+    a.paint.linear.gradient.space = .srgb;
+    try testing.expect(hash(a) != h1);
 }

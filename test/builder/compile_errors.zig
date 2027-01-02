@@ -42,6 +42,64 @@ const NoUpdate = struct {
     pub const Msg = enum { go };
 };
 
+/// #1133: components, whole and with a piece missing or mistyped.
+fn Pane(comptime miss: []const u8) type {
+    return struct {
+        const Self = @This();
+        pub const name = "Pane";
+        pub const Msg = enum { go };
+        pub const Event = if (std.mem.eql(u8, miss, "event")) void else enum { done };
+        pub fn update(_: *Self, _: if (std.mem.eql(u8, miss, "update")) u8 else Msg) ?Event {
+            return null;
+        }
+        pub fn view(_: *const Self, ui: *zb.Ui(Self)) zb.Ui(Self).Node {
+            return ui.label("x").node();
+        }
+    };
+}
+
+const NoView = struct {
+    pub const name = "NoView";
+    pub const Msg = enum { go };
+    pub const Event = void;
+    pub fn update(_: *NoView, _: Msg) ?Event {
+        return null;
+    }
+};
+
+const NearMiss = struct {
+    pub const name = "NearMiss";
+    pub const Msg = enum { go };
+    pub const Event = void;
+    pub fn Update(_: *NearMiss, _: Msg) ?Event {
+        return null;
+    }
+    pub fn update(_: *NearMiss, _: Msg) ?Event {
+        return null;
+    }
+    pub fn view(_: *const NearMiss, ui: *zb.Ui(NearMiss)) zb.Ui(NearMiss).Node {
+        return ui.label("x").node();
+    }
+};
+
+const Host = struct {
+    pane: Pane("") = .{},
+    no_view: NoView = .{},
+    near: NearMiss = .{},
+    bad_update: Pane("update") = .{},
+    count: u8 = 0,
+    pub const Msg = union(enum) { other: u8 };
+    pub fn update(_: *Host, _: Msg) void {}
+};
+
+fn host(_: *const Host, ui: *zb.Ui(Host)) void {
+    if (comptime is("component_no_view")) _ = ui.component(.no_view);
+    if (comptime is("component_near_miss")) _ = ui.component(.near);
+    if (comptime is("component_bad_update")) _ = ui.component(.bad_update);
+    if (comptime is("component_unheard")) _ = ui.component(.pane);
+    if (comptime is("component_not_struct")) _ = ui.component(.count);
+}
+
 fn is(comptime name: []const u8) bool {
     return comptime std.mem.eql(u8, case, name);
 }
@@ -68,6 +126,8 @@ fn screen(_: *const App, ui: *zb.Ui(App)) void {
     if (comptime is("index_on_dock")) _ = ui.dock(.dock, App.panel).onIndex(.go);
     if (comptime is("dock_layout_mount")) _ = ui.dockLayout(.layout, &.{}, App.panel).mount(.{});
     if (comptime is("strip_actions_on_layout")) _ = ui.dockLayout(.layout, &.{}, App.panel).stripActions(App.panel);
+    if (comptime is("on_button_not_click")) _ = ui.checkbox("x", .on).onWith(.change, .go, .{ .button = .secondary });
+    if (comptime is("on_ignore_without_mods")) _ = ui.button("x").onWith(.click, .go, .{ .ignore = .{ .shift = true } });
 }
 
 fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {
@@ -78,6 +138,7 @@ fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {
 test {
     _ = &screen;
     _ = &noGpa;
+    _ = &host;
     if (comptime is("msg_without_update")) _ = zb.Ui(NoUpdate);
     if (comptime is("zon_unknown_kind")) _ = @as(zb.Screen(App), @import("zon/unknown_kind.zon"));
     if (comptime is("zon_unknown_prop")) _ = @as(zb.Screen(App), @import("zon/unknown_prop.zon"));

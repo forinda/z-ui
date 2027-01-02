@@ -1127,10 +1127,9 @@ pub const App = struct {
             }
             try form.endField(f, fld);
         }
-        try sc.end(f);
-        // What's scrolled out takes no pointer (input isn't clipped with
-        // drawing); a field the focus comes to is scrolled into view.
-        if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |*r| {
+        // A field the focus comes to is scrolled into view: by where it
+        // was laid out, before the view's end cuts what's out of it.
+        if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |r| {
             if (r.id == inp.focused) {
                 const up: f64 = r.rect.y - view.y;
                 const below: f64 = r.rect.y + r.rect.h - (view.y + view.h);
@@ -1140,6 +1139,11 @@ pub const App = struct {
                     f.redraw = true;
                 }
             }
+        };
+        try sc.end(f);
+        // What's scrolled out takes no pointer (input isn't clipped with
+        // drawing).
+        if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |*r| {
             const x0 = @max(r.rect.x, view.x);
             const y0 = @max(r.rect.y, view.y);
             r.rect = .{ .x = x0, .y = y0, .w = @max(0, @min(r.rect.x + r.rect.w, view.x + view.w) - x0), .h = @max(0, @min(r.rect.y + r.rect.h, view.y + view.h) - y0) };

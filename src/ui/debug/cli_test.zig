@@ -213,32 +213,32 @@ test "#945 tap: by label, role:label or x,y at the node's centre; none or severa
     var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{.{ .method = "tree", .reply = .{ .result = tree_reply } }} };
     defer fake.deinit();
     {
-        var r = runIn(&fake, &one, &.{ "tap", "button:Save" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "tap", "button:Save" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 0), r.code);
         try testing.expectEqualStrings("{\"x\":30,\"y\":30}", fake.only("click").?.params);
     }
     {
         // "Save" alone names a label and a button.
-        var r = runIn(&fake, &one, &.{ "tap", "Save" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "tap", "Save" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 4), r.code);
         try has(r.stderr(), "2 nodes");
         try has(r.stderr(), "button");
     }
     {
-        var r = runIn(&fake, &one, &.{ "-w", "1", "tap", "Open" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "-w", "1", "tap", "Open" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 4), r.code);
     }
     {
-        var r = runIn(&fake, &one, &.{ "tap", "Close" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "tap", "Close" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 4), r.code);
         try has(r.stderr(), "Close");
     }
     {
-        var r = runIn(&fake, &one, &.{ "tap", "-w", "2", "5,6.5" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "tap", "-w", "2", "5,6.5" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 0), r.code);
         try testing.expectEqualStrings("{\"x\":5,\"y\":6.5,\"window\":2}", fake.calls.items[fake.calls.items.len - 1].params);
@@ -256,19 +256,19 @@ test "#945 scroll: a target and dy, dx after" {
     var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{.{ .method = "tree", .reply = .{ .result = tree_reply } }} };
     defer fake.deinit();
     {
-        var r = runIn(&fake, &one, &.{ "scroll", "button:Save", "-40" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "scroll", "button:Save", "-40" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 0), r.code);
         try testing.expectEqualStrings("{\"x\":30,\"y\":30,\"dx\":0,\"dy\":-40}", fake.only("scroll").?.params);
     }
     {
-        var r = runIn(&fake, &one, &.{ "scroll", "1,2", "3", "4" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "scroll", "1,2", "3", "4" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 0), r.code);
         try testing.expectEqualStrings("{\"x\":1,\"y\":2,\"dx\":4,\"dy\":3}", fake.only("scroll").?.params);
     }
     {
-        var r = runIn(&fake, &one, &.{ "scroll", "1,2", "-.5" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "scroll", "1,2", "-.5" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 0), r.code);
         try testing.expectEqualStrings("{\"x\":1,\"y\":2,\"dx\":0,\"dy\":-0.5}", fake.only("scroll").?.params);
@@ -631,7 +631,7 @@ test "#945 out of memory anywhere exits 1, nothing leaked" {
         defer out.deinit();
         var err: std.Io.Writer.Allocating = .init(testing.allocator);
         defer err.deinit();
-        const code = cli.run(failing.allocator(), &.{ "tap", "button:Save" }, .{ .found = &one, .total = 1 }, &fake, &out.writer, &err.writer);
+        const code = cli.run(failing.allocator(), &.{ "--timeout", "0", "tap", "button:Save" }, .{ .found = &one, .total = 1 }, &fake, &out.writer, &err.writer);
         if (!failing.has_induced_failure) {
             try testing.expectEqual(@as(u8, 0), code);
             break;
@@ -929,25 +929,25 @@ test "#945 review: tap and scroll pass over clipped and empty nodes, telling how
     var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{.{ .method = "tree", .reply = .{ .result = hidden_tree } }} };
     defer fake.deinit();
     {
-        var r = runIn(&fake, &one, &.{ "tap", "Save" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "tap", "Save" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 0), r.code);
         try testing.expectEqualStrings("{\"x\":50,\"y\":25}", fake.only("click").?.params);
     }
     {
-        var r = runIn(&fake, &one, &.{ "scroll", "button:Save", "5" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "scroll", "button:Save", "5" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 0), r.code);
         try testing.expectEqualStrings("{\"x\":50,\"y\":25,\"dx\":0,\"dy\":5}", fake.only("scroll").?.params);
     }
     {
-        var r = runIn(&fake, &one, &.{ "tap", "Gone" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "tap", "Gone" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 4), r.code);
         try has(r.stderr(), "1 out of view");
     }
     {
-        var r = runIn(&fake, &one, &.{ "tap", "note: unsaved" });
+        var r = runIn(&fake, &one, &.{ "--timeout", "0", "tap", "note: unsaved" });
         defer r.deinit();
         try testing.expectEqual(@as(u8, 0), r.code);
         try testing.expectEqualStrings("{\"x\":5,\"y\":55}", fake.only("click").?.params);
@@ -1084,4 +1084,49 @@ test "#1027 review: call's params on several lines sent on one" {
     defer c.deinit();
     try testing.expectEqual(@as(u8, 0), c.code);
     try testing.expectEqualStrings("{\"title\":\"a\\nb\"}", fake.only("app.rename").?.params);
+}
+
+test "#1147 review: tap waits for its target on top: an unnamed overlay over it, not inside it, refuses; a child of it takes (by ancestry in one snapshot); a failed look clicks nothing" {
+    const tree = "[{\"role\":\"button\",\"label\":\"Save\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":0,\"y\":0,\"w\":40,\"h\":20},\"parent\":null,\"depth\":0}," ++
+        "{\"role\":\"label\",\"label\":\"\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":5,\"y\":5,\"w\":10,\"h\":10},\"parent\":0,\"depth\":1}," ++
+        "{\"role\":\"group\",\"label\":\"\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":5,\"y\":5,\"w\":10,\"h\":10},\"parent\":null,\"depth\":0}]";
+    {
+        // The overlay (index 2, no parent) at the centre: covered.
+        var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+            .{ .method = "tree", .reply = .{ .result = tree } },
+            .{ .method = "wait_idle", .reply = .{ .result = "true" } },
+            .{ .method = "inspect", .reply = .{ .result = "{\"semantic\":{\"role\":\"group\",\"label\":\"\",\"index\":2,\"ancestors\":[]}}" } },
+        } };
+        defer fake.deinit();
+        var r = runIn(&fake, &one, &.{ "--timeout", "150", "tap", "Save" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 4), r.code);
+        try testing.expect(fake.only("click") == null);
+    }
+    {
+        // The look fails: nothing is clicked.
+        var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+            .{ .method = "tree", .reply = .{ .result = tree } },
+            .{ .method = "wait_idle", .reply = .{ .result = "true" } },
+            .{ .method = "inspect", .reply = .{ .err = error.TimedOut } },
+        } };
+        defer fake.deinit();
+        var r = runIn(&fake, &one, &.{ "--timeout", "150", "tap", "Save" });
+        defer r.deinit();
+        try testing.expect(r.code != 0);
+        try testing.expect(fake.only("click") == null);
+    }
+    {
+        // Its own unnamed child (index 1, parent 0): on top.
+        var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+            .{ .method = "tree", .reply = .{ .result = tree } },
+            .{ .method = "wait_idle", .reply = .{ .result = "true" } },
+            .{ .method = "inspect", .reply = .{ .result = "{\"semantic\":{\"role\":\"label\",\"label\":\"\",\"index\":1,\"ancestors\":[{\"role\":\"button\",\"label\":\"Save\"}]}}" } },
+        } };
+        defer fake.deinit();
+        var r = runIn(&fake, &one, &.{ "--timeout", "150", "tap", "Save" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try testing.expect(fake.only("click") != null);
+    }
 }

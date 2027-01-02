@@ -25,6 +25,10 @@ const keys = @import("../platform/key.zig");
 const semantics = @import("../core/semantics.zig");
 const Log = @import("log.zig");
 
+/// `stats.Reasons`' names by bit, `FrameTime.Phase`'s by number (#1142).
+const reason_names = [_][]const u8{ "first", "input", "window", "state", "source", "redraw", "net", "portal" };
+const phase_names = [_][]const u8{ "build", "layout", "render", "present" };
+
 /// What a client can ask `events` for, by `kinds`.
 pub const Kind = enum { pointer, scroll, key, text, touch, pen, gesture, resize, close, drag, paste, frame, focus, window, action, message, portal, app };
 
@@ -78,7 +82,9 @@ pub const Note = union(enum) {
     /// An input event a frame took (`Frame.events`).
     input: struct { window: u32, event: Event },
     /// A frame shown: its times and the pixels it changed.
-    frame: struct { window: u32, build_ns: u64 = 0, render_ns: u64 = 0, present_ns: u64 = 0, damage_px: u64 = 0, areas: u32 = 0 },
+    /// #1142: its layout time, why it was built (`stats.Reasons`'s bits)
+    /// and its slowest phase (`FrameTime.Phase`'s number).
+    frame: struct { window: u32, build_ns: u64 = 0, layout_ns: u64 = 0, render_ns: u64 = 0, present_ns: u64 = 0, damage_px: u64 = 0, areas: u32 = 0, reasons: u16 = 0, slowest: u8 = 0 },
     /// The keyboard focus moved to a widget: its node's role and label
     /// (null role: none, or a widget with no node).
     focus: struct { window: u32, role: ?semantics.Role, label: []const u8 = "" },
@@ -118,7 +124,16 @@ pub fn write(w: *std.Io.Writer, n: Note) std.Io.Writer.Error!void {
     try w.print("\"window\":{d}", .{n.windowOf()});
     switch (n) {
         .input => |i| try input(w, i.event),
-        .frame => |f| try w.print(",\"build_ns\":{d},\"render_ns\":{d},\"present_ns\":{d},\"damage_px\":{d},\"areas\":{d}", .{ f.build_ns, f.render_ns, f.present_ns, f.damage_px, f.areas }),
+        .frame => |f| {
+            try w.print(",\"build_ns\":{d},\"layout_ns\":{d},\"render_ns\":{d},\"present_ns\":{d},\"damage_px\":{d},\"areas\":{d},\"reasons\":[", .{ f.build_ns, f.layout_ns, f.render_ns, f.present_ns, f.damage_px, f.areas });
+            var any = false;
+            for (reason_names, 0..) |name, i| if (f.reasons & (@as(u16, 1) << @intCast(i)) != 0) {
+                try w.print("{s}\"{s}\"", .{ if (any) "," else "", name });
+                any = true;
+            };
+            if (!any) try w.writeAll("\"other\"");
+            try w.print("],\"slowest\":\"{s}\"", .{phase_names[@min(f.slowest, phase_names.len - 1)]});
+        },
         .focus => |f| {
             try w.writeAll(",\"role\":");
             if (f.role) |r| try str(w, @tagName(r)) else try w.writeAll("null");
@@ -176,6 +191,7 @@ fn input(w: *std.Io.Writer, e: Event) std.Io.Writer.Error!void {
             try num(w, "dx", s.x);
             try num(w, "dy", s.y);
             try field(w, "source", @tagName(s.source));
+            try mods(w, s.mods);
         },
         .touch => |t| {
             try w.print(",\"id\":{d}", .{t.id});
@@ -418,6 +434,13 @@ test "#943: the other notes write their members; long and broken strings are cut
     const arena = arena_state.allocator();
     const f = try parsed(arena, .{ .frame = .{ .window = 1, .build_ns = 10, .render_ns = 20, .present_ns = 30, .damage_px = 400, .areas = 2 } });
     try testing.expectEqual(400, f.get("damage_px").?.integer);
+    try testing.expectEqualStrings("other", f.get("reasons").?.array.items[0].string);
+    // #1142: why it was built, its slowest phase.
+    const why = try parsed(arena, .{ .frame = .{ .window = 0, .reasons = 0b1010, .slowest = 2 } });
+    try testing.expectEqual(2, why.get("reasons").?.array.items.len);
+    try testing.expectEqualStrings("input", why.get("reasons").?.array.items[0].string);
+    try testing.expectEqualStrings("state", why.get("reasons").?.array.items[1].string);
+    try testing.expectEqualStrings("render", why.get("slowest").?.string);
     try testing.expectEqual(.frame, (Note{ .frame = .{ .window = 1 } }).kind());
     const focus = try parsed(arena, .{ .focus = .{ .window = 0, .role = .button, .label = "Save" } });
     try testing.expectEqualStrings("button", focus.get("role").?.string);
