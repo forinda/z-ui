@@ -120,6 +120,21 @@ pub const Store = struct {
         return @ptrCast(slot.value_ptr.bytes.ptr);
     }
 
+    /// #1149: the values of type `T` held, into `ids` and `out` (as long
+    /// as each other); how many (at most their length).
+    pub fn valuesOf(s: *const Store, comptime T: type, ids: []Id, out: []T) usize {
+        var n: usize = 0;
+        var it = s.entries.iterator();
+        while (it.next()) |kv| {
+            if (n == out.len or n == ids.len) break;
+            if (kv.value_ptr.type_id != typeId(T) or kv.value_ptr.bytes.len != @sizeOf(T)) continue;
+            ids[n] = kv.key_ptr.*;
+            out[n] = @as(*const T, @ptrCast(kv.value_ptr.bytes.ptr)).*;
+            n += 1;
+        }
+        return n;
+    }
+
     /// Starts a frame: drops the state no widget asked for during the
     /// last one.
     pub fn beginFrame(s: *Store) void {

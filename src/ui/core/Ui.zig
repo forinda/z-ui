@@ -229,6 +229,8 @@ const diagnostic = @import("diagnostic.zig");
 const counts_ = @import("counts.zig");
 const profile_ = @import("profile.zig");
 const inspect_ = @import("inspect.zig");
+const dev_state = @import("dev_state.zig");
+const scroll_ = @import("scroll.zig");
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
 /// Focus groups: one Tab stop, arrows inside (`Frame.beginFocusGroup`).
@@ -496,6 +498,9 @@ diagnostics: diagnostic.Recent = .{},
 /// #1143: build counts per builder node, off until asked
 /// (`Counts.set`, the debug server's `counts`).
 counts: counts_.Counts,
+/// #1149: where `zui dev`'s restart state goes (`ZUI_DEBUG=dev`), owned;
+/// empty when not started so.
+dev_state_path: []u8 = &.{},
 /// #1146: the inspector's pick mode (the debug server's `inspect`).
 inspector: inspect_.Inspector,
 /// #1144: the profile being taken (`Profile.start`, the debug server's
@@ -3727,7 +3732,7 @@ const debug_built = (builtin.os.tag == .linux or builtin.os.tag == .windows) and
 
 /// #944: the debug server `ZUI_DEBUG` in `env` asks for, where tools
 /// find it; anything in the way logged at info, never failing the app.
-fn startDebug(ui: *Ui, env: *const std.process.Environ.Map) void {
+fn startDebug(ui: *Ui, io: std.Io, env: *const std.process.Environ.Map) void {
     if (!DebugServer.wanted(app_options.debug_server, builtin.mode == .debug, env)) return;
     const s = ui.gpa.create(DebugServer) catch {
         log.info("debug server: out of memory, not started", .{});
@@ -3749,6 +3754,38 @@ fn startDebug(ui: *Ui, env: *const std.process.Environ.Map) void {
         ui.debug_read_only = true;
         log.info("debug server read-only (a release build); ZUI_DEBUG=write lets clients change the app", .{});
     }
+    // #1149: `zui dev`'s restart: what the last run left.
+    if (std.mem.eql(u8, env.get("ZUI_DEBUG") orelse "", "dev")) ui.restoreDev(io);
+}
+
+/// #1149: the dev state's path (`.zui/dev.state` in the folder the app
+/// runs in: `zui dev`'s project, beside its code, nothing elsewhere),
+/// then what it holds brought back: the focus and scroll offsets.
+fn restoreDev(ui: *Ui, io: std.Io) void {
+    ui.dev_state_path = ui.gpa.dupe(u8, dev_state.path) catch return;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, ui.dev_state_path, ui.gpa, .limited(dev_state.max_bytes)) catch return;
+    defer ui.gpa.free(bytes);
+    const st = dev_state.parse(bytes);
+    if (st.focus) |id| ui.input.focused = id;
+    for (st.scroll_ids[0..st.len], st.scrolls[0..st.len]) |id, xy| {
+        const sc = ui.store.get(scroll_.Scroll, id) catch continue;
+        sc.x = xy[0];
+        sc.y = xy[1];
+    }
+    log.info("dev: restored the focus and {d} scroll offsets", .{st.len});
+}
+
+/// #1149: the focus and scroll offsets written for `zui dev`'s next run.
+fn saveDev(ui: *Ui, io: std.Io) void {
+    if (ui.dev_state_path.len == 0) return;
+    var ids: [dev_state.max_scrolls]Id = undefined;
+    var scrolls: [dev_state.max_scrolls]scroll_.Scroll = undefined;
+    const n = ui.store.valuesOf(scroll_.Scroll, &ids, &scrolls);
+    var buf: [dev_state.max_bytes]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    dev_state.write(&w, ui.input.focused, ids[0..n], scrolls[0..n]) catch return;
+    std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(ui.dev_state_path) orelse ".") catch |e| return log.info("dev: state not written: {t}", .{e});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ui.dev_state_path, .data = w.buffered() }) catch |e| log.info("dev: state not written: {t}", .{e});
 }
 
 /// #888: zui's bundled sans as `faces` when the app set none, set up
@@ -3905,6 +3942,11 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         try ui.syncTray(d, &f);
     };
     if (builtin.os.tag == .linux or builtin.os.tag == .windows) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) try syncShortcuts(d, &f);
+    // #1149: a failing build `zui dev` sent, over the app's top.
+    if (ui.debug) |d| if (ui.building == .main and d.devError().len > 0) {
+        var shown = true;
+        _ = try @import("../widgets/info_bar.zig").infoBar(&f, @src(), .{ .x = f.client.x, .y = f.client.y, .w = f.client.w, .h = f.client.h / 2 }, d.devError(), &shown, .{ .severity = .@"error", .closable = false, .max_height = f.client.h / 2 });
+    };
     // The window's frame goes over the app's, taking presses first.
     f.scale = scale;
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
@@ -4504,6 +4546,7 @@ pub fn deinit(ui: *Ui) void {
     ui.counts.deinit();
     ui.profile.deinit();
     ui.inspector.deinit();
+    ui.gpa.free(ui.dev_state_path);
     ui.methods.deinit();
     ui.reads.deinit();
     // A `Resource` or `Persisted` left attached would be polled after it went.
@@ -4766,12 +4809,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // one; one the app started told the app's id for `about`.
     if (comptime debug_built and @hasDecl(W, "zoneEnv")) if (ui.debug == null and !ui.debug_tried) {
         ui.debug_tried = true;
-        if (window.zoneEnv()) |env| ui.startDebug(env);
+        if (window.zoneEnv()) |env| ui.startDebug(io, env);
     };
     // #1067: Windows' window keeps only what the debug server reads.
     if (comptime debug_built and @hasDecl(W, "debugEnv")) if (ui.debug == null and !ui.debug_tried) {
         ui.debug_tried = true;
-        if (window.debugEnv()) |env| ui.startDebug(env);
+        if (window.debugEnv()) |env| ui.startDebug(io, env);
     };
     if (ui.debug) |d| if (d.appId().len == 0) d.setAppId(ui.app_id);
     // Other windows left open by an earlier run were of this type.
@@ -4854,6 +4897,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
                 main.touch();
                 ui.markOthers(null);
+            }
+            // #1149: `zui dev` rebuilt the app: its state written, gone.
+            if (d.quit_asked) {
+                ui.saveDev(io);
+                return;
             }
             // #1148: a client connected or gone shows at once (the bar).
             const connected: Overlay.Connected = if (d.clientCount() == 0) .none else if (ui.debug_read_only) .read_only else .writable;

@@ -212,6 +212,14 @@ inspector: ?*Inspector = null,
 input: ?*const @import("../core/input.zig").Input = null,
 /// #1144: the profile (`Ui.profile`), for `profile`; set by `Ui.run`.
 profile: ?*Profile = null,
+/// #1149: `dev_quit` asked: `Ui.run` writes the dev state and returns.
+quit_asked: bool = false,
+/// #1149: the failing build's output `zui dev` sent (`dev_error`), shown
+/// over the app until a build works; cut at `max_dev_error`.
+dev_error: [max_dev_error]u8 = undefined,
+dev_error_len: usize = 0,
+/// Bumped at each `dev_error`: a frame shows it.
+dev_error_serial: u32 = 0,
 /// The overlay changed since `Ui.run` last looked: a frame shows it.
 overlay_changed: bool = false,
 /// The app's own methods (#1027, `Ui.methods`): `run` sets it before
@@ -443,6 +451,14 @@ pub fn startsReadOnly(mode: Mode, debug_build: bool, env: *const std.process.Env
     const v = env.get("ZUI_DEBUG") orelse return true;
     return !(mode == .allow and std.mem.eql(u8, v, "write"));
 }
+
+/// #1149: the build error `zui dev` sent; empty none.
+pub fn devError(s: *const Server) []const u8 {
+    return s.dev_error[0..s.dev_error_len];
+}
+
+/// At most what a `dev_error` keeps.
+pub const max_dev_error = 4096;
 
 /// #1148: how many clients are connected.
 pub fn clientCount(s: *const Server) usize {
@@ -1458,6 +1474,30 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     if (std.mem.eql(u8, m, "overlay")) return s.overlayRequest(client, id, params);
     if (std.mem.eql(u8, m, "profile")) return s.profileRequest(client, id, arena, params);
     if (std.mem.eql(u8, m, "perf")) return s.perfRequest(client, id, arena, params);
+    if (std.mem.eql(u8, m, "dev_error")) {
+        // #1149: a failing build's output, shown over the app; empty
+        // clears it. A write.
+        const text = string(params, "text") orelse return s.invalid(client, id);
+        if (!std.unicode.utf8ValidateSlice(text)) return s.invalid(client, id);
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+        var n = @min(text.len, max_dev_error);
+        while (n > 0 and n < text.len and (text[n] & 0xc0) == 0x80) n -= 1;
+        @memcpy(s.dev_error[0..n], text[0..n]);
+        s.dev_error_len = n;
+        s.dev_error_serial +%= 1;
+        try s.replyResult(client, id, true);
+        return true;
+    }
+    if (std.mem.eql(u8, m, "dev_quit")) {
+        // #1149: `zui dev`'s restart: the app writes its dev state and
+        // ends `run`, as a close would. A write.
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+        s.quit_asked = true;
+        try s.replyResult(client, id, true);
+        return true;
+    }
     if (std.mem.eql(u8, m, "diagnostics")) {
         try s.replyResult(client, id, DiagnosticList{ .recent = s.diagnostics });
         return false;

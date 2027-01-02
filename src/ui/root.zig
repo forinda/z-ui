@@ -653,6 +653,7 @@ test {
     _ = @import("core/profile.zig");
     _ = @import("core/perf_audit.zig");
     _ = @import("core/inspect.zig");
+    _ = @import("core/dev_state.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");
@@ -814,6 +815,7 @@ test {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
         _ = @import("debug/mcp_test.zig");
         _ = @import("debug/cli_test.zig"); // #945
+        _ = @import("debug/dev.zig"); // #1149
         _ = @import("debug/docs_mcp.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/foreign.zig");
