@@ -1315,7 +1315,7 @@ test "#1145: perf answers the audit of the frames kept; a bad budget refused" {
     try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
 }
 
-test "#1146: inspect picks the region and semantic node at a point, read-only too; bad points refused" {
+test "#1146: inspect picks the region and semantic node at a point, read-only too (pick mode not); bad points refused" {
     var s: Setup = .{};
     try s.init();
     defer s.deinit();
@@ -1325,10 +1325,16 @@ test "#1146: inspect picks the region and semantic node at a point, read-only to
     var app: FieldsApp = .{};
     try runFields(&s, &app);
     s.ui.debug_read_only = true;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"inspect\",\"params\":{\"on\":true}}");
+    try runFields(&s, &app);
+    try testing.expectEqualStrings(Server.read_only_message, (try s.reply(arena)).object.get("error").?.object.get("message").?.string);
+    try testing.expect(!s.ui.inspector.on);
+    s.ui.debug_read_only = false;
     s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"inspect\",\"params\":{\"on\":true}}");
     try runFields(&s, &app);
     try testing.expect((try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
     try runFields(&s, &app);
+    s.ui.debug_read_only = true;
     s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"inspect\",\"params\":{\"x\":1,\"y\":1}}");
     try runFields(&s, &app);
     const r = (try s.reply(arena)).object.get("result").?.object;

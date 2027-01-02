@@ -1711,17 +1711,21 @@ fn profileRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.All
 /// #1146: `inspect {on?, x?, y?, window?}`: `on` starts or ends pick
 /// mode (the builder's nodes recorded each frame); `x, y` (window pixels)
 /// picks from the last frame shown: `{on, node, region, semantic, state}`,
-/// each null when nothing's there. Reads only.
+/// each null when nothing's there. `on` is refused to read-only clients;
+/// a pick isn't.
 fn inspectRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap, window: u32, nodes: []const semantics.Node) error{OutOfMemory}!bool {
     const ins = s.inspector orelse return s.fail(client, id, -32000, "no inspector in this app");
-    switch (boolParam(params, "on")) {
-        .bad => return s.invalid(client, id),
-        .v => |v| ins.set(v),
-        .absent => {},
-    }
+    const on = boolParam(params, "on");
     const x = numberParam(params, "x");
     const y = numberParam(params, "y");
-    if (x == .bad or y == .bad or (x == .v) != (y == .v)) return s.invalid(client, id);
+    if (on == .bad or x == .bad or y == .bad or (x == .v) != (y == .v)) return s.invalid(client, id);
+    // Pick mode on or off is a write (it records every frame); a pick
+    // reads only.
+    if (on == .v) {
+        if (!try s.mayWrite(client, id)) return false;
+        s.wrote(client);
+        ins.set(on.v);
+    }
     if (x != .v) {
         try s.replyResult(client, id, .{ .on = ins.on });
         return false;
