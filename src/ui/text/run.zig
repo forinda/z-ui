@@ -306,13 +306,20 @@ pub const Shaping = struct {
 pub fn shapeWith(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored, shaping: Shaping) error{OutOfMemory}!Run {
     var r = try shapeInner(gpa, faces, all, size, base, spans, shaping.features[0..@min(shaping.features.len, Shaping.max_features)]);
     const t = if (std.math.isFinite(shaping.tracking)) std.math.clamp(shaping.tracking, -1, 1) * size else 0;
+    errdefer gpa.free(r.glyphs);
+    try track(gpa, &r, t, size);
+    return r;
+}
+
+/// Tracking `t` px added after each glyph that moves the pen, its
+/// marks moved with it.
+fn track(gpa: std.mem.Allocator, r: *Run, t: f32, size: f32) error{OutOfMemory}!void {
     if (t != 0 and r.glyphs.len > 0) {
         // In visual order (glyphs stay in byte order: right to left runs
         // are placed backwards): each glyph moved by the spacing of the
         // glyphs left of it. A mark (no advance) moves with its base:
         // counted by the glyphs ending left of its pen, its base not.
         const glyphs: []Glyph = @constCast(r.glyphs);
-        errdefer gpa.free(r.glyphs);
         var starts: std.ArrayList(f32) = .empty;
         defer starts.deinit(gpa);
         var ends: std.ArrayList(f32) = .empty;
@@ -344,7 +351,22 @@ pub fn shapeWith(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, s
         }
         r.width += t * @as(f32, @floatFromInt(starts.items.len));
     }
-    return r;
+}
+
+test "#1151 review: tracking keeps a mark with no advance and no offset on its base; a hidden control at the pen" {
+    var gs = [_]Glyph{
+        .{ .font = 0, .glyph = 1, .x = 0, .advance = 10, .byte = 0 },
+        .{ .font = 0, .glyph = 2, .x = 10, .advance = 0, .byte = 1 }, // a mark, no offset
+        .{ .font = 0, .glyph = 3, .x = 10, .advance = 0, .byte = 3, .hidden = true }, // a word joiner
+        .{ .font = 0, .glyph = 1, .x = 10, .advance = 10, .byte = 6 },
+    };
+    var r: Run = .{ .glyphs = &gs, .width = 20, .size = 20, .len = 9 };
+    try track(testing.allocator, &r, 2, 20);
+    try testing.expectEqual(0, gs[0].x);
+    try testing.expectEqual(10, gs[1].x); // with its base
+    try testing.expectEqual(12, gs[2].x); // at the tracked pen
+    try testing.expectEqual(12, gs[3].x);
+    try testing.expectEqual(24, r.width);
 }
 
 fn shapeInner(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored, features: []const [4]u8) error{OutOfMemory}!Run {
