@@ -10,6 +10,38 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.21.0] - 2027-01-02
+
+### Added
+
+- **media:** a byte source for large files, streamed Ogg Opus ([#1120](https://github.com/forinda/z-ui/pull/1120))
+- **core:** accessible names from a node's contents, in the audit and the finders ([#1127](https://github.com/forinda/z-ui/pull/1127))
+- **media:** AV1 and H.264 videos play, with their sound; an audio player ([#1113](https://github.com/forinda/z-ui/pull/1113))
+- **media:** HEVC videos and HEIC images, from zui's own HEVC decoder ([#1116](https://github.com/forinda/z-ui/pull/1116))
+- **media:** DjVu documents, PostScript and EPS ([#1117](https://github.com/forinda/z-ui/pull/1117))
+- **media:** AV1 and H.264 videos play, with their sound; an audio player ([#1109](https://github.com/forinda/z-ui/pull/1109))
+- **media:** HEVC videos and HEIC images, from zui's own HEVC decoder ([#1110](https://github.com/forinda/z-ui/pull/1110))
+- **media:** DjVu documents, PostScript and EPS ([#1112](https://github.com/forinda/z-ui/pull/1112))
+- **media:** FLAC, MP3, Vorbis and AAC-LC decoded; video frames decoded off the frame's thread ([#1107](https://github.com/forinda/z-ui/pull/1107))
+- **media:** Opus files as sounds: Ogg Opus with its multistream families, and Opus in WebM, Matroska and MP4 (part of #990)
+- **media:** the Opus decoder: packets of SILK, CELT and hybrid frames to 48 kHz, as libopus decodes them (part of #990)
+- **media:** SILK resampled to 48 kHz as libopus does it, sample for sample (part of #990)
+- **media:** Opus's CELT layer decoded, to within float rounding of libopus (part of #990)
+- **media:** Opus's SILK layer decoded, sample for sample as libopus (part of #990)
+- **media:** Opus packets framed and the range decoder, from RFC 6716 (part of #990)
+
+### Fixed
+
+- **debug:** scroll takes modifiers, as key does ([#1128](https://github.com/forinda/z-ui/pull/1128))
+- **widgets:** a list's partly shown last row stays inside the list for the pointer and screen readers ([#1126](https://github.com/forinda/z-ui/pull/1126))
+- **builder:** an app whose Msg is an empty enum builds ([#1121](https://github.com/forinda/z-ui/pull/1121))
+- **media:** a one-class Vorbis classbook of many dimensions costs its partitions, not its dimensions (review of #1108)
+- **media:** review of #1108: MP3 intensity stereo, seeks and padding; AAC range, noise and 7.1; FLAC, Vorbis, video
+- **media:** Opus review: fragmented MP4 ends, mono from stereo SILK, concealment split, zui.media.opus public (part of #990)
+- **media:** SILK concealment sample for sample as RFC 6716's reference decoder (part of #990)
+- **media:** Opus files' ends worked out saturating, and padded packets held to the budget (part of #990)
+- **media:** Opus concealment only in frames' lengths, never past the buffer asked for (part of #990)
+
 ## [0.20.0] - 2026-12-30
 
 ### Added
@@ -935,7 +967,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/forinda/z-ui/releases/tag/v0.21.0
 [0.20.0]: https://github.com/forinda/z-ui/releases/tag/v0.20.0
 [0.19.0]: https://github.com/forinda/z-ui/releases/tag/v0.19.0
 [0.18.0]: https://github.com/forinda/z-ui/releases/tag/v0.18.0
