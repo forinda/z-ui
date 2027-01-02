@@ -2611,6 +2611,8 @@ pub fn Ui(comptime App: type) type {
             switch (a.kind) {
                 inline else => |k| {
                     const p = Of(k).propsOf(a);
+                    // #1146: what the inspector picks from.
+                    if (f.inspector) |ins| ins.add(r, @tagName(k), if (comptime @hasField(Props(k), "style_name")) p.style_name else "", a.text, a.path);
                     switch (k) {
                         .row, .column, .grid, .dialog => {
                             var kids = a.kids.items;

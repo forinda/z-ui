@@ -58,6 +58,7 @@ pub const usage =
     \\  overlay <damage|widgets|all|off>  outlines over each frame shown
     \\  profile start, profile stop <out.json> [--budget ms]
     \\  perf [--budget ms]            why the last frames are slow
+    \\  inspect <on|off|x,y> [-w id]  pick mode; what's at a point: node, style, state
     \\                                a Chrome trace (Perfetto); past the budget exits 1
     \\  action [-w id] <name>         fires one of its actions
     \\  get <name>, set <name> <value>  its values
@@ -123,7 +124,7 @@ const Opts = struct {
     pos: []const []const u8 = &.{},
 };
 
-const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, profile, perf, action, get, set, methods, call };
+const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, profile, perf, inspect, action, get, set, methods, call };
 
 fn Cli(comptime Fwd: type) type {
     return struct {
@@ -152,6 +153,7 @@ fn Cli(comptime Fwd: type) type {
                 .call => .{ 1, 2 },
                 .counts => .{ 0, 1 },
                 .overlay => .{ 1, 1 },
+                .inspect => .{ 1, 1 },
                 .profile => .{ 1, 2 },
                 .shot, .tap, .key, .action, .get => .{ 1, 1 },
                 .scroll => .{ 2, 3 },
@@ -170,6 +172,7 @@ fn Cli(comptime Fwd: type) type {
                 .scroll => for (rest[1..]) |d| if (number(d) == null) return c.usageError("scroll: not a number of pixels: {s}", .{d}),
                 .call => if (try c.callParams(rest) == null) return 2,
                 .counts => if (rest.len == 1 and countsParams(rest[0]) == null) return c.usageError("counts: on, off or reset, not {s}", .{rest[0]}),
+                .inspect => if (!std.mem.eql(u8, rest[0], "on") and !std.mem.eql(u8, rest[0], "off") and point(rest[0]) == null) return c.usageError("inspect: on, off or x,y, not {s}", .{rest[0]}),
                 .profile => if (!(std.mem.eql(u8, rest[0], "start") and rest.len == 1) and !(std.mem.eql(u8, rest[0], "stop") and rest.len == 2)) return c.usageError("profile: start, or stop <out.json>", .{}),
                 .overlay => if (overlayParams(rest[0]) == null) return c.usageError("overlay: damage, widgets, all or off, not {s}", .{rest[0]}),
                 else => {},
@@ -195,6 +198,10 @@ fn Cli(comptime Fwd: type) type {
                 .call => c.callApp(rest[0], (try c.callParams(rest)).?),
                 .counts => c.show("counts", if (rest.len == 0) "{}" else countsParams(rest[0]).?, showPretty),
                 .overlay => c.show("overlay", overlayParams(rest[0]).?, showPretty),
+                .inspect => c.show("inspect", if (std.mem.eql(u8, rest[0], "on") or std.mem.eql(u8, rest[0], "off"))
+                    try c.json(.{ .on = std.mem.eql(u8, rest[0], "on"), .window = c.o.window })
+                else
+                    try c.json(.{ .x = point(rest[0]).?[0], .y = point(rest[0]).?[1], .window = c.o.window }), showPretty),
                 .perf => c.show("perf", if (c.o.budget) |b| try c.json(.{ .budget_ms = b }) else "{}", showPretty),
                 .profile => if (rest.len == 1) c.quiet("profile", "{\"action\":\"start\"}") else c.profileStop(rest[1]),
                 .logs, .events, .frames => c.follow(cmd),

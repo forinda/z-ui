@@ -132,6 +132,8 @@ const Methods = @import("Methods.zig");
 const Counts = @import("../core/counts.zig").Counts;
 const Overlay = @import("../core/Ui.zig").Overlay;
 const Profile = @import("../core/profile.zig").Profile;
+const inspect = @import("../core/inspect.zig");
+const Inspector = inspect.Inspector;
 const action = @import("../core/action.zig");
 
 /// What `note` takes (#943).
@@ -204,6 +206,10 @@ counts: ?*Counts = null,
 overlay: ?*Overlay = null,
 /// #1145: the frames' times (`Ui.frame_times`), for `perf`.
 frame_times: ?*const @import("../core/stats.zig").FrameTimes = null,
+/// #1146: the inspector and the input routing (`Ui.inspector`,
+/// `Ui.input`), for `inspect`.
+inspector: ?*Inspector = null,
+input: ?*const @import("../core/input.zig").Input = null,
 /// #1144: the profile (`Ui.profile`), for `profile`; set by `Ui.run`.
 profile: ?*Profile = null,
 /// The overlay changed since `Ui.run` last looked: a frame shows it.
@@ -1468,6 +1474,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyResult(client, id, Tree{ .nodes = target.nodes });
         return false;
     }
+    if (std.mem.eql(u8, m, "inspect")) return s.inspectRequest(client, id, params, target.id, target.nodes);
     if (std.mem.eql(u8, m, "actions")) {
         try s.replyResult(client, id, ActList{ .acts = s.actsFor(target.id) });
         return false;
@@ -1700,6 +1707,78 @@ fn profileRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.All
     try s.replyResult(client, id, .{ .summary = p.summary(budget), .trace = Raw{ .json = trace.written() } });
     return false;
 }
+
+/// #1146: `inspect {on?, x?, y?, window?}`: `on` starts or ends pick
+/// mode (the builder's nodes recorded each frame); `x, y` (window pixels)
+/// picks from the last frame shown: `{on, node, region, semantic, state}`,
+/// each null when nothing's there. Reads only.
+fn inspectRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap, window: u32, nodes: []const semantics.Node) error{OutOfMemory}!bool {
+    const ins = s.inspector orelse return s.fail(client, id, -32000, "no inspector in this app");
+    switch (boolParam(params, "on")) {
+        .bad => return s.invalid(client, id),
+        .v => |v| ins.set(v),
+        .absent => {},
+    }
+    const x = numberParam(params, "x");
+    const y = numberParam(params, "y");
+    if (x == .bad or y == .bad or (x == .v) != (y == .v)) return s.invalid(client, id);
+    if (x != .v) {
+        try s.replyResult(client, id, .{ .on = ins.on });
+        return false;
+    }
+    const px = x.v;
+    const py = y.v;
+    const node = if (window == 0) ins.nodeAt(px, py) else null;
+    const in = s.input;
+    const region = if (in) |i| inspect.regionAt(i.regions.items, px, py) else null;
+    const sem = inspect.semanticAt(nodes, px, py);
+    try s.replyResult(client, id, Inspected{ .on = ins.on, .node = node, .region = region, .semantic = if (sem) |k| &nodes[k] else null, .input = in });
+    return false;
+}
+
+/// A number param: `.absent`, `.bad` (not a finite number), or its value.
+fn numberParam(params: ?std.json.ObjectMap, name: []const u8) union(enum) { absent, bad, v: f32 } {
+    const p = params orelse return .absent;
+    const v = p.get(name) orelse return .absent;
+    const f: f64 = switch (v) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        else => return .bad,
+    };
+    if (!std.math.isFinite(f) or @abs(f) > 1e7) return .bad;
+    return .{ .v = @floatCast(f) };
+}
+
+const Inspected = struct {
+    on: bool,
+    node: ?inspect.Picked,
+    region: ?@import("../core/input.zig").Region,
+    semantic: ?*const semantics.Node,
+    input: ?*const @import("../core/input.zig").Input,
+
+    pub fn jsonStringify(x: Inspected, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("on");
+        try w.write(x.on);
+        try w.objectField("node");
+        if (x.node) |n| {
+            try w.write(.{ .kind = n.kind, .style = n.style[0..n.style_len], .text = n.text[0..n.text_len], .id = n.path, .rect = n.rect });
+        } else try w.write(null);
+        try w.objectField("region");
+        if (x.region) |r| {
+            try w.write(.{ .id = @backingInt(r.id), .rect = r.rect, .sense = r.sense });
+        } else try w.write(null);
+        try w.objectField("semantic");
+        if (x.semantic) |n| {
+            try w.write(.{ .role = @tagName(n.role), .label = n.label, .value = n.value, .description = n.description, .state = n.state, .bounds = n.bounds });
+        } else try w.write(null);
+        try w.objectField("state");
+        if (x.region) |r| if (x.input) |in| {
+            try w.write(.{ .hovered = in.hovered == r.id, .pressed = in.active == r.id, .focused = in.focused == r.id });
+        } else try w.write(null) else try w.write(null);
+        try w.endObject();
+    }
+};
 
 /// #1145: `perf {budget_ms?}`: the performance audit of the frames kept,
 /// `{items: [diagnostic JSON]}`.

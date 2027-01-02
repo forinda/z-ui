@@ -1315,6 +1315,33 @@ test "#1145: perf answers the audit of the frames kept; a bad budget refused" {
     try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
 }
 
+test "#1146: inspect picks the region and semantic node at a point, read-only too; bad points refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.ui.debug_read_only = true;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"inspect\",\"params\":{\"on\":true}}");
+    try runFields(&s, &app);
+    try testing.expect((try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"inspect\",\"params\":{\"x\":1,\"y\":1}}");
+    try runFields(&s, &app);
+    const r = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expect(r.get("region").? == .object);
+    try testing.expect(r.get("state").? == .object);
+    for ([_][]const u8{ "{\"x\":1}", "{\"x\":\"a\",\"y\":1}", "{\"on\":2}" }, 10..) |p, i| {
+        var line: [256]u8 = undefined;
+        s.send(try std.fmt.bufPrint(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"inspect\",\"params\":{s}}}", .{ i, p }));
+    }
+    try runFields(&s, &app);
+    for (0..3) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
 test "#943: text typed only for a client asking for it, never in a backlog; nothing routed to a password field" {
     var s: Setup = .{};
     try s.init();
