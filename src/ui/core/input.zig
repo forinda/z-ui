@@ -1150,3 +1150,61 @@ test "#1044 review: a held frame moves the key claim on too: one the last part m
     in.beginFrame(&.{}, &.{}, null, 1, 1, true);
     try testing.expectEqual(Id.none, in.keeps_keys);
 }
+
+test "#1139: a draggable row under a button: a press let go clicks the button; one moved past the threshold is the row's drag, the button cancelled" {
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const row: Region = .{ .id = testId(20), .rect = .{ .x = 0, .y = 0, .w = 200, .h = 40 }, .sense = .{ .drag = true } };
+    const btn: Region = .{ .id = testId(21), .rect = .{ .x = 150, .y = 10, .w = 30, .h = 20 }, .sense = .{ .click = true } };
+    const regions = [_]Region{ row, btn };
+    _ = try step(&in, arena, &regions, &.{}, null);
+    // A click: the button's.
+    _ = try step(&in, arena, &regions, &.{ press(160, 20), release(160, 20) }, null);
+    try testing.expect(in.interaction(btn.id).clicked);
+    try testing.expect(in.interaction(row.id).drag == null);
+    // A press on the button, moved 30 px: the row drags, the button is
+    // cancelled, and letting go clicks nothing.
+    _ = try step(&in, arena, &regions, &.{ press(160, 20), .{ .pointer_motion = .{ .x = 130, .y = 22 } } }, null);
+    try testing.expect(in.interaction(btn.id).cancelled);
+    const d = in.interaction(row.id).drag.?;
+    try testing.expect(d.started and !d.ended);
+    try testing.expectEqual(160, d.from.x);
+    try testing.expectEqual(130, d.to.x);
+    _ = try step(&in, arena, &regions, &.{release(130, 22)}, null);
+    try testing.expect(!in.interaction(btn.id).clicked);
+    try testing.expect(in.interaction(row.id).drag.?.ended);
+    // A press on the row itself (nothing clicks there) drags too.
+    _ = try step(&in, arena, &regions, &.{ press(20, 20), .{ .pointer_motion = .{ .x = 40, .y = 20 } } }, null);
+    try testing.expect(in.interaction(row.id).drag != null);
+}
+
+test "#1139: a press held still is a long press; a press whose widget goes is cancelled; motion samples go to the widget held" {
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const item: Region = .{ .id = testId(30), .rect = .{ .x = 0, .y = 0, .w = 100, .h = 40 }, .sense = .{ .click = true, .long_press = true } };
+    _ = try step(&in, arena, &.{item}, &.{}, null);
+    in.now_ms = 1000;
+    _ = try step(&in, arena, &.{item}, &.{press(10, 10)}, null);
+    try testing.expectEqual(1000 + long_press_ms, in.longPressDue().?);
+    in.now_ms = 1000 + long_press_ms;
+    _ = try step(&in, arena, &.{item}, &.{}, null);
+    try testing.expect(in.interaction(item.id).long_pressed);
+    _ = try step(&in, arena, &.{item}, &.{release(10, 10)}, null);
+    try testing.expect(!in.interaction(item.id).clicked); // the long press had it
+    // A press, then the widget isn't built (a modal took its place).
+    _ = try step(&in, arena, &.{item}, &.{press(10, 10)}, null);
+    _ = try step(&in, arena, &.{}, &.{}, null);
+    _ = try step(&in, arena, &.{}, &.{}, null);
+    try testing.expectEqual(Id.none, in.active);
+    // Samples: each motion targets the widget held.
+    _ = try step(&in, arena, &.{item}, &.{}, null);
+    const targets = try step(&in, arena, &.{item}, &.{ press(10, 10), .{ .pointer_motion = .{ .x = 12, .y = 10 } }, .{ .pointer_motion = .{ .x = 300, .y = 10 } } }, null);
+    try testing.expectEqual(item.id, targets[1]);
+    try testing.expectEqual(item.id, targets[2]);
+}

@@ -1695,6 +1695,16 @@ pub const Frame = struct {
         }
     }
 
+    /// #1139: every pointer motion of the frame that went to `widget`
+    /// (held, else under the pointer), in the window's pixels, in order:
+    /// a canvas drawing with them all, not the frame's last place.
+    pub fn samples(f: *const Frame, widget: Id) error{OutOfMemory}![]const Event.Point {
+        var out: std.ArrayList(Event.Point) = .empty;
+        if (widget == .none or f.targets.len != f.events.len) return out.items;
+        for (f.events, f.targets) |e, t| if (e == .pointer_motion and t == widget) try out.append(f.arena, .{ .x = e.pointer_motion.x, .y = e.pointer_motion.y });
+        return out.items;
+    }
+
     /// #1141: a development check's message, once per `key` a run, in
     /// Debug builds only (`core`, warn): what the type system can't see,
     /// worded to say the fix. Nothing in other builds.
@@ -3213,6 +3223,8 @@ pub const Frame = struct {
     pub fn interact(f: *Frame, widget: Id, rect: DrawList.Rect, sense: routing.Sense) error{OutOfMemory}!routing.Interaction {
         const in = f.input.?;
         try in.add(.{ .id = widget, .rect = rect, .sense = sense });
+        // #1139: a long press coming: a frame when it's due.
+        if (sense.long_press) if (in.longPressDue()) |due| if (in.gesture.long == widget) f.redrawIn(@intCast(std.math.clamp(due - f.time_ms, 1, routing.long_press_ms)));
         return if (f.inert) .{} else in.interaction(widget);
     }
 
@@ -6219,6 +6231,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     }
     const held = ui.input.split;
     if (!ui.hold_events) ui.input.split = rest;
+    ui.input.now_ms = ui.clock_ms;
     ui.input.beginFrame(targets, events, before, scale_before, scale, held);
     // Drags from other apps start and end as the platform says.
     ui.drags.over = false;
