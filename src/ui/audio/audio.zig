@@ -113,6 +113,11 @@ const Slot = struct {
     loop: bool,
     volume: f32,
     paused: bool,
+    /// Paused: the mix's clock then, and at the first drop of what the server held since (`Audio.resumeFrom`),
+    /// or whether the server played it all out first (a drain answered).
+    paused_at: u64 = 0,
+    dropped_at: ?u64 = null,
+    played_out: bool = false,
 };
 
 /// The voices and their mix: plain data, no lock (`Audio` holds one around it).
@@ -126,6 +131,8 @@ pub const Mixer = struct {
     master: f32 = 1,
     /// A voice was paused or stopped since `takeCut`: an end the app asked for, played out no further.
     cut: bool = false,
+    /// Frames mixed so far: the mix's clock, a pause and a drop placed on it (`Audio.pauseAt`).
+    frames_mixed: u64 = 0,
     /// A stream's frames before they're added in.
     scratch: [1024 * channels]f32 = undefined,
 
@@ -271,6 +278,7 @@ pub const Mixer = struct {
             if (ended) entry.* = null else s.mixed += @as(f64, @floatFromInt(out.len / channels)) / rate * s.speed;
         }
         for (out) |*x| x.* = std.math.clamp(x.*, -1, 1);
+        m.frames_mixed += out.len / channels;
     }
 
     /// Adds a sound in; true when it ended.
@@ -335,6 +343,9 @@ pub const Audio = struct {
     lock: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(Status) = .init(.starting),
     quit: std.atomic.Value(bool) = .init(false),
+    /// What the server held dropped (a flush decided, or the connection gone), under the lock: how many times.
+    /// Each paused voice keeps the mix's clock at the first since its pause (`Slot.dropped_at`).
+    flushes: u32 = 0,
     thread: ?std.Thread = null,
 
     /// A function and its context, called from the audio thread.
@@ -459,6 +470,78 @@ pub const Audio = struct {
         return a.mixer.stream(cb, opts);
     }
 
+    /// Pauses `v`, its place on the mix's clock kept for `resumeFrom`.
+    pub fn pauseAt(a: *Audio, v: Voice) void {
+        a.hold();
+        defer a.release();
+        const s = a.mixer.get(v) orelse return;
+        if (s.paused) return;
+        a.mixer.pause(v, true);
+        s.paused_at = a.mixer.frames_mixed;
+        s.dropped_at = null;
+        s.played_out = false;
+    }
+
+    /// Frames of the mix the server played past `v`'s pause: up to its first drop since, all of it
+    /// (`maxInt`) once a drain played it out. What of its queued frames was heard while it's paused.
+    pub fn pausedPlayed(a: *Audio, v: Voice) u64 {
+        a.hold();
+        defer a.release();
+        const s = a.mixer.get(v) orelse return 0;
+        if (!s.paused) return 0;
+        return playedOf(s, a.mixer.frames_mixed);
+    }
+
+    fn playedOf(s: *const Slot, now: u64) u64 {
+        if (s.played_out) return std.math.maxInt(u64);
+        return (s.dropped_at orelse now) -| s.paused_at;
+    }
+
+    /// What the server did with a paused voice's queue (`resumeFrom`): the frames of the mix it played past the
+    /// pause (up to its first drop; `maxInt` played out), and whether it dropped the rest.
+    pub const Resumed = struct { played: u64, dropped: bool };
+
+    /// Plays `v` again after `pauseAt`, told what the server did with what it had queued. Read and let go under
+    /// one lock, so no flush is decided between the two.
+    pub fn resumeFrom(a: *Audio, v: Voice) Resumed {
+        a.hold();
+        defer a.release();
+        const s = a.mixer.get(v) orelse return .{ .played = std.math.maxInt(u64), .dropped = false };
+        const r: Resumed = .{ .played = playedOf(s, a.mixer.frames_mixed), .dropped = !s.played_out and s.dropped_at != null };
+        s.dropped_at = null;
+        s.played_out = false;
+        a.mixer.pause(v, false);
+        return r;
+    }
+
+    /// The audio thread's look, for tests playing it (`look`).
+    pub const lookForTest = if (builtin.is_test) look else {};
+
+    /// A drain answered, for tests playing the audio thread.
+    pub fn drainedForTest(a: *Audio) void {
+        a.hold();
+        defer a.release();
+        a.notePlayedOut();
+    }
+
+    /// A flush decided (the lock held): counted, and each paused voice's first since its pause kept, however
+    /// many follow.
+    fn noteFlush(a: *Audio) void {
+        a.flushes +%= 1;
+        for (&a.mixer.slots) |*entry| {
+            const s = &(entry.* orelse continue);
+            if (s.paused and s.dropped_at == null and !s.played_out) s.dropped_at = a.mixer.frames_mixed;
+        }
+    }
+
+    /// A drain answered (the lock held): what paused voices had queued was all played.
+    fn notePlayedOut(a: *Audio) void {
+        for (&a.mixer.slots) |*entry| {
+            const s = &(entry.* orelse continue);
+            if (s.paused and s.dropped_at == null) s.played_out = true;
+        }
+    }
+
     pub fn pause(a: *Audio, v: Voice, paused: bool) void {
         a.hold();
         defer a.release();
@@ -525,11 +608,17 @@ pub const Audio = struct {
         a.mixer.mix(out);
     }
 
-    /// Whether anything plays, and whether a voice was paused or stopped since the last look.
-    fn look(a: *Audio) struct { busy: bool, cut: bool } {
+    /// Whether anything plays, and whether a voice was paused or stopped since the last look; a drain the
+    /// server answered (`drained`) noted first, then a flush that calls for (nothing playing, the stream not
+    /// `corked`), under the same lock, so a resume sees both.
+    fn look(a: *Audio, corked: bool, drained: bool) struct { busy: bool, cut: bool } {
         a.hold();
         defer a.release();
-        return .{ .busy = a.mixer.busy(), .cut = a.mixer.takeCut() };
+        if (drained) a.notePlayedOut();
+        const busy = a.mixer.busy();
+        const cut = a.mixer.takeCut();
+        if (!busy and cut and !corked) a.noteFlush();
+        return .{ .busy = busy, .cut = cut };
     }
 
     fn run(a: *Audio) void {
@@ -566,6 +655,12 @@ pub const Audio = struct {
         else
             try Client.open(a.gpa, a.opts.env, a.opts.name, a.opts.app_id);
         defer c.close();
+        // What the server held goes with the connection.
+        defer {
+            a.hold();
+            a.noteFlush();
+            a.release();
+        }
         const spec: wire.Spec = .{ .format = .f32le, .rate = rate, .channels = channels };
         const target: u32 = @intCast(@min(@as(u64, a.opts.latency_ms) * rate / 1000, rate) * spec.frameSize());
         const s = try c.create(.{ .spec = spec, .name = a.opts.name, .target = target, .corked = true }, Client.now() + Client.open_ms);
@@ -578,7 +673,7 @@ pub const Audio = struct {
             // Corked while nothing plays: the server asks for nothing, the thread sleeps. A sound that ended by
             // itself plays out first (review of #1074: corked at once, its last samples waited in the server for
             // the next sound); one the app paused or stopped is dropped there.
-            const now = a.look();
+            const now = a.look(corked, draining and c.state(s).drained);
             if (now.busy) {
                 draining = false;
                 if (corked) {
@@ -1137,6 +1232,10 @@ test "#1074 review: a sound ending by itself is drained before the stream corks;
         }
     }.done);
     try testing.expectEqualStrings("uadc", srv.saw());
+    a.hold();
+    var flushes = a.flushes;
+    a.release();
+    try testing.expectEqual(@as(u32, 0), flushes);
     // A loop stopped: what the server holds dropped, then corked; no drain.
     try srv.request(rate * 8);
     const v = try a.play(short, .{ .loop = true });
@@ -1152,6 +1251,11 @@ test "#1074 review: a sound ending by itself is drained before the stream corks;
         }
     }.done);
     try testing.expectEqualStrings("uadcuafc", srv.saw());
+    // Counted as it was decided, before the flush went: a paused stream knows its queue went.
+    a.hold();
+    flushes = a.flushes;
+    a.release();
+    try testing.expectEqual(@as(u32, 1), flushes);
 }
 
 test "#1074 review: the app is told each time the status changes (its frames can say why the controls are off)" {

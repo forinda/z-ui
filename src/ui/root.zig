@@ -252,6 +252,11 @@ pub const media = struct {
     /// #966: `sniff` with a file name as a hint (a TGA without its footer).
     pub const sniffNamed = @import("media/load.zig").sniffNamed;
     pub const load = @import("media/load.zig").load;
+    /// #1099: `load` over a `Source`.
+    pub const loadSource = @import("media/load.zig").loadSource;
+    /// #1099: media's bytes at an offset: memory, or a local file through a block cache or mapped.
+    pub const Source = @import("media/source.zig").Source;
+    pub const source = @import("media/source.zig");
     /// An image shrunk within a side, as the renderer shrinks it (#1024).
     pub const thumbnail = @import("media/thumbnail.zig").thumbnail;
     /// #470: a picture or an SVG drawn into a square icon of a side.
@@ -337,6 +342,8 @@ pub const media = struct {
         pub const max_packet_samples = @import("media/opus/opus.zig").max_packet_samples;
         pub const packet = @import("media/opus/packet.zig");
         pub const file = @import("media/opus/file.zig");
+        /// #1100: Ogg Opus decoded from a `media.Source` as it's played (`zui.Streamed` plays one).
+        pub const Stream = @import("media/opus/stream.zig").Stream;
     };
     /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
     pub const vp8 = @import("media/vp8.zig");
@@ -489,6 +496,8 @@ pub const Assets = @import("core/Assets.zig");
 pub const audio = @import("audio/audio.zig");
 /// #815: an app's sound out: sounds and streams mixed and played through the desktop's sound server.
 pub const Audio = audio.Audio;
+/// #1100: a long sound decoded as it plays (`audio/streamed.zig`), from a `media.opus.Stream`.
+pub const Streamed = @import("audio/streamed.zig").Streamed;
 
 /// A window's size and maximized state saved in a `Settings` store and
 /// given back at the next launch (`WindowState.load`, `apply`, `of`,
@@ -581,6 +590,8 @@ test {
     _ = @import("platform/pulse/wire.zig");
     if (@import("builtin").os.tag == .linux) _ = @import("platform/pulse/Client.zig");
     _ = @import("audio/audio.zig");
+    _ = @import("audio/streamed.zig");
+    _ = @import("media/opus/stream.zig");
     _ = @import("time/windows_zone.zig");
     _ = @import("platform/win32/dialog.zig");
     _ = @import("platform/win32/dragdrop.zig");
@@ -644,6 +655,7 @@ test {
     _ = @import("time/time.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/load.zig");
+    _ = @import("media/source.zig");
     _ = @import("media/video.zig");
     _ = @import("media/test_video.zig");
     _ = @import("media/mkv.zig");
