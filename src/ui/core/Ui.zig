@@ -1010,6 +1010,8 @@ const Loop = struct {
     /// The window got the focus back: its text area goes to the window
     /// again (input methods follow the focused window), changed or not.
     resend_text_area: bool = false,
+    /// #1142: why it needs its next frame, gathered until one is shown.
+    why: stats_.Reasons = .{ .first = true },
 
     /// Needs a frame for something new (input, an answer): one built
     /// off screen for the debug server hasn't seen it.
@@ -1125,6 +1127,8 @@ pub const Frame = struct {
     /// compositor's frame callback says one can be shown (vsync), not at
     /// once.
     redraw: bool = false,
+    /// #1142: time the builder spent laying out this frame, in ns.
+    layout_ns: u64 = 0,
     /// Set by `redrawIn`: a frame this many milliseconds from now.
     redraw_in: ?u32 = null,
     /// Set by `redrawAt`: a frame at this wall-clock time.
@@ -3629,14 +3633,18 @@ pub const Stats = struct {
         const ui = s.ui;
         const t = &ui.frame_times;
         try w.beginObject();
+        var newest: [stats_newest]FrameTime = undefined;
+        const n = t.newest(stats_newest, &newest);
         try w.objectField("frames");
         try w.write(.{
             .shown = ui.frames_shown,
             .kept = t.len,
             .build_us = t.summary(.build),
+            .layout_us = t.summary(.layout),
             .render_us = t.summary(.render),
             .present_us = t.summary(.present),
             .total_us = t.summary(.total),
+            .newest = newest[0..n],
         });
         try w.objectField("caches");
         try w.write(.{
@@ -3652,6 +3660,10 @@ pub const Stats = struct {
         try w.endObject();
     }
 };
+
+/// How many of the newest frames `stats` lists, each with its reasons
+/// and slowest phase (#1142).
+const stats_newest = 8;
 
 /// The numbers `stats` reports, read now.
 pub fn stats(ui: *const Ui) Stats {
@@ -4071,6 +4083,16 @@ fn tookInput(f: *const Frame) bool {
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
+/// #1142: the reasons a frame's own content says it was built for:
+/// answers and the app's sources it heard.
+fn reasonsOf(f: *const Frame) stats_.Reasons {
+    return .{
+        .source = f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0,
+        .net = f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0,
+        .portal = f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or f.launch_tokens.len > 0,
+    };
+}
+
 /// Whether `events` hold input widgets act on (presses, keys, text,
 /// scrolls, pastes), which can change the app's state mid-build.
 fn actsOn(events: []const Event) bool {
@@ -4478,6 +4500,39 @@ pub fn deinit(ui: *Ui) void {
 }
 
 /// Hands `e` to the next frame (`Frame.events`).
+/// Shift with a wheel scrolls sideways, as GTK's, Qt's and browsers':
+/// a wheel's vertical move (no horizontal part) becomes horizontal,
+/// notches too. A touchpad's moves (`finger`, `continuous`) have their
+/// own sideways part and are left as they are.
+fn shiftScroll(sc: Event.Scroll) Event.Scroll {
+    if (!sc.mods.shift or sc.x != 0 or sc.steps_x != 0) return sc;
+    if (sc.source == .finger or sc.source == .continuous) return sc;
+    var out = sc;
+    out.x = sc.y;
+    out.steps_x = sc.steps_y;
+    out.y = 0;
+    out.steps_y = 0;
+    return out;
+}
+
+test "Shift+wheel scrolls sideways; a touchpad's and an unshifted one's stay" {
+    const down: Event.Scroll = .{ .x = 0, .y = 15, .steps_y = 1, .source = .wheel, .mods = .{ .shift = true } };
+    const s = shiftScroll(down);
+    try testing.expectEqual(@as(f32, 15), s.x);
+    try testing.expectEqual(@as(f32, 0), s.y);
+    try testing.expectEqual(@as(f32, 1), s.steps_x);
+    try testing.expect(s.mods.shift);
+    var pad = down;
+    pad.source = .finger;
+    try testing.expectEqual(@as(f32, 15), shiftScroll(pad).y);
+    var plain = down;
+    plain.mods = .{};
+    try testing.expectEqual(@as(f32, 15), shiftScroll(plain).y);
+    var tilt = down;
+    tilt.x = 4;
+    try testing.expectEqual(@as(f32, 15), shiftScroll(tilt).y);
+}
+
 pub fn addEvent(ui: *Ui, e: Event) void {
     switch (e) {
         // The first finger taps and scrolls (`touch.zig`); widgets hear
@@ -4492,9 +4547,13 @@ pub fn addEvent(ui: *Ui, e: Event) void {
         // The mouse has the pointer: a finger held or a fling lets go
         // (its scrolls would go where the mouse is, its lift take the
         // mouse's pointer away), the pointer left to the mouse.
-        .pointer_enter, .pointer_motion, .pointer_button, .scroll => {
+        .pointer_enter, .pointer_motion, .pointer_button => {
             if (ui.touches.active()) ui.touches.reset();
             ui.pending.push(e);
+        },
+        .scroll => |sc| {
+            if (ui.touches.active()) ui.touches.reset();
+            ui.pending.push(.{ .scroll = shiftScroll(sc) });
         },
         // The mouse leaving while a finger has the pointer (unplugged
         // mid-drag): the pointer is the finger's, which leaves as it
@@ -5331,8 +5390,14 @@ fn sweepPollers(ui: *Ui) void {
 /// The windows whose last frame read a `State` set since (#834), or
 /// lost track of what it read (out of memory), need a new frame.
 fn markReaders(ui: *Ui, main: *Loop) void {
-    if (!ui.windows.main_gone and ui.reads.changed()) main.touch();
-    for (ui.windows.open.items) |x| if (x.state.reads.changed()) x.loop.touch();
+    if (!ui.windows.main_gone and ui.reads.changed()) {
+        main.touch();
+        main.why.state = true;
+    }
+    for (ui.windows.open.items) |x| if (x.state.reads.changed()) {
+        x.loop.touch();
+        x.loop.why.state = true;
+    };
 }
 
 /// Drops every window's reads of `v` (#834): a `State` going away
@@ -5482,10 +5547,12 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     if (loop.deadline) |d| if (ui.clock_ms >= d) {
         loop.deadline = null;
         loop.dirty = true;
+        loop.why.redraw = true;
     };
     if (loop.wall_deadline) |d| if (ui.wall.ns >= d) {
         loop.wall_deadline = null;
         loop.dirty = true;
+        loop.why.redraw = true;
     };
     // Every event gets a frame for now (resize included); widgets
     // will say whether an event changed anything once they exist.
@@ -5505,12 +5572,14 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         if (e == .close and lock_window and !window.gone) continue;
         ui.addEvent(e);
         loop.touch();
+        if (isInput(e)) loop.why.input = true else loop.why.window = true;
         if (e == .close) closing = true;
     }
     // #331: what UI Automation's clients asked of this window's elements, done as its input.
     if (@hasDecl(W, "takeAccessRequests")) for (window.takeAccessRequests()) |r| {
         if (!blocked) ui.applyRequest(r);
         loop.touch();
+        loop.why.input = true;
     };
     if (@hasDecl(W, "accessWantsFrame") and window.accessWantsFrame()) loop.touch();
     // A fling's step, and another frame while it goes on; none under a
@@ -5548,6 +5617,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     if (isFocused(window) != loop.focused) {
         loop.focused = !loop.focused;
         loop.dirty = true;
+        loop.why.window = true;
         if (loop.focused) loop.resend_text_area = true;
     }
     // So does a popup the system placed or closed.
@@ -5569,11 +5639,13 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     if (ui.zoomNow() != loop.zoom) {
         loop.zoom = ui.zoomNow();
         loop.dirty = true;
+        loop.why.window = true;
     }
     // So does maximizing, tiling or who decorates the window.
     if (!std.meta.eql(windowFrameOf(window), loop.window_frame)) {
         loop.window_frame = windowFrameOf(window);
         loop.dirty = true;
+        loop.why.window = true;
     }
     // A headless window's time ran out: no more input will come, so
     // its close is final, not one the app is asked about.
@@ -5701,15 +5773,19 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             if (!ui.splash) for (ui.windows.open.items) |x| if (x.state.splash) {
                 x.close_now = true;
             };
-            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3) };
+            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = f.layout_ns, .reasons = loop.why.with(reasonsOf(&f)), .window = @backingInt(ui.building) };
+            loop.why = .{};
             ui.frame_times.add(ui.last_frame);
             if (ui.debug) |d| d.note(.{ .frame = .{
                 .window = @backingInt(ui.building),
                 .build_ns = ui.last_frame.build_ns,
+                .layout_ns = ui.last_frame.layout_ns,
                 .render_ns = ui.last_frame.render_ns,
                 .present_ns = ui.last_frame.present_ns,
                 .damage_px = area.?.pixels(),
                 .areas = @intCast(area.?.len),
+                .reasons = @bitCast(ui.last_frame.reasons),
+                .slowest = @backingInt(ui.last_frame.slowest()),
             } });
         }
         log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d} px damaged in {d} areas), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
@@ -6110,10 +6186,36 @@ pub const FrameTime = struct {
     render_ns: u64 = 0,
     /// Handing the buffer to the window.
     present_ns: u64 = 0,
+    /// #1142: of `build_ns`, the builder's layout (`zui.builder`'s
+    /// solve passes); 0 for widgets laid out by hand.
+    layout_ns: u64 = 0,
+    /// #1142: why the frame was built.
+    reasons: stats_.Reasons = .{},
+    /// #1142: the window it was for (`WindowId`'s number, 0 the main).
+    window: u32 = 0,
 
     /// Build, render and present time together, in ns.
     pub fn total(t: FrameTime) u64 {
         return t.build_ns + t.render_ns + t.present_ns;
+    }
+
+    /// A frame's phases, the build less its layout apart (#1142).
+    pub const Phase = enum { build, layout, render, present };
+
+    /// The phase that took longest: where a slow frame's time went.
+    pub fn slowest(t: FrameTime) Phase {
+        const parts = [_]u64{ t.build_ns -| t.layout_ns, t.layout_ns, t.render_ns, t.present_ns };
+        var at: usize = 0;
+        for (parts, 0..) |p, i| if (p > parts[at]) {
+            at = i;
+        };
+        return @fromBackingInt(@intCast(at));
+    }
+
+    /// One frame as JSON: its window, times in ns, reasons, slowest
+    /// phase.
+    pub fn jsonStringify(t: FrameTime, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.write(.{ .window = t.window, .build_ns = t.build_ns, .layout_ns = t.layout_ns, .render_ns = t.render_ns, .present_ns = t.present_ns, .reasons = t.reasons, .slowest = @tagName(t.slowest()) });
     }
 };
 

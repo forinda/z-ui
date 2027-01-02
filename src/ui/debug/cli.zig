@@ -53,6 +53,7 @@ pub const usage =
     \\  key [-w id] <ctrl+shift+s>    a key and its modifiers
     \\  logs [-l level] [-s scope,..] its log, followed
     \\  events [--kinds k,..] [-w id] what it hears and does, followed
+    \\  frames [-w id]                each frame's times by phase and why, followed
     \\  action [-w id] <name>         fires one of its actions
     \\  get <name>, set <name> <value>  its values
     \\  methods                       its own methods: name, writes, what
@@ -115,7 +116,7 @@ const Opts = struct {
     pos: []const []const u8 = &.{},
 };
 
-const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, action, get, set, methods, call };
+const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, action, get, set, methods, call };
 
 fn Cli(comptime Fwd: type) type {
     return struct {
@@ -140,7 +141,7 @@ fn Cli(comptime Fwd: type) type {
             const cmd = std.meta.stringToEnum(Command, c.o.pos[0]) orelse return c.usageError("unknown command {s}", .{c.o.pos[0]});
             const rest = c.o.pos[1..];
             const want: [2]usize = switch (cmd) {
-                .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events, .methods => .{ 0, 0 },
+                .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events, .frames, .methods => .{ 0, 0 },
                 .call => .{ 1, 2 },
                 .shot, .tap, .key, .action, .get => .{ 1, 1 },
                 .scroll => .{ 2, 3 },
@@ -179,7 +180,7 @@ fn Cli(comptime Fwd: type) type {
                 .set => c.set(rest[0], rest[1]),
                 .methods => c.show("methods", "{}", showMethods),
                 .call => c.callApp(rest[0], (try c.callParams(rest)).?),
-                .logs, .events => c.follow(cmd),
+                .logs, .events, .frames => c.follow(cmd),
             };
         }
 
@@ -609,13 +610,15 @@ fn Cli(comptime Fwd: type) type {
             return c.quiet("set", try c.json(.{ .name = name, .value = value }));
         }
 
-        /// `logs` or `events`, followed until the app goes away.
+        /// `logs`, `events` or `frames`, followed until the app goes away.
         fn follow(c: *C, cmd: Command) Error!u8 {
             const params = if (cmd == .logs)
                 try c.json(.{ .follow = true, .level = c.o.level, .scopes = c.o.scopes })
+            else if (cmd == .frames)
+                try c.json(.{ .follow = true, .window = c.o.window })
             else
                 try c.json(.{ .follow = true, .kinds = c.o.kinds, .window = c.o.window });
-            var sink: Sink = .{ .gpa = c.gpa, .out = c.out, .err = c.err, .json = c.o.json, .events = cmd == .events };
+            var sink: Sink = .{ .gpa = c.gpa, .out = c.out, .err = c.err, .json = c.o.json, .events = cmd != .logs };
             c.fwd.follow(c.path, @tagName(cmd), params, &sink) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.WriteFailed => return error.WriteFailed,

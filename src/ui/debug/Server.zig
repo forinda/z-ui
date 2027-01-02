@@ -1015,10 +1015,24 @@ fn eventParams(params: ?std.json.ObjectMap, f: *EventFilter, last: *?usize, foll
 /// Answers `events` (#943): those kept (text never), then (with
 /// `follow`) the client follows from there.
 fn eventsRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    return s.eventsOf(client, id, params, null);
+}
+
+/// #1142: `frames {window?, last?, follow?}`: the `events` stream's
+/// frames alone (times by phase, why each was built, its slowest phase).
+fn framesRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    return s.eventsOf(client, id, params, .frame);
+}
+
+fn eventsOf(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap, only: ?Events.Kind) error{OutOfMemory}!bool {
     var filter: EventFilter = .{};
     var last: ?usize = null;
     var follows = false;
     if (!eventParams(params, &filter, &last, &follows)) return s.invalid(client, id);
+    if (only) |k| {
+        if (params) |p| if (p.get("kinds") != null) return s.invalid(client, id);
+        filter.kinds = .initMany(&.{k});
+    }
     // Text typed before the client asked isn't told: only what comes
     // while it follows.
     var past = filter;
@@ -1415,6 +1429,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     if (std.mem.startsWith(u8, m, Methods.prefix)) return s.appMethod(client, id, arena, m, req.object.get("params"));
     if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
     if (std.mem.eql(u8, m, "events")) return s.eventsRequest(client, id, params);
+    if (std.mem.eql(u8, m, "frames")) return s.framesRequest(client, id, params);
     if (std.mem.eql(u8, m, "wait_idle")) {
         const notified = id orelse return false; // nobody to answer
         const owned = try s.gpa.dupe(u8, notified);

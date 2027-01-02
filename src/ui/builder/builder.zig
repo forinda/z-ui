@@ -46,6 +46,16 @@ const comp_contract = @import("component.zig");
 const Ui_ = @import("../core/Ui.zig");
 const Frame = Ui_.Frame;
 const layout = @import("../core/layout.zig");
+
+/// `l.solve(r)`, its time added to the frame's `layout_ns` (#1142)
+/// while `run`'s Io is there to read the clock.
+fn timedSolve(f: *Frame, l: *layout.Layout, r: Rect) void {
+    const io = f.io orelse return l.solve(r);
+    const t0: std.Io.Timestamp = .now(io, .awake);
+    l.solve(r);
+    const t1: std.Io.Timestamp = .now(io, .awake);
+    f.layout_ns +|= @intCast(@max(0, t0.durationTo(t1).toNanoseconds()));
+}
 const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const Icon = @import("../icons/icons.zig").Icon;
@@ -848,7 +858,7 @@ pub fn Ui(comptime App: type) type {
                 if (std.mem.indexOfScalar(*Any, kids, kid) == null) continue;
                 try ui.place(&l, kid, top, childPath(a.path, keyOf(kid), kid.kind, n), .{});
             }
-            l.solve(r);
+            timedSolve(f, &l, r);
             return .{ l, top };
         }
 
@@ -1958,7 +1968,7 @@ pub fn Ui(comptime App: type) type {
                         l.direction = f.direction;
                         const room_node = try l.node(.none, .{ .dir = .column, .cross_align = .stretch, .width = .fixed(r.w), .height = .fixed(r.h) });
                         try sub.place(&l, top.any, room_node, childPath(path, null, .component, 0), .{});
-                        l.solve(r);
+                        timedSolve(f, &l, r);
                         if (sub.failed) |e| return e;
                         try sub.build(&l, top.any);
                         for (sub.dialogs.items) |d| try sub.buildDialog(d);
@@ -2531,7 +2541,7 @@ pub fn Ui(comptime App: type) type {
             ui.filling = if (fill) kid else null;
             defer ui.filling = was;
             try ui.place(&l, kid, top, path, .{});
-            l.solve(r);
+            timedSolve(ui.f, &l, r);
             try ui.build(&l, kid);
         }
 
@@ -3092,14 +3102,14 @@ pub fn Ui(comptime App: type) type {
             p.width = .grow;
             p.height = .fit;
             try ui.place(&fit, a, .none, a.path, .{});
-            fit.solve(.{ .x = 0, .y = 0, .w = @max(0, width - 2 * pad), .h = 1e6 });
+            timedSolve(f, &fit, .{ .x = 0, .y = 0, .w = @max(0, width - 2 * pad), .h = 1e6 });
             const height = if (saved.height.kind == .fixed) saved.height.value * s else fit.rect(a.node).h + 2 * pad + title_h;
             if (try w.beginDialog(f, src, a.flag.?, width, @round(height), .{ .key = a.path, .title = a.text, .label = p.label })) |dlg| {
                 var l: layout.Layout = .init(f.arena);
                 l.direction = f.direction;
                 p.height = .grow;
                 try ui.place(&l, a, .none, a.path, .{});
-                l.solve(dlg.rect);
+                timedSolve(f, &l, dlg.rect);
                 try ui.build(&l, a);
                 p.* = saved;
                 try dlg.end();
@@ -3147,7 +3157,7 @@ pub fn renderFrom(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
     var l: layout.Layout = .init(f.arena);
     l.direction = f.direction;
     try ui.place(&l, top, .none, root_path, .{});
-    l.solve(f.client);
+    timedSolve(f, &l, f.client);
     // A measurement that failed in the solve (out of memory) is kept.
     if (ui.failed) |e| return e;
     try ui.build(&l, top);
