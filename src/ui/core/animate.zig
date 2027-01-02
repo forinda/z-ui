@@ -116,6 +116,9 @@ pub const Curve = union(enum) {
     /// A critically damped spring of natural frequency `omega` (radians
     /// a second): it settles after about 9.2 / `omega` seconds.
     damped: struct { omega: f32 },
+    /// #1155: an underdamped spring (`zeta` under 1: it overshoots and
+    /// rings down), `omega` as `damped`'s.
+    underdamped: struct { omega: f32, zeta: f32 },
 
     /// Even speed over `ms` milliseconds.
     pub fn linear(ms: u32) Curve {
@@ -133,6 +136,17 @@ pub const Curve = union(enum) {
     pub fn spring(ms: u32) Curve {
         // (1 + u)·e^(−u) = 0.001 at u ≈ 9.2334 (`settle_u`).
         return .{ .damped = .{ .omega = if (ms == 0) 0 else settle_u * 1000 / @as(f32, @floatFromInt(ms)) } };
+    }
+
+    /// #1155: a spring with a bounce, as SwiftUI's `spring(duration:
+    /// bounce:)`: a period of `ms` (ω = 2π / it), damping 1 − `bounce`
+    /// (held to 0..0.9; 0 is critically damped, a `damped` spring of that
+    /// ω).
+    pub fn bouncy(ms: u32, bounce: f32) Curve {
+        const w: f32 = if (ms == 0) 0 else 2 * std.math.pi * 1000 / @as(f32, @floatFromInt(ms));
+        const b = if (std.math.isFinite(bounce)) std.math.clamp(bounce, 0, 0.9) else 0;
+        if (b == 0) return .{ .damped = .{ .omega = w } };
+        return .{ .underdamped = .{ .omega = w, .zeta = 1 - b } };
     }
 
     /// A critically damped spring of `stiffness` (per second squared, a
@@ -186,7 +200,7 @@ pub fn update(s: *State, target: f32, curve: Curve, now_ms: i64) Sample {
             .started = true,
             .moving = true,
             .from = now.value,
-            .velocity = if (curve == .damped) now.velocity else 0,
+            .velocity = if (curve != .tween) now.velocity else 0,
             .start_ms = now_ms,
             .target = target,
             .curve = curve,
@@ -233,10 +247,213 @@ fn sample(s: State, curve: Curve, now_ms: i64) Sample {
             if (!std.math.isFinite(x) or !std.math.isFinite(v)) return done;
             return .{ .value = @floatCast(target + x), .velocity = @floatCast(v), .moving = true };
         },
+        .underdamped => |b| {
+            const w: f64 = b.omega;
+            const z: f64 = b.zeta;
+            if (!(w > 0) or !std.math.isFinite(w) or !(z > 0) or !(z < 1)) return done;
+            // x(t) = e^(−ζωt)·(c1·cos(ω_d t) + c2·sin(ω_d t)).
+            const wd = w * @sqrt(1 - z * z);
+            const c1 = from - target;
+            const c2 = (@as(f64, s.velocity) + z * w * c1) / wd;
+            const decay = @exp(-z * w * t);
+            const cs = @cos(wd * t);
+            const sn = @sin(wd * t);
+            const x = decay * (c1 * cs + c2 * sn);
+            const v = decay * ((-z * w * c1 + wd * c2) * cs + (-z * w * c2 - wd * c1) * sn);
+            // Settled once its envelope is within 0.1% of the distance.
+            const eps = 1e-3 * (@abs(c1) + @abs(s.velocity) / w);
+            if (decay * @sqrt(c1 * c1 + c2 * c2) <= eps) return done;
+            if (!std.math.isFinite(x) or !std.math.isFinite(v)) return done;
+            return .{ .value = @floatCast(target + x), .velocity = @floatCast(v), .moving = true };
+        },
     }
 }
 
+/// #1155: motion tokens, as the design systems agree (Material 3's,
+/// Fluent's, Apple's): controls move in 100 to 300 ms; what comes in
+/// decelerates, what leaves accelerates, what moves within stays even.
+pub const motion = struct {
+    /// A control's own change: a check, a press, a hover.
+    pub const fast: u32 = 100;
+    /// Most moves: a tab's underline, a row sliding.
+    pub const normal: u32 = 200;
+    /// Something larger coming or going: a panel, a dialog.
+    pub const slow: u32 = 300;
+    /// Coming in: fast then settling (Material's standard decelerate).
+    pub const decelerate: Bezier = .{ .x1 = 0, .y1 = 0, .x2 = 0, .y2 = 1 };
+    /// Going: slow then away (standard accelerate).
+    pub const accelerate: Bezier = .{ .x1 = 0.3, .y1 = 0, .x2 = 1, .y2 = 1 };
+    /// Moving within the window (standard).
+    pub const standard: Bezier = .{ .x1 = 0.2, .y1 = 0, .x2 = 0, .y2 = 1 };
+    /// Curves from them.
+    pub const enter: Curve = .eased(normal, decelerate);
+    pub const exit: Curve = .eased(fast + 50, accelerate);
+    pub const move: Curve = .eased(normal, standard);
+};
+
+/// #1155: one stop of a keyframe track: its place through a cycle (0..1),
+/// its value, and the easing into it from the stop before.
+pub const Keyframe = struct { at: f32, value: f32, ease: Bezier = .linear };
+
+/// #1155: a value played through stops over `ms` (CSS `@keyframes`):
+/// `iterations` times (0: forever), the way back on every other one when
+/// `alternate`, after `delay_ms`. Stops in order of `at`; none: 0.
+pub const Keyframes = struct {
+    stops: []const Keyframe,
+    ms: u32,
+    iterations: u32 = 1,
+    alternate: bool = false,
+    delay_ms: u32 = 0,
+
+    /// At most this many stops are read (`ponytail:` a track is short).
+    pub const max_stops = 16;
+
+    /// The value where it rests: the last stop's once played, the first's
+    /// when it repeats forever (and before it starts).
+    pub fn rest(k: Keyframes) f32 {
+        const n = @min(k.stops.len, max_stops);
+        if (n == 0) return 0;
+        return if (k.iterations == 0) k.stops[0].value else k.stops[n - 1].value;
+    }
+
+    /// Its value `elapsed_ms` after it began, and whether it's still
+    /// playing.
+    pub fn at(k: Keyframes, elapsed_ms: i64) Sample {
+        const n = @min(k.stops.len, max_stops);
+        if (n == 0) return .{ .value = 0 };
+        const t_ms = elapsed_ms - @as(i64, k.delay_ms);
+        if (t_ms < 0) return .{ .value = k.stops[0].value, .moving = true };
+        if (k.ms == 0) return .{ .value = k.rest() };
+        const cycle: i64 = k.ms;
+        const i = @divFloor(t_ms, cycle);
+        if (k.iterations != 0 and i >= k.iterations) {
+            // Ended: an alternate one's last cycle backwards ends at 0.
+            const back = k.alternate and @mod(k.iterations, 2) == 0;
+            return .{ .value = if (back) k.stops[0].value else k.stops[n - 1].value };
+        }
+        var p: f32 = @as(f32, @floatFromInt(@mod(t_ms, cycle))) / @as(f32, @floatFromInt(cycle));
+        if (k.alternate and @mod(i, 2) == 1) p = 1 - p;
+        return .{ .value = valueAt(k.stops[0..n], p), .moving = true };
+    }
+};
+
+fn valueAt(stops: []const Keyframe, p: f32) f32 {
+    if (!(p > stops[0].at)) return stops[0].value;
+    for (stops[1..], 1..) |b, j| {
+        const a = stops[j - 1];
+        if (p <= b.at) {
+            const span = b.at - a.at;
+            if (!(span > 0)) return b.value;
+            return a.value + (b.value - a.value) * b.ease.at((p - a.at) / span);
+        }
+    }
+    return stops[stops.len - 1].value;
+}
+
+/// #1155: keyframe presets.
+pub const presets = struct {
+    /// Opacity in from 0 (with `fade_up_y`: rising 8 px).
+    pub const fade_up: Keyframes = .{ .stops = &.{ .{ .at = 0, .value = 0 }, .{ .at = 1, .value = 1, .ease = motion.decelerate } }, .ms = motion.slow };
+    pub const fade_up_y: Keyframes = .{ .stops = &.{ .{ .at = 0, .value = 8 }, .{ .at = 1, .value = 0, .ease = motion.decelerate } }, .ms = motion.slow };
+    /// Opacity breathing between 1 and 0.5, forever.
+    pub const pulse: Keyframes = .{ .stops = &.{ .{ .at = 0, .value = 1 }, .{ .at = 0.5, .value = 0.5, .ease = Bezier.ease_in_out }, .{ .at = 1, .value = 1, .ease = Bezier.ease_in_out } }, .ms = 2000, .iterations = 0 };
+    /// A y offset drifting 4 px up and back, forever.
+    pub const float: Keyframes = .{ .stops = &.{ .{ .at = 0, .value = 0 }, .{ .at = 1, .value = -4, .ease = Bezier.ease_in_out } }, .ms = 1500, .iterations = 0, .alternate = true };
+};
+
+/// #1155: a keyframe play's state: when it began, its run (a new run
+/// starts it over).
+pub const Play = struct { started: bool = false, start_ms: i64 = 0, run: u32 = 0 };
+
+/// #1155: whether a loading state shows: not before it has lasted
+/// `delay_ms` (a quick load never flashes a spinner), then at least
+/// `min_ms` once shown (it never blinks off at once).
+pub const Busy = struct {
+    since: ?i64 = null,
+    shown_at: ?i64 = null,
+
+    pub const Options = struct { delay_ms: u32 = 200, min_ms: u32 = 500 };
+
+    /// Whether it shows at `now_ms`, and when that next changes (null:
+    /// not while it stays as it is).
+    pub fn update(b: *Busy, busy: bool, now_ms: i64, o: Options) struct { shown: bool, next_ms: ?i64 } {
+        if (busy) {
+            const since = b.since orelse blk: {
+                b.since = now_ms;
+                break :blk now_ms;
+            };
+            if (b.shown_at == null and now_ms - since >= o.delay_ms) b.shown_at = now_ms;
+            if (b.shown_at != null) return .{ .shown = true, .next_ms = null };
+            return .{ .shown = false, .next_ms = since + o.delay_ms };
+        }
+        b.since = null;
+        const shown = b.shown_at orelse return .{ .shown = false, .next_ms = null };
+        if (now_ms - shown < o.min_ms) return .{ .shown = true, .next_ms = shown + o.min_ms };
+        b.shown_at = null;
+        return .{ .shown = false, .next_ms = null };
+    }
+};
+
 const testing = std.testing;
+
+test "#1155: a bouncy spring overshoots and settles, retargeted mid-way keeps its speed" {
+    var s: State = .{};
+    const c: Curve = .bouncy(400, 0.4);
+    _ = run(&s, 0, c, 0);
+    var most: f32 = 0;
+    var t: i64 = 0;
+    while (t < 3000) : (t += 10) most = @max(most, run(&s, 100, c, t));
+    try testing.expect(most > 101);
+    try testing.expect(!s.moving);
+    try testing.expectEqual(@as(f32, 100), run(&s, 100, c, 3000));
+    // Interrupted: starts from where it is, at its speed.
+    _ = run(&s, 0, c, 4000);
+    const mid = update(&s, 0, c, 4050);
+    _ = update(&s, 50, c, 4050);
+    try testing.expect(s.velocity == mid.velocity);
+    // No bounce is the critically damped spring; hostile values settle.
+    try testing.expect(Curve.bouncy(300, 0) == .damped);
+    try testing.expect(Curve.bouncy(300, std.math.nan(f32)) == .damped);
+    var h: State = .{};
+    _ = run(&h, 0, .{ .underdamped = .{ .omega = std.math.inf(f32), .zeta = 0.5 } }, 0);
+    try testing.expectEqual(@as(f32, 5), run(&h, 5, .{ .underdamped = .{ .omega = std.math.inf(f32), .zeta = 0.5 } }, 1));
+}
+
+test "#1155: keyframes through their stops, repeated, alternate, delayed; deterministic" {
+    const k: Keyframes = .{ .stops = &.{ .{ .at = 0, .value = 0 }, .{ .at = 0.5, .value = 10 }, .{ .at = 1, .value = 0 } }, .ms = 100, .iterations = 2, .delay_ms = 50 };
+    try testing.expectEqual(@as(f32, 0), k.at(0).value);
+    try testing.expect(k.at(0).moving);
+    try testing.expectApproxEqAbs(@as(f32, 5), k.at(75).value, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 10), k.at(100).value, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 10), k.at(200).value, 1e-4);
+    try testing.expect(!k.at(250).moving);
+    try testing.expectEqual(k.at(137).value, k.at(137).value);
+    const alt: Keyframes = .{ .stops = &.{ .{ .at = 0, .value = 0 }, .{ .at = 1, .value = 10 } }, .ms = 100, .iterations = 2, .alternate = true };
+    try testing.expectApproxEqAbs(@as(f32, 7.5), alt.at(125).value, 1e-4);
+    try testing.expectEqual(@as(f32, 0), alt.at(300).value);
+    try testing.expectEqual(@as(f32, 1), presets.pulse.rest());
+    try testing.expect(presets.pulse.at(1_000_000).moving);
+    const none: Keyframes = .{ .stops = &.{}, .ms = 100 };
+    try testing.expectEqual(@as(f32, 0), none.at(10).value);
+}
+
+test "#1155: a spinner shows only past its delay, then at least its minimum" {
+    var b: Busy = .{};
+    const o: Busy.Options = .{ .delay_ms = 200, .min_ms = 500 };
+    var r = b.update(true, 0, o);
+    try testing.expect(!r.shown);
+    try testing.expectEqual(@as(?i64, 200), r.next_ms);
+    // A quick load: never shown.
+    r = b.update(false, 150, o);
+    try testing.expect(!r.shown);
+    _ = b.update(true, 1000, o);
+    r = b.update(true, 1200, o);
+    try testing.expect(r.shown);
+    r = b.update(false, 1300, o);
+    try testing.expect(r.shown);
+    try testing.expectEqual(@as(?i64, 1700), r.next_ms);
+    try testing.expect(!b.update(false, 1700, o).shown);
+}
 
 fn run(s: *State, target: f32, curve: Curve, at: i64) f32 {
     return update(s, target, curve, at).value;

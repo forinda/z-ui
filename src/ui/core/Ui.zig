@@ -3682,6 +3682,29 @@ pub const Frame = struct {
         return out.value;
     }
 
+    /// #1155: `k` played under `key` from the first frame asked for (a
+    /// new `run` starts it over: interruptible), on the frame clock, a
+    /// frame asked while it plays. Under reduced motion its resting
+    /// value, no frames.
+    pub fn keyframes(f: *Frame, key: Id, k: animation.Keyframes, run_id: u32) Store.Error!f32 {
+        const p = try f.state(animation.Play, key);
+        if (f.reduceMotion()) return k.rest();
+        if (!p.started or p.run != run_id) p.* = .{ .started = true, .start_ms = f.time_ms, .run = run_id };
+        const out = k.at(f.time_ms - p.start_ms);
+        if (out.moving) f.redraw = true;
+        return out.value;
+    }
+
+    /// #1155: whether a loading state under `key` shows now
+    /// (`animation.Busy`: not before `delay_ms`, then at least `min_ms`),
+    /// a frame asked when that changes.
+    pub fn showBusy(f: *Frame, key: Id, busy: bool, o: animation.Busy.Options) Store.Error!bool {
+        const b = try f.state(animation.Busy, key);
+        const r = b.update(busy, f.time_ms, o);
+        if (r.next_ms) |at| f.redrawIn(@intCast(@max(0, at - f.time_ms)));
+        return r.shown;
+    }
+
     /// As `animate`, but the first frame `key` is asked for starts at
     /// `from` and moves to `target`, where `animate` would give `target`
     /// at once: what appears fades or slides in (`animateFrom(key, 0, 1,
