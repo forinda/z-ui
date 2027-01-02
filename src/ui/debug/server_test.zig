@@ -1259,7 +1259,7 @@ test "#1143 #1144: read-only refuses counting, the overlay and a profile's start
     for (0..3) |_| try testing.expectEqualStrings(Server.read_only_message, (try s.reply(arena)).object.get("error").?.object.get("message").?.string);
     try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
     try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("widgets").?.bool);
-    try testing.expect(!s.ui.counts.on and !s.ui.overlay.on() and !s.ui.profile.on);
+    try testing.expect(!s.ui.counts.on and !s.ui.overlay.damage and !s.ui.overlay.widgets and s.ui.overlay.connected == .read_only and !s.ui.profile.on);
 }
 
 test "#1144: a profile over a few frames: a Chrome trace of frames and phases, a summary" {
