@@ -504,10 +504,9 @@ profile: profile_.Profile,
 /// #1143: outlines drawn over each frame shown (the debug server's
 /// `overlay`): what it repainted, the widgets it built.
 overlay: Overlay = .{},
-/// #1143: the window areas the last overlay outlined: repainted with
-/// the next frame, so none stays on screen.
-overlay_drawn: [Damage.Region.max_areas]Damage.Area = undefined,
-overlay_drawn_len: usize = 0,
+/// #1143: whole frames still to draw once the overlay is off (the two
+/// buffers each had outlines).
+overlay_clear: u8 = 0,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
@@ -3707,9 +3706,11 @@ pub const Options = struct {
     /// binary, and a frame drawing text with no faces logs it once.
     bundled_sans: bool = true,
     /// When `run` starts a debug server for `ZUI_DEBUG` (#944): `auto`
-    /// in Debug builds only, so a release app is never debuggable by
-    /// the variable alone; `allow` in any build; `never` not at all (a
-    /// server the app starts itself, `Ui.debug`, still runs).
+    /// and `allow` in any build, a release build's read-only (#1148:
+    /// reading the tree, screenshots, logs; no input, no values set);
+    /// with `allow`, `ZUI_DEBUG=write` lets clients change a release
+    /// app too; `never` not at all (a server the app starts itself,
+    /// `Ui.debug`, still runs).
     debug_server: DebugServer.Mode = .auto,
 };
 
@@ -3742,6 +3743,12 @@ fn startDebug(ui: *Ui, env: *const std.process.Environ.Map) void {
     };
     ui.debug_owned = s;
     ui.debug = s;
+    // #1148: a release build's server reads, never writes, unless the
+    // variable says so (`ZUI_DEBUG=write`).
+    if (DebugServer.startsReadOnly(app_options.debug_server, builtin.mode == .debug, env)) {
+        ui.debug_read_only = true;
+        log.info("debug server read-only (a release build); ZUI_DEBUG=write lets clients change the app", .{});
+    }
 }
 
 /// #888: zui's bundled sans as `faces` when the app set none, set up
@@ -4848,6 +4855,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 main.touch();
                 ui.markOthers(null);
             }
+            // #1148: a client connected or gone shows at once (the bar).
+            const connected: Overlay.Connected = if (d.clientCount() == 0) .none else if (ui.debug_read_only) .read_only else .writable;
+            if (connected != ui.overlay.connected) {
+                ui.overlay.connected = connected;
+                d.overlay_changed = true;
+            }
             // #1143: an overlay turned on or off shows at once.
             if (d.overlay_changed) {
                 d.overlay_changed = false;
@@ -5782,31 +5795,33 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         const glyphs_now: DrawnGlyphs = .{ .contrast = ui.glyphs.contrast, .hint_max_px = ui.glyphs.hint_max_px };
         const glyphs_changed = if (ui.drawn_glyphs) |d| !d.eql(glyphs_now) else false;
         ui.drawn_glyphs = glyphs_now;
+        const overlaid = ui.overlay.on();
         const area = try ui.damage.next(ui.gpa, f.list.commands.items, px.buffer, px.width, px.height, .{
-            .force = window.needsCommit() or glyphs_changed or ui.overlay.widgets or (ui.overlay_drawn_len > 0 and !ui.overlay.on()),
+            .force = window.needsCommit() or glyphs_changed or ui.overlay_clear > 0,
             .fonts = ui.glyphs.fonts.items,
         });
-        // #1143: the areas shown: the damage and, under an overlay, where
-        // the last one drew (repainted, so no outline stays).
-        var shown_areas: [2 * Damage.Region.max_areas]Damage.Area = undefined;
+        // #1143: under an overlay the whole frame is drawn and shown (the
+        // buffers take turns: a part would keep an older outline), the
+        // outlines over it; once off, two whole frames clear them.
+        var shown_areas: [Damage.Region.max_areas]Damage.Area = undefined;
         var shown_len: usize = 0;
         if (area) |region| {
             var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
-            for (region.slice()) |a| {
-                try ui.renderArea(&f, &b, a);
-                shown_areas[shown_len] = a;
-                shown_len += 1;
-            }
-            if (ui.overlay.on()) {
-                for (ui.overlay_drawn[0..ui.overlay_drawn_len]) |a| {
+            if (overlaid) {
+                const whole: Damage.Area = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(px.width), .y1 = @intCast(px.height) };
+                try ui.renderArea(&f, &b, whole);
+                drawOverlay(ui.overlay, &b, region.slice(), ui.input.next.items, px.scale);
+                shown_areas[0] = whole;
+                shown_len = 1;
+                ui.overlay_clear = 2;
+            } else {
+                for (region.slice()) |a| {
                     try ui.renderArea(&f, &b, a);
                     shown_areas[shown_len] = a;
                     shown_len += 1;
                 }
-                drawOverlay(ui.overlay, &b, region.slice(), ui.input.next.items, px.scale);
-                ui.overlay_drawn_len = region.len;
-                @memcpy(ui.overlay_drawn[0..region.len], region.slice());
-            } else ui.overlay_drawn_len = 0;
+                ui.overlay_clear -|= 1;
+            }
         }
         // ponytail: shrunk images (like text runs, `begin`) are kept by
         // the main window's frames: one only another window draws is
@@ -5816,7 +5831,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         const t2: std.Io.Timestamp = .now(io, .awake);
         if (area != null) {
             const WindowArea = W.Area;
-            var shown: [2 * Damage.Region.max_areas]WindowArea = undefined;
+            var shown: [Damage.Region.max_areas]WindowArea = undefined;
             for (shown_areas[0..shown_len], 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
             try window.present(px, shown[0..shown_len]);
         } else if (f.redraw) try window.requestFrame();
@@ -6263,9 +6278,14 @@ pub const Overlay = struct {
     /// Every widget's region built (blue): the whole frame is drawn
     /// again while it's on.
     widgets: bool = false,
+    /// #1148: a debug client is connected: a bar across the window's top
+    /// (amber when it may change the app, blue read-only). Set by `run`.
+    connected: Connected = .none,
+
+    pub const Connected = enum { none, writable, read_only };
 
     pub fn on(o: Overlay) bool {
-        return o.damage or o.widgets;
+        return o.damage or o.widgets or o.connected != .none;
     }
 };
 
@@ -6295,7 +6315,14 @@ fn drawOverlay(o: Overlay, b: *Bitmap, areas: []const Damage.Area, regions: []co
         outline(b, .{ .x0 = @intFromFloat(x0), .y0 = @intFromFloat(y0), .x1 = @intFromFloat(x1), .y1 = @intFromFloat(y1) }, overlay_widget, scale);
     };
     if (o.damage) for (areas) |a| outline(b, a, overlay_damage, scale);
+    if (o.connected != .none) {
+        const t: i32 = @max(3, @as(i32, @intFromFloat(@round(3 * scale))));
+        b.fillRect(0, 0, @intCast(b.width), @min(t, @as(i32, @intCast(b.height))), if (o.connected == .writable) overlay_connected else overlay_read_only);
+    }
 }
+
+const overlay_connected: Color = .hexa(0xff9f0aff);
+const overlay_read_only: Color = .hexa(0x0a84ffff);
 
 test "#1143: the overlay outlines damage areas and widgets' regions, inside the bitmap" {
     var px: [16 * 8]u32 = @splat(0);
@@ -6309,6 +6336,10 @@ test "#1143: the overlay outlines damage areas and widgets' regions, inside the 
     px = @splat(0);
     drawOverlay(.{}, &b, &.{.{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 8 }}, &regions, 1);
     for (px) |p| try testing.expectEqual(0, p);
+    // #1148: a client connected: a bar across the top, nothing under it.
+    drawOverlay(.{ .connected = .read_only }, &b, &.{}, &regions, 1);
+    for (0..16) |x| try testing.expect(px[x] != 0 and px[2 * 16 + x] != 0);
+    for (0..16) |x| try testing.expectEqual(0, px[3 * 16 + x]);
 }
 
 const overlay_damage: Color = .hexa(0xff3b30cc);

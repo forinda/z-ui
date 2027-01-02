@@ -435,12 +435,40 @@ pub const Mode = enum {
 
 /// Whether `ZUI_DEBUG` in `env` starts a server: set, not empty and not
 /// "0", and `mode` lets it (`debug_build`: a Debug build).
+/// #1148: whether a server `wanted` starts read-only: in a build that
+/// isn't Debug, unless the app allows it (`Mode.allow`) and the
+/// variable says `ZUI_DEBUG=write`.
+pub fn startsReadOnly(mode: Mode, debug_build: bool, env: *const std.process.Environ.Map) bool {
+    if (debug_build) return false;
+    const v = env.get("ZUI_DEBUG") orelse return true;
+    return !(mode == .allow and std.mem.eql(u8, v, "write"));
+}
+
+/// #1148: how many clients are connected.
+pub fn clientCount(s: *const Server) usize {
+    var n: usize = 0;
+    for (s.clients) |slot| n += @intFromBool(slot != null);
+    return n;
+}
+
+test "#1148: a release build's server starts read-only unless ZUI_DEBUG=write" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("ZUI_DEBUG", "1");
+    try std.testing.expect(!startsReadOnly(.auto, true, &env));
+    try std.testing.expect(startsReadOnly(.auto, false, &env));
+    try std.testing.expect(wanted(.auto, false, &env)); // started, read-only
+    try env.put("ZUI_DEBUG", "write");
+    try std.testing.expect(startsReadOnly(.auto, false, &env)); // the app didn't allow it
+    try std.testing.expect(!startsReadOnly(.allow, false, &env));
+}
+
 pub fn wanted(mode: Mode, debug_build: bool, env: *const std.process.Environ.Map) bool {
     const v = env.get("ZUI_DEBUG") orelse return false;
     if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+    _ = debug_build; // #1148: a release build's starts read-only (`startsReadOnly`)
     return switch (mode) {
-        .auto => debug_build,
-        .allow => true,
+        .auto, .allow => true,
         .never => false,
     };
 }

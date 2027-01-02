@@ -1692,7 +1692,7 @@ test "#944: wanted: ZUI_DEBUG set, not empty or 0, and the mode lets it; auto on
     for ([_][]const u8{ "1", "yes" }) |v| {
         try env.put("ZUI_DEBUG", v);
         try testing.expect(Server.wanted(.auto, true, &env));
-        try testing.expect(!Server.wanted(.auto, false, &env)); // a release build: never by the variable alone
+        try testing.expect(Server.wanted(.auto, false, &env)); // #1148: a release build: read-only (`startsReadOnly`)
         try testing.expect(Server.wanted(.allow, false, &env));
         try testing.expect(!Server.wanted(.never, true, &env));
     }
