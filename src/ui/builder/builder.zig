@@ -152,6 +152,7 @@ pub const Kind = enum {
     custom,
     component,
     navigation,
+    navigation_split,
     // #862: simple controls.
     radio_group,
     toggle_button,
@@ -248,6 +249,15 @@ pub const Container = struct {
     padding: Padding = .{},
     gap: Space = .{ .pixels = 0 },
     cut: bool = false,
+};
+
+/// #1136: a split navigation's own.
+pub const SplitNav = struct {
+    /// The sidebar's width, logical px.
+    sidebar_width: f32 = 240,
+    /// Narrower than this (logical px), sidebar and detail fold into one
+    /// stack: libadwaita's AdwNavigationSplitView's 400 sp break.
+    fold_width: f32 = 600,
 };
 
 /// Rows' own.
@@ -434,6 +444,7 @@ pub fn Props(comptime k: Kind) type {
         .custom => Common,
         .component => Common,
         .navigation => Common,
+        .navigation_split => Merge(&.{ Common, SplitNav }),
         .radio_group => Merge(&.{ Common, RadioGroup }),
         .toggle_button => Merge(&.{ Common, w.ToggleOptions, Checked, Badged }),
         .toggle_group => Merge(&.{ Common, w.SegmentedOptions }),
@@ -577,6 +588,8 @@ pub fn Ui(comptime App: type) type {
         top: ?*Any = null,
         /// A navigation node's page maker, while it's built.
         top_make: ?*const fn (*const App, *Self, usize) Node = null,
+        /// A navigation split's node, while it's built.
+        split_node: ?*Any = null,
         /// Set by `render`: messages sent, dialogs to build last.
         sent: std.ArrayList(Sent) = .empty,
         dialogs: std.ArrayList(*Any) = .empty,
@@ -1984,6 +1997,95 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// #1136: a sidebar (`make_sidebar(app, ui)`, a list of places as
+        /// a rule) beside the navigation view over the `zui.Router` field
+        /// `bind` (`make_page` as `navigation`'s), folding into one
+        /// stack narrower than `.fold_width`: the sidebar first, the
+        /// detail over it once the router moves (a choice there), Back,
+        /// Alt+Left and Escape at the detail's root going back to the
+        /// sidebar. Widgets keep their ids either way, so the focus
+        /// stays across the fold. Growing unless sized.
+        pub fn navigationSplit(ui: *Self, comptime bind: Field, comptime make_sidebar: fn (*const App, *Self) Node, comptime make_page: fn (*const App, *Self, usize) Node) Of(.navigation_split) {
+            const T = @FieldType(App, @tagName(bind));
+            if (comptime !@hasDecl(T, "Routes_") or !@hasField(T, "nav")) @compileError("builder: a navigation split binds a zui.Router field; " ++ @tagName(bind) ++ " is " ++ @typeName(T));
+            const n = Of(.navigation_split).make(ui);
+            if (n.any.dead) return n;
+            n.any.row_fn = make_page;
+            n.any.bound = @ptrCast(@constCast(&make_sidebar));
+            n.any.comp = .{
+                .ctx = @ptrCast(&@field(ui.app, @tagName(bind))),
+                .build = struct {
+                    fn build(ctx: *anyopaque, u: *Self, r: Rect, path: u64) anyerror!void {
+                        const router: *T = @ptrCast(@alignCast(ctx));
+                        const f = u.f;
+                        const a = u.split_node.?;
+                        const p = Of(.navigation_split).propsOf(a);
+                        const sidebar_fn: *const fn (*const App, *Self) Node = @ptrCast(@alignCast(a.bound.?));
+                        const Fold = struct { detail: bool = false, gen: u32 = 0, seen: bool = false };
+                        const st = try f.state(Fold, f.id(@src(), path));
+                        if (!st.seen) {
+                            st.* = .{ .seen = true, .gen = router.generation };
+                        } else if (st.gen != router.generation) {
+                            st.detail = true;
+                            st.gen = router.generation;
+                        }
+                        const narrow = r.w < p.fold_width * f.scale;
+                        const side_path = childPath(path, null, .navigation_split, 1);
+                        const detail_path = childPath(path, null, .navigation_split, 2);
+                        if (!narrow) {
+                            const sw = @min(@round(p.sidebar_width * f.scale), r.w);
+                            const side: Rect = .{ .x = if (f.direction == .rtl) r.x + r.w - sw else r.x, .y = r.y, .w = sw, .h = r.h };
+                            const detail: Rect = .{ .x = if (f.direction == .rtl) r.x else r.x + sw, .y = r.y, .w = r.w - sw, .h = r.h };
+                            try f.draw(.{ .rect = .{ .bounds = side, .color = f.theme.colors.surface } });
+                            try buildSide(u, sidebar_fn, side_path, side);
+                            try buildDetail(u, router, detail_path, detail);
+                            return;
+                        }
+                        if (!st.detail) return buildSide(u, sidebar_fn, side_path, r);
+                        // Folded, the detail shown: at its root a Back of its
+                        // own to the sidebar (the router has none to pop).
+                        if (router.nav.len <= 1) {
+                            const bar_h = w.controlHeight(f);
+                            const bx = if (f.direction == .rtl) r.x + r.w - bar_h else r.x;
+                            var back = try w.iconButton(f, @src(), .{ .x = bx, .y = r.y, .w = bar_h, .h = bar_h }, @import("../icons/lucide.zig").chevron_left, "Back", .{ .key = path, .directional = true });
+                            for (f.events) |e| if (e == .key and e.key.pressed and !e.key.repeat and ((e.key.sym == .escape and !f.escape_taken) or (e.key.sym == .left and e.key.mods.alt))) {
+                                back = true;
+                            };
+                            if (back) st.detail = false;
+                        }
+                        try buildDetail(u, router, detail_path, r);
+                    }
+
+                    fn buildSide(u: *Self, make: *const fn (*const App, *Self) Node, at: u64, r: Rect) anyerror!void {
+                        const node_ = make(u.app, u);
+                        if (u.failed) |e| return e;
+                        try u.buildOne(node_.any, at, r, true);
+                    }
+
+                    fn buildDetail(u: *Self, router: *T, at: u64, r: Rect) anyerror!void {
+                        const f = u.f;
+                        router.flush();
+                        router.sync();
+                        if (f.close_requested and router.canLeaveAll()) f.closeWindow();
+                        var v = try w.beginNavigationView(f, @src(), r, &router.nav, .{ .key = at });
+                        for (0..router.nav.len -| 1) |d| try f.retain(pageScope(at, d));
+                        while (try v.next()) |b| {
+                            const depth = std.fmt.parseInt(usize, b.name["route".len..], 10) catch continue;
+                            if (depth >= router.len) continue;
+                            const page = u.top_make.?(u.app, u, depth);
+                            if (u.failed) |e| return e;
+                            try f.beginRetained(pageScope(at, depth));
+                            defer f.endRetained();
+                            try u.buildOne(page.any, childPath(at, depth, .navigation, 0), b.rect, true);
+                        }
+                        try v.end();
+                        router.sync();
+                    }
+                }.build,
+            };
+            return n;
+        }
+
         /// `format` with `args` in the frame's arena.
         pub fn fmt(ui: *Self, comptime format: []const u8, args: anytype) []const u8 {
             return std.fmt.allocPrint(ui.f.arena, format, args) catch {
@@ -2123,7 +2225,7 @@ pub fn Ui(comptime App: type) type {
                         // ponytail: a field's fit width is fixed; size it with `width`.
                         .text_field => st.content = try w.fixedContent(f, @round(200 * s), ch),
                         .custom => {},
-                        .component, .navigation => {
+                        .component, .navigation, .navigation_split => {
                             if (p.width.kind == .fit) st.width = .grow;
                             if (p.height.kind == .fit) st.height = .grow;
                         },
@@ -2376,7 +2478,7 @@ pub fn Ui(comptime App: type) type {
             if (builtin.mode == .debug and (r.w < 1 or r.h < 1)) switch (a.kind) {
                 // #1141: a widget its parent left no room: drawn nowhere,
                 // taking no click, with nothing said of why.
-                .row, .column, .grid, .dialog, .separator, .custom, .component, .navigation => {},
+                .row, .column, .grid, .dialog, .separator, .custom, .component, .navigation, .navigation_split => {},
                 .label => if (a.text.len > 0) f.devWarn(a.path, "builder: a label (\"{s}\") is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.text, r.w, r.h }),
                 else => f.devWarn(a.path, "builder: a {t} is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.kind, r.w, r.h }),
             };
@@ -2462,6 +2564,15 @@ pub fn Ui(comptime App: type) type {
                             try ui.build(l, page);
                         },
                         .component => if (a.comp) |c| try c.build(c.ctx, ui, r, a.path),
+                        .navigation_split => if (a.comp) |c| {
+                            const was = ui.top_make;
+                            const was_node = ui.split_node;
+                            ui.top_make = a.row_fn;
+                            ui.split_node = a;
+                            defer ui.top_make = was;
+                            defer ui.split_node = was_node;
+                            try c.build(c.ctx, ui, r, a.path);
+                        },
                         .navigation => if (a.comp) |c| {
                             const was = ui.top_make;
                             ui.top_make = a.row_fn;
@@ -5950,16 +6061,16 @@ const Nav1135 = struct {
             return "Home";
         }
     };
-    const Form = struct {
+    const FormPage = struct {
         dirty: bool = false,
-        pub fn title(_: *const Form) []const u8 {
+        pub fn title(_: *const FormPage) []const u8 {
             return "Form";
         }
-        pub fn canLeave(f: *const Form) bool {
+        pub fn canLeave(f: *const FormPage) bool {
             return !f.dirty;
         }
     };
-    const Route = union(enum) { home: Home, form: Form };
+    const Route = union(enum) { home: Home, form: FormPage };
     router: @import("../core/router.zig").Router(Route, 4) = .init(testing.allocator, .{ .home = .{} }),
     pub const Msg = enum { open };
     pub fn update(app: *Nav1135, f: *Frame, msg: Msg) !void {
@@ -6008,4 +6119,72 @@ test "#1135: a navigation node over a router: a page pushed by a message, Back r
         try f.end();
     }
     try testing.expectEqual(1, app.router.len);
+}
+
+const Split1136 = struct {
+    const Place = struct {
+        name: []const u8,
+        pub fn title(p: *const Place) []const u8 {
+            return p.name;
+        }
+    };
+    const Route = union(enum) { place: Place };
+    router: @import("../core/router.zig").Router(Route, 4) = .init(testing.allocator, .{ .place = .{ .name = "Inbox" } }),
+    pub const Msg = enum { work };
+    pub fn update(app: *Split1136, msg: Msg) void {
+        switch (msg) {
+            .work => app.router.reset(.{ .place = .{ .name = "Work" } }),
+        }
+    }
+    fn sidebar(_: *const Split1136, ui: *Ui(Split1136)) Ui(Split1136).Node {
+        return ui.column().mount(.{ui.button("Go to Work").on(.click, .work)}).node();
+    }
+    fn page(app: *const Split1136, ui: *Ui(Split1136), depth: usize) Ui(Split1136).Node {
+        const r = @constCast(&app.router);
+        return ui.label(ui.fmt("Page {s}", .{r.at(depth).place.name})).node();
+    }
+    fn screen(_: *const Split1136, ui: *Ui(Split1136)) void {
+        _ = ui.root().mount(.{ui.navigationSplit(.router, sidebar, page)});
+    }
+};
+
+test "#1136: a split navigation side by side when wide; folded when narrow, the detail over the sidebar once chosen, Back to it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Split1136 = .{};
+    defer app.router.deinit();
+    var f = try t.frame(800, 300, 1);
+    try render(&f, &app, Split1136.screen);
+    try testing.expect(nodeOf(&f, .button, "Go to Work") != null);
+    try testing.expect(nodeOf(&f, .label, "Page Inbox") != null);
+    try f.end();
+    // Narrow: the sidebar alone.
+    f = try t.frame(400, 300, 1);
+    try render(&f, &app, Split1136.screen);
+    const go = center((nodeOf(&f, .button, "Go to Work") orelse return error.NoButton).bounds);
+    try testing.expect(nodeOf(&f, .label, "Page Inbox") == null);
+    try f.end();
+    t_ui.click(&t.ui, go[0], go[1]);
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        try render(&f, &app, Split1136.screen);
+        try f.end();
+    }
+    f = try t.frame(400, 300, 1);
+    try render(&f, &app, Split1136.screen);
+    try testing.expect(nodeOf(&f, .label, "Page Work") != null);
+    try testing.expect(nodeOf(&f, .button, "Go to Work") == null);
+    const back = center((nodeOf(&f, .button, "Back") orelse return error.NoBack).bounds);
+    try f.end();
+    t_ui.click(&t.ui, back[0], back[1]);
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        try render(&f, &app, Split1136.screen);
+        try f.end();
+    }
+    f = try t.frame(400, 300, 1);
+    try render(&f, &app, Split1136.screen);
+    try testing.expect(nodeOf(&f, .button, "Go to Work") != null);
+    try f.end();
 }

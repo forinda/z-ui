@@ -75,6 +75,9 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         gone_len: usize = 0,
         /// The navigation view's stack, kept in step.
         nav: navigation.Navigation = .{},
+        /// Counts every change of the routes (#1136: a split view opens
+        /// its detail when it moves).
+        generation: u32 = 0,
 
         pub fn init(gpa: std.mem.Allocator, root_route: Route) Self {
             var s: Self = .{ .gpa = gpa };
@@ -122,6 +125,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
             s.routes[s.len] = route;
             s.len += 1;
             s.titles();
+            s.generation +%= 1;
         }
 
         /// Pops the top, when it lets go; false when guarded or at the root.
@@ -146,6 +150,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
             s.drop(s.routes[s.len - 1]);
             s.routes[s.len - 1] = route;
             s.titles();
+            s.generation +%= 1;
         }
 
         /// Only `route`, everything else dropped unguarded (signing out).
@@ -155,6 +160,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
             s.len = 1;
             s.nav = .root(nameOf(0), "");
             s.titles();
+            s.generation +%= 1;
         }
 
         /// Opens what other launches asked (`Frame.activations`'s files
@@ -181,6 +187,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
             while (s.len > @max(1, s.nav.len)) {
                 s.len -= 1;
                 s.drop(s.routes[s.len]);
+                s.generation +%= 1;
             }
             s.nav.locked = !R.canLeave(&s.routes[s.len - 1]);
             s.titles();
