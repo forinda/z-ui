@@ -90,12 +90,191 @@ pub const Color = struct {
         return .{ .r = ch(5, h, s, v), .g = ch(3, h, s, v), .b = ch(1, h, s, v), .a = a };
     }
 
+    /// #1150: `c` in OKLab (Björn Ottosson's), alpha left out.
+    pub fn toOklab(c: Color) Oklab {
+        return Oklab.ofLinear(lin(c.r), lin(c.g), lin(c.b));
+    }
+
+    /// #1150: `c` in OKLCH: lightness, chroma, hue (degrees).
+    pub fn toOklch(c: Color) Oklch {
+        return c.toOklab().lch();
+    }
+
+    /// #1150: the sRGB color of `lab`, alpha `a`; outside sRGB's gamut
+    /// its chroma is cut until it fits (CSS Color 4's gamut mapping, by
+    /// bisection, hue and lightness kept).
+    pub fn fromOklab(lab: Oklab, a: u8) Color {
+        return fromOklch(lab.lch(), a);
+    }
+
+    /// #1150: `fromOklab` of OKLCH's lightness, chroma and hue.
+    pub fn fromOklch(lch_: Oklch, a: u8) Color {
+        var l = lch_;
+        if (!std.math.isFinite(l.l) or !std.math.isFinite(l.c) or !std.math.isFinite(l.h)) return .{ .r = 0, .g = 0, .b = 0, .a = a };
+        l.l = std.math.clamp(l.l, 0, 1);
+        l.c = @max(0, l.c);
+        if (l.l >= 1) return .{ .r = 255, .g = 255, .b = 255, .a = a };
+        if (l.l <= 0) return .{ .r = 0, .g = 0, .b = 0, .a = a };
+        if (l.lab().inGamut()) return l.lab().srgb(a);
+        var lo: f32 = 0;
+        var hi: f32 = l.c;
+        for (0..24) |_| {
+            const mid = (lo + hi) / 2;
+            if ((Oklch{ .l = l.l, .c = mid, .h = l.h }).lab().inGamut()) lo = mid else hi = mid;
+        }
+        return (Oklch{ .l = l.l, .c = lo, .h = l.h }).lab().srgb(a);
+    }
+
+    /// #1150: `a` to `b` by `t` (0..1, clamped) in OKLab: no grey dead
+    /// zone between hues, lightness even. Alpha straight.
+    pub fn mixOklab(a: Color, b: Color, t: f32) Color {
+        if (!(t > 0)) return a;
+        if (t >= 1) return b;
+        const x = a.toOklab();
+        const y = b.toOklab();
+        const alpha = @as(f32, @floatFromInt(a.a)) + (@as(f32, @floatFromInt(b.a)) - @as(f32, @floatFromInt(a.a))) * t;
+        return fromOklab(.{ .l = x.l + (y.l - x.l) * t, .a = x.a + (y.a - x.a) * t, .b = x.b + (y.b - x.b) * t }, @intFromFloat(@round(alpha)));
+    }
+
+    /// #1150: `c` with its OKLCH lightness moved by `dl` (−1..1): a
+    /// shade (hover, pressed, elevation) of the same hue and chroma,
+    /// gamut mapped.
+    pub fn lightened(c: Color, dl: f32) Color {
+        var l = c.toOklch();
+        l.l += if (std.math.isFinite(dl)) dl else 0;
+        return fromOklch(l, c.a);
+    }
+
     /// `c` with its alpha times `t` (0..1, clamped): fading in or out.
     pub fn fade(c: Color, t: f32) Color {
         const k = if (t > 0) @min(t, 1) else 0; // NaN is 0
         return .{ .r = c.r, .g = c.g, .b = c.b, .a = @intFromFloat(@round(@as(f32, @floatFromInt(c.a)) * k)) };
     }
 };
+
+fn lin(v: u8) f32 {
+    const x = @as(f32, @floatFromInt(v)) / 255;
+    return if (x <= 0.04045) x / 12.92 else std.math.pow(f32, (x + 0.055) / 1.055, 2.4);
+}
+
+fn gam(x: f32) f32 {
+    const v = std.math.clamp(x, 0, 1);
+    return if (v <= 0.0031308) v * 12.92 else 1.055 * std.math.pow(f32, v, 1.0 / 2.4) - 0.055;
+}
+
+/// #1150: OKLab (https://bottosson.github.io/posts/oklab/): lightness
+/// 0..1, a green to red, b blue to yellow.
+pub const Oklab = struct {
+    l: f32,
+    a: f32,
+    b: f32,
+
+    /// Of linear sRGB.
+    pub fn ofLinear(r: f32, g: f32, b: f32) Oklab {
+        const l = std.math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+        const m = std.math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+        const s = std.math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+        return .{
+            .l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            .a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            .b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        };
+    }
+
+    /// As linear sRGB, unclamped.
+    pub fn linear(o: Oklab) [3]f32 {
+        const l_ = o.l + 0.3963377774 * o.a + 0.2158037573 * o.b;
+        const m_ = o.l - 0.1055613458 * o.a - 0.0638541728 * o.b;
+        const s_ = o.l - 0.0894841775 * o.a - 1.2914855480 * o.b;
+        const l = l_ * l_ * l_;
+        const m = m_ * m_ * m_;
+        const s = s_ * s_ * s_;
+        return .{
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+        };
+    }
+
+    /// Whether it's inside sRGB (to a hair past its edges).
+    pub fn inGamut(o: Oklab) bool {
+        for (o.linear()) |v| if (v < -1e-4 or v > 1 + 1e-4) return false;
+        return true;
+    }
+
+    /// As sRGB, clamped.
+    pub fn srgb(o: Oklab, a: u8) Color {
+        const v = o.linear();
+        const e = struct {
+            fn f(x: f32) u8 {
+                return @intFromFloat(@round(gam(x) * 255));
+            }
+        }.f;
+        return .{ .r = e(v[0]), .g = e(v[1]), .b = e(v[2]), .a = a };
+    }
+
+    pub fn lch(o: Oklab) Oklch {
+        const c = @sqrt(o.a * o.a + o.b * o.b);
+        var h = std.math.radiansToDegrees(std.math.atan2(o.b, o.a));
+        if (h < 0) h += 360;
+        return .{ .l = o.l, .c = c, .h = if (c < 1e-6) 0 else h };
+    }
+};
+
+/// #1150: OKLCH: OKLab's lightness, chroma (0 up, about 0.4 at most in
+/// sRGB) and hue in degrees.
+pub const Oklch = struct {
+    l: f32,
+    c: f32,
+    h: f32,
+
+    pub fn lab(o: Oklch) Oklab {
+        const r = std.math.degreesToRadians(o.h);
+        return .{ .l = o.l, .a = o.c * @cos(r), .b = o.c * @sin(r) };
+    }
+};
+
+test "OKLab: reference values (Ottosson's, CSS Color 4's), round trips, gamut mapping" {
+    const near = struct {
+        fn f(want: f32, got: f32) !void {
+            try std.testing.expectApproxEqAbs(want, got, 2e-3);
+        }
+    }.f;
+    const red = Color.hex(0xff0000).toOklab();
+    try near(0.62796, red.l);
+    try near(0.22486, red.a);
+    try near(0.12585, red.b);
+    const blue = Color.hex(0x0000ff).toOklab();
+    try near(0.45201, blue.l);
+    try near(-0.03246, blue.a);
+    try near(-0.31153, blue.b);
+    const rl = Color.hex(0xff0000).toOklch();
+    try near(0.25768, rl.c);
+    try near(29.2339, rl.h);
+    try near(1, Color.hex(0xffffff).toOklab().l);
+    // Round trips every 17th level.
+    var v: u16 = 0;
+    while (v <= 255) : (v += 17) {
+        const c: Color = .{ .r = @intCast(v), .g = @intCast(255 - v), .b = @intCast(v / 2) };
+        const back = Color.fromOklab(c.toOklab(), 255);
+        try std.testing.expect(@abs(@as(i16, back.r) - c.r) <= 1 and @abs(@as(i16, back.g) - c.g) <= 1 and @abs(@as(i16, back.b) - c.b) <= 1);
+    }
+    // Past sRGB: chroma cut, in gamut, the hue kept.
+    const loud = Color.fromOklch(.{ .l = 0.7, .c = 0.5, .h = 150 }, 255);
+    try std.testing.expect(loud.toOklab().inGamut());
+    try std.testing.expectApproxEqAbs(@as(f32, 150), loud.toOklch().h, 2);
+    // Hostile values.
+    _ = Color.fromOklch(.{ .l = std.math.nan(f32), .c = 1, .h = 0 }, 255);
+    try std.testing.expectEqual(Color.hex(0xffffff), Color.fromOklch(.{ .l = 2, .c = 0.3, .h = 0 }, 255));
+    // Mixed in OKLab: blue to yellow doesn't pass through grey.
+    const mid = Color.mixOklab(Color.hex(0x0000ff), Color.hex(0xffff00), 0.5).toOklch();
+    try std.testing.expect(mid.c > 0.02 or mid.l > 0.6);
+    // Lighter by a step, the hue kept.
+    const accent = Color.hex(0x3584e4);
+    const hover = accent.lightened(0.05);
+    try std.testing.expect(hover.toOklch().l > accent.toOklch().l);
+    try std.testing.expectApproxEqAbs(accent.toOklch().h, hover.toOklch().h, 2);
+}
 
 /// A color as hue (degrees, 0 up to 360), saturation and value (0..1):
 /// the HSV model color pickers use, over sRGB's encoded values.

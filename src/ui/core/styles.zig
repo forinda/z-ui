@@ -386,8 +386,12 @@ fn hexOf(c: Color, buf: *[9]u8) []const u8 {
     return if (c.a == 255) buf[0..7] else buf[0..9];
 }
 
-/// `"#rgb"`, `"#rrggbb"` or `"#rrggbbaa"` (either case); else null.
+/// `"#rgb"`, `"#rrggbb"` or `"#rrggbbaa"` (either case), or (#1150)
+/// `"oklch(L C H)"` and `"oklab(L a b)"` as CSS Color 4 writes them (L
+/// 0..1 or a percent, H degrees, `/ alpha` 0..1 or a percent; gamut
+/// mapped by chroma); else null.
 fn parseColor(s: []const u8) ?Color {
+    if (std.mem.startsWith(u8, s, "oklch(") or std.mem.startsWith(u8, s, "oklab(")) return parseOk(s);
     if (s.len < 1 or s[0] != '#') return null;
     const h = s[1..];
     var v: [8]u8 = undefined;
@@ -408,6 +412,49 @@ fn parseColor(s: []const u8) ?Color {
         out[i] = hi << 4 | lo;
     }
     return .{ .r = out[0], .g = out[1], .b = out[2], .a = out[3] };
+}
+
+fn parseOk(s: []const u8) ?Color {
+    if (s.len > 64 or s[s.len - 1] != ')') return null;
+    const lch = s[3] == 'c';
+    var parts = std.mem.tokenizeAny(u8, s[6 .. s.len - 1], " \t");
+    var v: [3]f32 = undefined;
+    for (&v, 0..) |*x, i| {
+        var t = parts.next() orelse return null;
+        var scale: f32 = 1;
+        if (std.mem.endsWith(u8, t, "%")) {
+            t = t[0 .. t.len - 1];
+            // L 100% is 1; a percent chroma 100% is 0.4, a/b 0.4 (CSS).
+            scale = if (i == 0) 0.01 else 0.004;
+        } else if (i == 2 and lch and std.mem.endsWith(u8, t, "deg")) t = t[0 .. t.len - 3];
+        x.* = (std.fmt.parseFloat(f32, t) catch return null) * scale;
+        if (!std.math.isFinite(x.*) or @abs(x.*) > 1e4) return null;
+    }
+    var alpha: f32 = 1;
+    if (parts.next()) |slash| {
+        if (!std.mem.eql(u8, slash, "/")) return null;
+        var t = parts.next() orelse return null;
+        var scale: f32 = 1;
+        if (std.mem.endsWith(u8, t, "%")) {
+            t = t[0 .. t.len - 1];
+            scale = 0.01;
+        }
+        alpha = (std.fmt.parseFloat(f32, t) catch return null) * scale;
+        if (!std.math.isFinite(alpha)) return null;
+        if (parts.next() != null) return null;
+    }
+    const a: u8 = @intFromFloat(@round(std.math.clamp(alpha, 0, 1) * 255));
+    return if (lch) Color.fromOklch(.{ .l = v[0], .c = v[1], .h = v[2] }, a) else Color.fromOklab(.{ .l = v[0], .a = v[1], .b = v[2] }, a);
+}
+
+test "#1150: oklch() and oklab() colors in a styles file" {
+    try std.testing.expectEqual(Color.hex(0xffffff), parseColor("oklch(1 0 0)").?);
+    const red = parseColor("oklch(62.8% 0.2577 29.23deg)").?;
+    try std.testing.expect(red.r >= 253 and red.g <= 3 and red.b <= 3);
+    try std.testing.expectEqual(@as(u8, 128), parseColor("oklab(0.5 0 0 / 50%)").?.a);
+    for ([_][]const u8{ "oklch(1 0)", "oklch(a b c)", "oklch(1 0 0 0)", "oklch(1 0 0 / )", "oklch(nan 0 0)", "oklab(1 0 0 / 1 2)", "oklch(" }) |bad| {
+        try std.testing.expect(parseColor(bad) == null);
+    }
 }
 
 /// Whether `n` is a style's name: 1 to `max_name` letters, digits and

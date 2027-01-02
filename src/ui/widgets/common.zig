@@ -911,13 +911,13 @@ fn paintAt(f: *Ui.Frame, p: Style.Paint, rect: Rect) error{OutOfMemory}!path.Pai
             const dx = @sin(a);
             const dy = -@cos(a);
             const half = (@abs(rect.w * dx) + @abs(rect.h * dy)) / 2;
-            break :blk .{ .linear = .{ .from = .{ .x = cx - dx * half, .y = cy - dy * half }, .to = .{ .x = cx + dx * half, .y = cy + dy * half }, .gradient = .{ .stops = stops } } };
+            break :blk .{ .linear = .{ .from = .{ .x = cx - dx * half, .y = cy - dy * half }, .to = .{ .x = cx + dx * half, .y = cy + dy * half }, .gradient = .{ .stops = stops, .space = g.space } } };
         },
         .radial => |g| blk: {
             const fx = if (std.math.isFinite(g.center.x)) std.math.clamp(g.center.x, -16, 16) else 0.5;
             const fy = if (std.math.isFinite(g.center.y)) std.math.clamp(g.center.y, -16, 16) else 0.5;
             const r = if (std.math.isFinite(g.radius)) std.math.clamp(g.radius, 0, 16) else 1;
-            break :blk .{ .radial = .{ .center = .{ .x = rect.x + rect.w * fx, .y = rect.y + rect.h * fy }, .radius = r * @sqrt(rect.w * rect.w + rect.h * rect.h) / 2, .gradient = .{ .stops = stops } } };
+            break :blk .{ .radial = .{ .center = .{ .x = rect.x + rect.w * fx, .y = rect.y + rect.h * fy }, .radius = r * @sqrt(rect.w * rect.w + rect.h * rect.h) / 2, .gradient = .{ .stops = stops, .space = g.space } } };
         },
     };
 }

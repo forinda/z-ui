@@ -1004,10 +1004,11 @@ pub const Style = struct {
         /// Along `angle` degrees as CSS's `linear-gradient`: 180 top to
         /// bottom, 90 left to right; the line long enough that the
         /// corners take the end stops.
-        linear: struct { angle: f32 = 180, stops: []const path.Stop },
+        /// #1150: `space` where its stops mix (CSS's `in oklab`).
+        linear: struct { angle: f32 = 180, stops: []const path.Stop, space: path.Space = .srgb },
         /// Out from `center` (0..1 of the box) to `radius` (a fraction of
         /// half its diagonal): a circle.
-        radial: struct { center: Point = .{ .x = 0.5, .y = 0.5 }, radius: f32 = 1, stops: []const path.Stop },
+        radial: struct { center: Point = .{ .x = 0.5, .y = 0.5 }, radius: f32 = 1, stops: []const path.Stop, space: path.Space = .srgb },
     };
 
     /// A point in fractions of a box: 0,0 its top left, 1,1 its bottom

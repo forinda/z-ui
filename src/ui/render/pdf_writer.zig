@@ -678,7 +678,7 @@ const Doc = struct {
                 };
                 if (g.stops.len == 0) return;
                 const a = g.stops[0].color.a;
-                var same = g.spread == .pad;
+                var same = g.spread == .pad and g.space == .srgb; // #1150: OKLab drawn as an image
                 for (g.stops) |s| same = same and s.color.a == a;
                 if (!same) return d.raster(cmds[i .. i + 1], pathBounds(p));
                 const pat = try d.pattern(p);

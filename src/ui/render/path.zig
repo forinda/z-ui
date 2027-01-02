@@ -174,7 +174,17 @@ pub const Spread = enum {
 /// (a lower offset after a higher one counts as the higher), mixed in
 /// sRGB, premultiplied, as SVG and CSS do. `transform` maps the gradient's space into the
 /// path's (SVG's `gradientTransform`).
-pub const Gradient = struct { stops: []const Stop, spread: Spread = .pad, transform: Transform = .identity };
+pub const Gradient = struct {
+    stops: []const Stop,
+    spread: Spread = .pad,
+    transform: Transform = .identity,
+    /// #1150: where stops are mixed: sRGB's values (SVG, CSS's default)
+    /// or OKLab (CSS's `in oklab`: no grey between hues).
+    space: Space = .srgb,
+};
+
+/// #1150: a gradient's interpolation space.
+pub const Space = enum { srgb, oklab };
 
 /// What a path is filled or stroked with. Points are in the gradient's
 /// space, which its `Gradient.transform` maps into the path's (before the
@@ -923,6 +933,7 @@ pub fn hash(p: Path) u64 {
             put(&h, [4]u8{ st.color.r, st.color.g, st.color.b, st.color.a });
         }
         put(&h, @backingInt(g.spread));
+        put(&h, @backingInt(g.space));
         put(&h, transformFloats(g.transform));
     }
     put(&h, @backingInt(p.rule));
@@ -1014,12 +1025,22 @@ fn stopsAt(g: Gradient, t_in: f32) Color {
             @max(off, std.math.clamp(if (std.math.isFinite(g.stops[i + 1].offset)) g.stops[i + 1].offset else 0, 0, 1)) == off;
         if (t <= off and !next_same) {
             if (i == 0 or off == prev_off) return s.color;
-            return mix(prev, s.color, (t - prev_off) / (off - prev_off));
+            const k = (t - prev_off) / (off - prev_off);
+            return if (g.space == .oklab) mixOk(prev, s.color, k) else mix(prev, s.color, k);
         }
         prev_off = off;
         prev = s.color;
     }
     return prev;
+}
+
+/// #1150: `a` to `b` by `f` in OKLab, premultiplied as `mix` is (a stop
+/// fading out keeps its hue).
+fn mixOk(a: Color, b: Color, f: f32) Color {
+    if (a.a == 0 and b.a == 0) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    const x = if (a.a == 0) Color{ .r = b.r, .g = b.g, .b = b.b, .a = 0 } else a;
+    const y = if (b.a == 0) Color{ .r = a.r, .g = a.g, .b = a.b, .a = 0 } else b;
+    return Color.mixOklab(x, y, f);
 }
 
 /// `a` to `b` by `f`, premultiplied (CSS Images 3): a stop's color
@@ -1463,4 +1484,19 @@ test "#1021: ellipseIn: the ellipse touching each side of its rect at its middle
     try std.testing.expect(segs[5] == .close);
     try std.testing.expectEqual(0, ellipseIn(&buf, .{ .x = 0, .y = 0, .w = 0, .h = 10 }).len);
     try std.testing.expectEqual(0, ellipseIn(&buf, .{ .x = std.math.nan(f32), .y = 0, .w = 5, .h = 10 }).len);
+}
+
+test "#1150: a gradient mixed in OKLab keeps its chroma through the middle; its space in the hash" {
+    const stops = [_]Stop{ .{ .offset = 0, .color = Color.hex(0x0000ff) }, .{ .offset = 1, .color = Color.hex(0xffff00) } };
+    var p: Paint = .{ .linear = .{ .from = .{ .x = 0, .y = 0 }, .to = .{ .x = 10, .y = 0 }, .gradient = .{ .stops = &stops } } };
+    const grey = paintAt(p, .identity, 5, 0).toOklch();
+    p.linear.gradient.space = .oklab;
+    const ok = paintAt(p, .identity, 5, 0).toOklch();
+    try testing.expect(ok.c > grey.c);
+    try testing.expectEqual(Color.hex(0x0000ff), paintAt(p, .identity, 0, 0));
+    const seg = [_]Segment{.{ .move = .{ .x = 0, .y = 0 } }};
+    var a: Path = .{ .segments = &seg, .paint = p };
+    const h1 = hash(a);
+    a.paint.linear.gradient.space = .srgb;
+    try testing.expect(hash(a) != h1);
 }
