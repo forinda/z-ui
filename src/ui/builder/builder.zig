@@ -41,6 +41,7 @@
 // `custom`). The window's minimum size isn't set from the screen's.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Ui_ = @import("../core/Ui.zig");
 const Frame = Ui_.Frame;
 const layout = @import("../core/layout.zig");
@@ -2241,6 +2242,13 @@ pub fn Ui(comptime App: type) type {
             const f = ui.f;
             if (a.kind == .dialog and a.node == .none) return; // built last
             const r = l.rect(a.node);
+            if (builtin.mode == .debug and (r.w < 1 or r.h < 1)) switch (a.kind) {
+                // #1141: a widget its parent left no room: drawn nowhere,
+                // taking no click, with nothing said of why.
+                .row, .column, .grid, .dialog, .separator, .custom => {},
+                .label => if (a.text.len > 0) f.devWarn(a.path, "builder: a label (\"{s}\") is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.text, r.w, r.h }),
+                else => f.devWarn(a.path, "builder: a {t} is laid out {d}x{d} px: its parent left it no room. Give it a size (`.set(.width, .grow)` or `.fixed(n)`), or its row room to share", .{ a.kind, r.w, r.h }),
+            };
             switch (a.kind) {
                 inline else => |k| {
                     const p = Of(k).propsOf(a);
@@ -5582,4 +5590,26 @@ test "#1124: a list's last row, partly in view, is drawn, described and hit only
     // Nor does it take the pointer there: the row's region is cut at the list's edge.
     const in = t.ui.input.regions.items;
     for (in) |r| if (r.rect.y < bottom and r.rect.y + r.rect.h > bottom and r.rect.y >= list.bounds.y) return error.RowRegionPastTheList;
+}
+
+test "#1141: a builder widget its parent leaves no room is warned of in Debug, once" {
+    if (builtin.mode != .debug) return;
+    const Cramped = struct {
+        pub const Msg = enum { none };
+        pub fn update(_: *@This(), _: Msg) void {}
+        fn screen(_: *const @This(), ui: *Ui(@This())) void {
+            // A row of no width: the label in it gets none.
+            _ = ui.root().mount(.{ui.row().set(.width, .fixed(0)).mount(.{ui.label("Hidden")})});
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Cramped = .{};
+    for (0..2) |_| {
+        var f = try t.frame(200, 100, 1);
+        try render(&f, &app, Cramped.screen);
+        try f.end();
+    }
+    try testing.expectEqual(1, t.ui.dev_warnings);
 }

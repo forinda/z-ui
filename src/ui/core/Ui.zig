@@ -482,6 +482,10 @@ contrast_warned: theme_.Warned = .{},
 styles: ?*const zui_styles.Styles = null,
 /// The names `Frame.style` didn't find, warned of once each.
 style_missing: Missing = .{},
+/// #1141: the development checks warned of (`Frame.devWarn`), once each;
+/// `dev_warnings` counts them (a test's way to see one).
+dev_warned: Missing = .{},
+dev_warnings: u32 = 0,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
@@ -1151,6 +1155,8 @@ pub const Frame = struct {
     /// The names `style` didn't find (`Ui.style_missing`); null in frames
     /// built by hand, which don't warn.
     style_missing: ?*Missing = null,
+    /// `Ui.dev_warned` and its count; null in frames built by hand.
+    dev: ?struct { warned: *Missing, count: *u32 } = null,
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
     system: *const System = &.{},
@@ -1641,6 +1647,11 @@ pub const Frame = struct {
         // what it's given until it's rendered, and a dangling slice drew
         // nothing, silently. Its segments stay borrowed (they can be large).
         if (cmd == .path) try f.ownSmall(&cmd.path);
+        if (builtin.mode == .debug and cmd == .path) {
+            // #1141: what it still borrows, on the caller's stack, is gone
+            // once the caller returns: the render reads garbage.
+            if (onStack(cmd.path.segments.ptr)) f.devWarn(0x5e9, "a path's segments are on the stack: they're read when the frame is rendered, after the function that drew them returns. Copy them into the frame: `f.arena.dupe(Segment, &segments)`", .{});
+        }
         try f.list.add(f.arena, cmd);
         switch (c) {
             .push_clip => |r| try f.clips.append(f.arena, if (f.clip()) |outer| cut(outer, r) else r),
@@ -1649,6 +1660,32 @@ pub const Frame = struct {
             },
             else => {},
         }
+    }
+
+    /// #1141: two nodes of one id in the frame: one widget built twice
+    /// with the same `@src()` and key (a loop without a key), whose state,
+    /// focus and screen reader path the two then share.
+    fn checkIds(f: *Frame) void {
+        if (f.dev == null) return;
+        var seen: std.AutoHashMapUnmanaged(Id, void) = .empty;
+        for (f.semantics.nodes.items) |n| {
+            if (n.id == .none) continue;
+            const got = seen.getOrPut(f.arena, n.id) catch return;
+            if (got.found_existing) f.devWarn(@backingInt(n.id), "two widgets share one id (\"{s}\", a {t}): built twice from one call with the same key, their state and focus are one. Give each a key of its own (`.key = i`, or `ui.row().set(.key, i)` in the builder)", .{ n.label, n.role });
+        }
+    }
+
+    /// #1141: a development check's message, once per `key` a run, in
+    /// Debug builds only (`core`, warn): what the type system can't see,
+    /// worded to say the fix. Nothing in other builds.
+    pub fn devWarn(f: *Frame, key: u64, comptime fmt: []const u8, args: anytype) void {
+        if (builtin.mode != .debug) return;
+        const d = f.dev orelse return;
+        var k: [8]u8 = undefined;
+        std.mem.writeInt(u64, &k, key, .little);
+        if (!d.warned.first(&k)) return;
+        d.count.* += 1;
+        log.warn(fmt, args);
     }
 
     /// Slices a path command borrows, at most this long, copied by `draw`.
@@ -2998,6 +3035,7 @@ pub const Frame = struct {
         std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
         std.debug.assert(f.themes.items.len == 0); // a pushTheme without pop
         if (f.out_of_memory) return error.OutOfMemory;
+        if (builtin.mode == .debug) f.checkIds();
         // A drag shows whether the target under it takes it, and ends
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
@@ -5836,6 +5874,16 @@ pub const Missing = struct {
     }
 };
 
+/// #1141: whether `p` is on this thread's stack, above the caller's
+/// frame: a caller's locals (a guess by address, Debug only: within
+/// `stack_guess` bytes above this function's frame).
+fn onStack(p: anytype) bool {
+    const stack_guess = 1 << 20;
+    const here = @frameAddress();
+    const at = @intFromPtr(p);
+    return at > here and at - here < stack_guess;
+}
+
 /// Whether `window` is focused: its `activated`, for backends that have
 /// one; otherwise always.
 /// Now, in ms: a headless window's clock (tests step it), else the
@@ -6228,6 +6276,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .styles = ui.styles,
         .styles_slot = &ui.styles,
         .style_missing = &ui.style_missing,
+        .dev = .{ .warned = &ui.dev_warned, .count = &ui.dev_warnings },
         .high_contrast = ui.high_contrast orelse (ui.system.contrast == .high),
         .accent = if (ui.follow_system) ui.system.accent else null,
         .contrast_warned = &ui.contrast_warned,
@@ -14408,4 +14457,41 @@ test "#1158: a path's gradient stops and dashes built on a stack gone before the
     try testing.expectEqual(Color.hex(0xff0000), p.paint.linear.gradient.stops[0].color);
     try testing.expectEqualSlices(f32, &.{ 4, 2 }, p.stroke.?.dashes);
     try f.end();
+}
+
+test "#1141: Debug checks: a path's segments on the stack, and one widget's id built twice, each warned of once" {
+    if (builtin.mode != .debug) return;
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Drawn = struct {
+        fn onStack(f: *Frame) !void {
+            const square = [_]vpath.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 4, .y = 4 } }, .close };
+            try f.draw(.{ .path = .{ .segments = &square, .paint = .{ .solid = .hex(0) } } });
+        }
+        fn copied(f: *Frame) !void {
+            const square = [_]vpath.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 4, .y = 4 } }, .close };
+            try f.draw(.{ .path = .{ .segments = try f.arena.dupe(vpath.Segment, &square), .paint = .{ .solid = .hex(0) } } });
+        }
+        fn twice(f: *Frame) !void {
+            for (0..2) |i| _ = try widgets.button(f, @src(), .{ .x = 0, .y = @floatFromInt(i * 30), .w = 80, .h = 24 }, "Same", .{});
+        }
+    };
+    var f = try t.frame(100, 100, 1);
+    try Drawn.copied(&f);
+    try f.end();
+    try testing.expectEqual(0, t.ui.dev_warnings);
+    for (0..2) |_| {
+        f = try t.frame(100, 100, 1);
+        try Drawn.onStack(&f);
+        f.list.commands.items.len -= 1; // not rendered: its segments are gone
+        try f.end();
+    }
+    try testing.expectEqual(1, t.ui.dev_warnings); // once
+    f = try t.frame(100, 100, 1);
+    try Drawn.twice(&f);
+    try f.end();
+    try testing.expectEqual(2, t.ui.dev_warnings);
 }
