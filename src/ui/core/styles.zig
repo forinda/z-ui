@@ -15,8 +15,11 @@
 //!
 //! The file holds `Theme`'s and `Style`'s fields as their ZON, colors as
 //! strings: `"#rgb"`, `"#rrggbb"` or `"#rrggbbaa"` (`FileOf`). Both parts
-//! are optional; a theme, when there, is whole (every color, every kind
-//! of code token: what `Theme.dark` spells), a style only what it sets.
+//! are optional; a style holds only what it sets, and so does a theme
+//! (#1158): it's laid over a preset, `.base = .light` (the default) or
+//! `.dark`, whose values fill in whatever it leaves out, nested fields
+//! too (`.colors = .{ .accent = "#e01b24" }` alone is the preset with
+//! that accent).
 //!
 //! Files are untrusted: `Styles.load` bounds their size, nesting, number
 //! of styles, stops and shadows, and refuses numbers that aren't finite or
@@ -143,7 +146,15 @@ pub const Styles = struct {
         var top = try ser.beginStruct(.{});
         if (s.theme) |t| {
             try top.fieldPrefix("theme");
-            try put(&ser, t);
+            // #1158: over the preset of its scheme, what equals it left out.
+            const base: Theme = if (t.scheme == .dark) .dark else .light;
+            var th = try ser.beginStruct(.{});
+            if (t.scheme == .dark) {
+                try th.fieldPrefix("base");
+                try ser.ident("dark");
+            }
+            try putFields(&ser, &th, t, base);
+            try th.end();
         }
         if (s.names.len > 0) {
             try top.fieldPrefix("styles");
@@ -281,6 +292,34 @@ fn Mirror(comptime T: type, comptime C: type) type {
     };
 }
 
+/// #1158: `T` as a theme in a file may write it: every field optional,
+/// a struct's fields too (an `EnumArray`'s by key), so what it leaves out
+/// is the preset's; leaves (colors, numbers, slices, unions) as `In`.
+fn Partial(comptime T: type) type {
+    @setEvalBranchQuota(1_000_000);
+    if (T == Color) return Zoir.Node.Index;
+    const info = @typeInfo(T);
+    if (info != .@"struct") return In(T);
+    const names = if (isEnumArray(T)) std.meta.fieldNames(T.Key) else info.@"struct".field_names;
+    var types: [names.len]type = undefined;
+    var attrs: [names.len]std.lang.Type.Struct.FieldAttributes = undefined;
+    for (names, &types, &attrs) |n, *t, *a| {
+        const F = if (isEnumArray(T)) T.Value else @FieldType(T, n);
+        // Already optional: null keeps the preset's (ZON has no `??T`).
+        const P = if (@typeInfo(F) == .optional) Partial(F) else ?Partial(F);
+        t.* = P;
+        a.* = .{ .default_value_ptr = @ptrCast(&@as(P, null)) };
+    }
+    return @Struct(.auto, null, names, &types, &attrs);
+}
+
+/// A file's theme: `Partial(Theme)` and the preset it's laid over.
+const ThemeIn = blk: {
+    const P = @typeInfo(Partial(Theme)).@"struct";
+    const Base = enum { light, dark };
+    break :blk @Struct(.auto, null, P.field_names ++ .{"base"}, P.field_types ++ .{?Base}, P.field_attrs ++ .{std.lang.Type.Struct.FieldAttributes{ .default_value_ptr = @ptrCast(&@as(?Base, null)) }});
+};
+
 /// What the file read before its colors are: each a node, so a wrong
 /// one is said where it is.
 fn In(comptime T: type) type {
@@ -402,6 +441,38 @@ fn same(comptime T: type, a: T, b: T) bool {
 
 /// Writes `v` as ZON: colors as strings, enum arrays by key, struct
 /// fields at their defaults left out.
+/// `v`'s fields that differ from `base`'s into `s`: structs (not
+/// `EnumArray`s) by their own fields again, so a theme's file holds only
+/// what it changes of its preset.
+// ponytail: an optional the preset sets can't be written back as null
+// (null is "the preset's" when read); a `none` value if a theme needs it.
+fn putFields(ser: *Serializer, s: *Serializer.Struct, v: anytype, base: @TypeOf(v)) Serializer.Error!void {
+    const T = @TypeOf(v);
+    inline for (@typeInfo(T).@"struct".field_names) |n| {
+        const F = @FieldType(T, n);
+        const x = @field(v, n);
+        const b = @field(base, n);
+        if (!same(F, x, b)) {
+            try s.fieldPrefix(n);
+            if (comptime @typeInfo(F) == .@"struct" and !isEnumArray(F) and F != Color) {
+                var inner = try ser.beginStruct(.{});
+                try putFields(ser, &inner, x, b);
+                try inner.end();
+            } else if (comptime isEnumArray(F)) {
+                var inner = try ser.beginStruct(.{});
+                inline for (comptime std.meta.fieldNames(F.Key)) |k| {
+                    const key = @field(F.Key, k);
+                    if (!same(F.Value, x.get(key), b.get(key))) {
+                        try inner.fieldPrefix(k);
+                        try put(ser, x.get(key));
+                    }
+                }
+                try inner.end();
+            } else try put(ser, x);
+        }
+    }
+}
+
 fn put(ser: *Serializer, v: anytype) Serializer.Error!void {
     const T = @TypeOf(v);
     if (T == Color) {
@@ -467,7 +538,14 @@ const Cx = struct {
     fn read(cx: *Cx, s: *Styles) LoadError!void {
         const top = try cx.parse(Top, .root);
         if (top.theme) |n| {
-            const t = try cx.real(Theme, try cx.parse(In(Theme), n));
+            const tin = try cx.parse(ThemeIn, n);
+            var part: Partial(Theme) = undefined;
+            inline for (@typeInfo(Partial(Theme)).@"struct".field_names) |name| @field(part, name) = @field(tin, name);
+            const base: Theme = switch (tin.base orelse .light) {
+                .light => .light,
+                .dark => .dark,
+            };
+            const t = try cx.overlay(Theme, base, part);
             var at: Path = .{};
             try cx.check(Theme, t, n, &at);
             s.theme = t;
@@ -493,6 +571,34 @@ const Cx = struct {
         }
         s.names = names;
         s.styles = styles;
+    }
+
+    /// `base` with what `v` gives laid over it, field by field, nested
+    /// structs too; a leaf it gives read as `real` does.
+    fn overlay(cx: *Cx, comptime T: type, base: T, v: Partial(T)) LoadError!T {
+        if (T == Color) return cx.real(Color, v);
+        switch (@typeInfo(T)) {
+            .@"struct" => |st| {
+                var out = base;
+                if (comptime isEnumArray(T)) {
+                    inline for (comptime std.meta.fieldNames(T.Key)) |n| if (@field(v, n)) |x| {
+                        const k = @field(T.Key, n);
+                        out.set(k, try cx.overlay(T.Value, base.get(k), x));
+                    };
+                    return out;
+                }
+                inline for (st.field_names) |n| {
+                    const F = @FieldType(T, n);
+                    if (comptime @typeInfo(F) == .optional) {
+                        if (@field(v, n) != null) @field(out, n) = try cx.real(F, @field(v, n));
+                    } else if (@field(v, n)) |x| {
+                        @field(out, n) = try cx.overlay(F, @field(base, n), x);
+                    }
+                }
+                return out;
+            },
+            else => return cx.real(T, v),
+        }
     }
 
     /// `node` read as a `T`.
@@ -922,4 +1028,34 @@ test "#957: bounds at their edges: a 64-byte name taken, 65 refused; a scale or 
     try refused(".{ .styles = .{ ." ++ long ++ "a = .{} } }", error.InvalidStyle, null);
     try refused(".{ .styles = .{ .s = .{ .transform = .{ .scale = .{ -17, 1 } } } } }", error.InvalidStyle, "scale");
     try refused(".{ .styles = .{ .s = .{ .states = .{ .hover = .{ .opacity = -0.5 } } } } }", error.InvalidStyle, "opacity");
+}
+
+test "#1158: a theme names what it changes of a preset: the rest is the preset's, light by default, nested fields too" {
+    var s = try Styles.load(testing.allocator, ".{ .theme = .{ .colors = .{ .accent = \"#e01b24\" } } }", null);
+    defer s.deinit();
+    var want = Theme.light;
+    want.colors.accent = .hex(0xe01b24);
+    try testing.expect(same(Theme, want, s.theme.?));
+    // Its spacing and code colors the preset's, not zero or missing.
+    try testing.expectEqual(Theme.light.spacing, s.theme.?.spacing);
+
+    var d = try Styles.load(testing.allocator, ".{ .theme = .{ .base = .dark, .spacing = .{ .md = 12 }, .syntax = .{ .keyword = .{ .bold = true } } } }", null);
+    defer d.deinit();
+    var dw = Theme.dark;
+    dw.spacing.md = 12;
+    dw.syntax.getPtr(.keyword).bold = true;
+    try testing.expect(same(Theme, dw, d.theme.?));
+
+    // Written back: the base named, only what differs from it.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try d.write(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), ".base=.dark") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), ".background") == null);
+    var again = try Styles.load(testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expect(same(Theme, dw, again.theme.?));
+
+    // A base that isn't one is refused.
+    try testing.expectError(error.ParseZon, Styles.load(testing.allocator, ".{ .theme = .{ .base = .sepia } }", null));
 }

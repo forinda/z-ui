@@ -338,9 +338,15 @@ pub fn addSource(a: *Assets, name: []const u8, src: []const u8) error{OutOfMemor
 }
 
 /// A path starting with two separators, either kind: a network share or
-/// a device namespace.
+/// a device namespace; or with the NT namespace's `\??\`.
 fn isShare(path: []const u8) bool {
-    return path.len >= 2 and (path[0] == '/' or path[0] == '\\') and (path[1] == '/' or path[1] == '\\');
+    const sep = struct {
+        fn is(c: u8) bool {
+            return c == '/' or c == '\\';
+        }
+    }.is;
+    if (path.len >= 2 and sep(path[0]) and sep(path[1])) return true;
+    return path.len >= 4 and sep(path[0]) and path[1] == '?' and path[2] == '?' and sep(path[3]);
 }
 
 /// #1130: adds the media at `url` (copied) as asset `name`, replacing one
@@ -1568,7 +1574,7 @@ test "#1130: a URL asset is fetched off the frame thread and decoded: loading, t
 test "#1130: a source naming a network share or device is refused before it's opened; a Ui torn down with a URL's request unanswered" {
     var a: Assets = .init(testing.allocator);
     defer a.deinit();
-    for ([_][]const u8{ "\\\\server\\share\\a.png", "//server/share/a.png", "\\\\?\\C:\\a.png", "/\\x" }) |p| {
+    for ([_][]const u8{ "\\\\server\\share\\a.png", "//server/share/a.png", "\\\\?\\C:\\a.png", "/\\x", "\\??\\UNC\\server\\share\\a.png", "\\??\\C:\\a.png" }) |p| {
         try a.addSource("x", p);
         try testing.expectEqual(error.Unreadable, a.get("x", 1, 0).failed.err);
     }

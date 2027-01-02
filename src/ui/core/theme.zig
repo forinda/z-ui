@@ -902,9 +902,11 @@ pub const Theme = struct {
     }
 
     /// This theme with `s`'s overrides laid over it (`Style`).
-    /// Colors `s` names replace the theme's; its radius, padding and
-    /// text size set the medium token of their scale and the other
-    /// steps keep their ratio to it. Negative sizes are 0.
+    /// Colors `s` names replace the theme's; its radius and text size
+    /// set the medium token of their scale and the other steps keep
+    /// their ratio to it. Negative sizes are 0. Its `padding` isn't a
+    /// token (#1158): the widget given the style reads it, so what a
+    /// card holds keeps the theme's spacing.
     pub fn styled(t: Theme, s: Style) Theme {
         var out = t;
         inline for (@typeInfo(ColorOverrides).@"struct".field_names) |name|
@@ -912,7 +914,6 @@ pub const Theme = struct {
                 @field(out.colors, name) = c;
             };
         if (s.radius) |r| scaleTo(&out.radii, "md", r, &.{ "sm", "md", "lg" });
-        if (s.padding) |p| scaleTo(&out.spacing, "md", p, &.{ "xs", "sm", "md", "lg", "xl", "xxl" });
         if (s.text_size) |z| scaleTo(&out.text_sizes, "body", z, &.{ "caption", "body", "code", "heading", "title" });
         if (s.control_height) |h| out.control_height = @max(0, h);
         if (s.line_height) |l| out.line_height = l;
@@ -954,10 +955,13 @@ pub const Style = struct {
     /// (`radii.md`, buttons, fields, panels) becomes this, its small and
     /// large ones scaled with it (`full` stays).
     radius: ?f32 = null,
-    /// Padding in logical pixels: the theme's medium spacing
-    /// (`spacing.md`, inside fields and panels, around rows) becomes
-    /// this, the other steps scaled with it.
+    /// The widget's own padding in logical pixels (a panel's inside its
+    /// edge; `paddingOr`), in place of the theme's `spacing.md`. Only
+    /// the widget given the style reads it: the spacing of what it holds
+    /// stays the theme's (#1158: a card of `padding = 0` once zeroed
+    /// every gap inside it).
     padding: ?f32 = null,
+
     /// Text size in logical pixels: the theme's body size
     /// (`text_sizes.body`) becomes this, the caption, code and title sizes
     /// scaled with it.
@@ -1145,12 +1149,17 @@ pub const Style = struct {
     /// saturated (0 gray, 1 as it is) and brightened (1 as it is).
     pub const Backdrop = struct { blur: f32 = 0, saturate: f32 = 1, brightness: f32 = 1 };
 
+    /// `padding` (at least 0), else `fallback`.
+    pub fn paddingOr(s: Style, fallback: f32) f32 {
+        return if (s.padding) |p| (if (std.math.isFinite(p)) @max(0, p) else fallback) else fallback;
+    }
+
     /// Whether `s` sets any of the theme's tokens (`Theme.styled`): what
     /// `Frame.pushStyle` lays over the theme.
     pub fn hasTokens(s: Style) bool {
         inline for (@typeInfo(ColorOverrides).@"struct".field_names) |name|
             if (@field(s.colors, name) != null) return true;
-        return s.radius != null or s.padding != null or s.text_size != null or s.control_height != null or s.line_height != null;
+        return s.radius != null or s.text_size != null or s.control_height != null or s.line_height != null;
     }
 
     /// Whether `s` overrides nothing: no token and no look. By hand, as
@@ -1826,17 +1835,21 @@ test "a style overrides only the colors it names" {
     try testing.expectEqual(Theme.light, Theme.light.styled(.{}));
 }
 
-test "a style's radius, padding and text size set the medium token and scale the rest with it" {
+test "a style's radius and text size set the medium token and scale the rest with it" {
     const t = Theme.dark.styled(.{ .radius = 8, .padding = 4, .text_size = 21 });
     try testing.expectEqual(Theme.Radii{ .sm = 4, .md = 8, .lg = 16, .full = 9999 }, t.radii);
-    try testing.expectEqual(Theme.Spacing{ .xs = 1, .sm = 2, .md = 4, .lg = 6, .xl = 8, .xxl = 12 }, t.spacing);
+    // #1158: padding is the widget's own, not a token: spacing stays.
+    try testing.expectEqual(Theme.dark.spacing, t.spacing);
+    try testing.expectEqual(4, (Style{ .padding = 4 }).paddingOr(8));
+    try testing.expectEqual(0, (Style{ .padding = -5 }).paddingOr(8));
+    try testing.expectEqual(8, (Style{ .padding = std.math.nan(f32) }).paddingOr(8));
+    try testing.expectEqual(8, (Style{}).paddingOr(8));
     try testing.expectEqual(Theme.TextSizes{ .caption = 18, .body = 21, .code = 21, .heading = 22.5, .title = 30 }, t.text_sizes);
     // A theme whose medium token is 0 takes the value for every step;
     // a negative one is 0.
     var flat = Theme.dark;
     flat.radii = .{ .sm = 0, .md = 0, .lg = 0 };
     try testing.expectEqual(Theme.Radii{ .sm = 3, .md = 3, .lg = 3, .full = 9999 }, flat.styled(.{ .radius = 3 }).radii);
-    try testing.expectEqual(0, Theme.dark.styled(.{ .padding = -5 }).spacing.xl);
 }
 
 test "ColorOverrides names every color role, in Colors' order" {

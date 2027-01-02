@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const DrawList = @import("../render/DrawList.zig");
 const subtree = @import("../render/transform.zig");
 const Transform2D = @import("../render/path.zig").Transform;
+const vpath = @import("../render/path.zig");
 const platform_frame = @import("../platform/frame.zig");
 /// zui's title bar and resize borders (`title_bar`): a widget the
 /// frame loop draws itself.
@@ -1634,7 +1635,13 @@ pub const Frame = struct {
 
     /// Appends a draw command to the frame's list (the current layer's).
     pub fn draw(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
-        try f.list.add(f.arena, c);
+        var cmd = c;
+        // #1158: a path's gradient stops and dashes, small and often built
+        // on the caller's stack, copied into the frame: the list borrows
+        // what it's given until it's rendered, and a dangling slice drew
+        // nothing, silently. Its segments stay borrowed (they can be large).
+        if (cmd == .path) try f.ownSmall(&cmd.path);
+        try f.list.add(f.arena, cmd);
         switch (c) {
             .push_clip => |r| try f.clips.append(f.arena, if (f.clip()) |outer| cut(outer, r) else r),
             .pop_clip => if (f.clip() != null) {
@@ -1642,6 +1649,21 @@ pub const Frame = struct {
             },
             else => {},
         }
+    }
+
+    /// Slices a path command borrows, at most this long, copied by `draw`.
+    pub const max_copied = 64;
+
+    fn ownSmall(f: *Frame, p: *vpath.Path) error{OutOfMemory}!void {
+        switch (p.paint) {
+            .solid => {},
+            inline .linear, .radial => |*g| if (g.gradient.stops.len <= max_copied) {
+                g.gradient.stops = try f.arena.dupe(vpath.Stop, g.gradient.stops);
+            },
+        }
+        if (p.stroke) |*st| if (st.dashes.len <= max_copied) {
+            st.dashes = try f.arena.dupe(f32, st.dashes);
+        };
     }
 
     /// From here until `popInputClip`, widgets take the pointer only
@@ -14357,4 +14379,33 @@ test "review of #331: values screen readers set for two widgets before a frame e
     var many: ValueRequests = .{};
     for (0..ValueRequests.max + 3) |i| many.put(.{ .id = @fromBackingInt(@intCast(100 + i)), .value = 1 });
     try testing.expectEqual(@as(u8, ValueRequests.max), many.len);
+}
+
+test "#1158: a path's gradient stops and dashes built on a stack gone before the render still draw: the frame keeps copies" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Card = struct {
+        // Stops and dashes on this function's stack, gone once it returns.
+        fn draw(f: *Frame) !void {
+            const stops = [_]vpath.Stop{ .{ .offset = 0, .color = .hex(0xff0000) }, .{ .offset = 1, .color = .hex(0x0000ff) } };
+            const dashes = [_]f32{ 4, 2 };
+            const square = [_]vpath.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 10, .y = 0 } }, .{ .line = .{ .x = 10, .y = 10 } }, .close };
+            try f.draw(.{ .path = .{
+                .segments = try f.arena.dupe(vpath.Segment, &square),
+                .paint = .{ .linear = .{ .from = .{ .x = 0, .y = 0 }, .to = .{ .x = 10, .y = 0 }, .gradient = .{ .stops = &stops } } },
+                .stroke = .{ .width = 1, .dashes = &dashes },
+            } });
+        }
+    };
+    var f = try t.frame(20, 20, 1);
+    try Card.draw(&f);
+    // Something else on the stack where the stops were.
+    var junk: [64]u8 = @splat(0xAA);
+    std.mem.doNotOptimizeAway(&junk);
+    const p = f.list.commands.items[f.list.commands.items.len - 1].path;
+    try testing.expectEqual(Color.hex(0xff0000), p.paint.linear.gradient.stops[0].color);
+    try testing.expectEqualSlices(f32, &.{ 4, 2 }, p.stroke.?.dashes);
+    try f.end();
 }

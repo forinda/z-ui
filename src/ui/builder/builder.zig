@@ -243,10 +243,19 @@ pub const Container = struct {
     cut: bool = false,
 };
 
-/// Rows' and columns' own.
+/// Rows' own.
 pub const Flex = struct {
     main_align: layout.Align = .start,
     cross_align: layout.Align = .start,
+};
+
+/// Columns' own (and what lays its children in one: scroll views,
+/// panels, context menus): children stretch across by default (#1158),
+/// so a child of a fixed-width column fills it unless it says otherwise,
+/// as CSS's flex columns' `align-items: stretch`.
+pub const ColumnFlex = struct {
+    main_align: layout.Align = .start,
+    cross_align: layout.Align = .stretch,
 };
 
 /// A row's: children on as many lines as they need.
@@ -406,7 +415,7 @@ const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "ti
 pub fn Props(comptime k: Kind) type {
     return switch (k) {
         .row => Merge(&.{ Common, Container, Flex, Wrap }),
-        .column => Merge(&.{ Common, Container, Flex }),
+        .column => Merge(&.{ Common, Container, ColumnFlex }),
         .grid => Merge(&.{ Common, Container, Grid }),
         .label => Merge(&.{ Common, w.LabelOptions }),
         .button, .icon_button => Merge(&.{ Common, w.ButtonOptions, Badged }),
@@ -445,8 +454,8 @@ pub fn Props(comptime k: Kind) type {
         .time_field => Merge(&.{ Common, w.TimeOptions }),
         .color_button, .color_picker => Merge(&.{ Common, w.ColorPickerOptions }),
         .text_area => Merge(&.{ Common, w.TextAreaOptions }),
-        .scroll => Merge(&.{ Common, Container, Flex }),
-        .panel => Merge(&.{ Common, Container, Flex, w.PanelOptions }),
+        .scroll => Merge(&.{ Common, Container, ColumnFlex }),
+        .panel => Merge(&.{ Common, Container, ColumnFlex, w.PanelOptions }),
         .split => Merge(&.{ Common, w.SplitOptions, SplitProps }),
         .expander => Merge(&.{ Common, ExpanderProps }),
         .view_stack => Merge(&.{ Common, ViewStackProps }),
@@ -460,7 +469,7 @@ pub fn Props(comptime k: Kind) type {
         .tab_bar => Merge(&.{ Common, w.TabsOptions, TabBarFlags }),
         .toolbar => Merge(&.{ Common, w.ToolbarOptions }),
         .menu_bar => Merge(&.{ Common, w.MenuOptions }),
-        .context_menu => Merge(&.{ Common, Container, Flex, w.MenuOptions }),
+        .context_menu => Merge(&.{ Common, Container, ColumnFlex, w.MenuOptions }),
         .menu_button, .split_button => Merge(&.{ Common, w.MenuButtonOptions }),
         .palette => Merge(&.{ Common, PaletteProps }),
         .toasts, .about_dialog => Common,
@@ -1905,7 +1914,7 @@ pub fn Ui(comptime App: type) type {
                             // them (in its style's tokens, pushed above).
                             // ponytail: beginPanel's insets repeated; a
                             // `widgets.panelInsets` once pane.zig has one.
-                            const pad = @round(f.theme.spacing.md * s);
+                            const pad = @round(p.style.paddingOr(f.theme.spacing.md) * s);
                             const title = if (a.text.len > 0) @round(f.theme.text_sizes.body * s * 1.5) + @round(f.theme.spacing.sm * s) else 0;
                             st.content = try ui.measuredIn(a, 2 * pad + title, pad, p.style);
                         },

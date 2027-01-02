@@ -9,9 +9,12 @@
 //! shown and made again when that media changes (`Media.id`: a reload,
 //! another source).
 //!
-//! The view borrows the asset's media: draw the player every frame it's
-//! kept (an asset drawn is never evicted), or `deinit` it.
-// ponytail: a whole file is downloaded and decoded before it plays;
+//! A video's view plays a copy of its own (`Video.open` of the asset's
+//! bytes): its decode task runs between frames, when Assets may let a
+//! reloaded or evicted asset's media go. A sound's samples are copied
+//! into the `Audio` as it loads them.
+// ponytail: a whole file is downloaded and decoded before it plays, and a
+// video's bytes held twice (the asset's and the player's);
 // large files and live streams play as they arrive with #1102's HTTP
 // source (E59).
 
@@ -20,6 +23,7 @@ const Ui = @import("../core/Ui.zig");
 const Assets = @import("../core/Assets.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const audio = @import("../audio/audio.zig");
+const video = @import("../media/video.zig");
 const video_player = @import("video_player.zig");
 const audio_player = @import("audio_player.zig");
 const progress = @import("progress.zig");
@@ -33,6 +37,8 @@ pub const MediaPlayer = struct {
     /// can't play.
     output: ?*audio.Audio,
     view: View = .none,
+    /// The video the view plays: its own copy, freed after the view.
+    video: ?*video.Video = null,
     /// The media the view was made for (`Media.id`).
     media_id: u64 = 0,
 
@@ -58,7 +64,21 @@ pub const MediaPlayer = struct {
             .sound => |*s| s.deinit(),
         }
         p.view = .none;
+        if (p.video) |v| {
+            v.deinit();
+            p.gpa.destroy(v);
+        }
+        p.video = null;
         p.media_id = 0;
+    }
+
+    /// Its own copy of `v`, for the view to play.
+    fn own(p: *MediaPlayer, v: *const video.Video) !*video.Video {
+        const copy = try p.gpa.create(video.Video);
+        errdefer p.gpa.destroy(copy);
+        copy.* = try video.Video.open(p.gpa, v.bytes, .{});
+        p.video = copy;
+        return copy;
     }
 };
 
@@ -102,7 +122,11 @@ pub fn mediaPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
                 p.release();
                 switch (m.value) {
                     .video => |*v| {
-                        p.view = .{ .video = try video_player.VideoView.init(p.gpa, v, .{}) };
+                        const mine = p.own(v) catch |err| {
+                            try empty(f, id, rect, opts, try std.fmt.allocPrint(f.arena, "Can't play: {t}", .{err}));
+                            return .{ .shown = .nothing };
+                        };
+                        p.view = .{ .video = try video_player.VideoView.init(p.gpa, mine, .{}) };
                         if (p.output) |out| _ = p.view.video.withSound(p.gpa, out) catch false;
                     },
                     .sound => |pcm| if (p.output) |out| {
