@@ -25,11 +25,11 @@ const keys = @import("../platform/key.zig");
 const semantics = @import("../core/semantics.zig");
 const Log = @import("log.zig");
 
-/// What a client can ask `events` for, by `kinds`.
 /// `stats.Reasons`' names by bit, `FrameTime.Phase`'s by number (#1142).
 const reason_names = [_][]const u8{ "first", "input", "window", "state", "source", "redraw", "net", "portal" };
 const phase_names = [_][]const u8{ "build", "layout", "render", "present" };
 
+/// What a client can ask `events` for, by `kinds`.
 pub const Kind = enum { pointer, scroll, key, text, touch, pen, gesture, resize, close, drag, paste, frame, focus, window, action, message, portal, app };
 
 /// Longest name an app's event has (#1028, `appEvent`).

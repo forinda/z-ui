@@ -126,13 +126,20 @@ fn runOr(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map
         seen = try waitChange(gpa, io, cwd, seen);
     }
     var pid = try start(io, rest, &app_env, out);
+    // Whatever ends `zui dev` (an error too), the app it started goes.
+    var running: ?linux.pid_t = pid;
+    defer if (running) |p| {
+        _ = linux.kill(p, linux.SIG.KILL);
+        _ = waitExit(io, p, quit_ms);
+    };
     var real: cli.Real = .{ .io = io, .gpa = gpa };
     while (true) {
         io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
         if (exited(pid)) |code| {
+            running = null;
             try out.print("zui dev: the app ended ({d})\n", .{code});
             try out.flush();
-            return 0;
+            return @intCast(@min(code, 255));
         }
         const now = fingerprint(gpa, io, cwd) catch continue;
         if (now.all == seen.all) continue;
@@ -144,16 +151,18 @@ fn runOr(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map
         var text: std.Io.Writer.Allocating = .init(gpa);
         defer text.deinit();
         if (!try buildInto(gpa, io, step, err, &text.writer)) {
-            tell(gpa, &real, runtime, pid, "dev_error", text.written());
+            if (!tell(gpa, &real, runtime, pid, "dev_error", text.written())) try err.writeAll(not_debug);
             continue;
         }
-        tell(gpa, &real, runtime, pid, "dev_quit", null);
+        if (!tell(gpa, &real, runtime, pid, "dev_quit", null)) try err.writeAll(not_debug);
         if (!waitExit(io, pid, quit_ms)) {
             _ = linux.kill(pid, linux.SIG.KILL);
             _ = waitExit(io, pid, quit_ms);
         }
+        running = null;
         try out.writeAll("zui dev: restarting\n");
         pid = try start(io, rest, &app_env, out);
+        running = pid;
     }
 }
 
@@ -175,17 +184,35 @@ fn buildInto(gpa: std.mem.Allocator, io: std.Io, step: []const u8, err: *std.Io.
     if (!ok) {
         try err.writeAll(r.stderr);
         try err.flush();
-        const tail = r.stderr[r.stderr.len -| 4096..];
-        try text.writeAll(tail);
+        // Cut on a character, whatever isn't UTF-8 replaced: the app
+        // takes only text.
+        var cut = r.stderr.len -| 4096;
+        while (cut < r.stderr.len and r.stderr[cut] & 0xc0 == 0x80) cut += 1;
+        var rest = r.stderr[cut..];
+        while (rest.len > 0) {
+            const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
+            if (n == 0 or n > rest.len or !std.unicode.utf8ValidateSlice(rest[0..n])) {
+                try text.writeAll("\u{FFFD}");
+                rest = rest[1..];
+            } else {
+                try text.writeAll(rest[0..n]);
+                rest = rest[n..];
+            }
+        }
     }
     return ok;
 }
 
 fn start(io: std.Io, argv: []const []const u8, env: *const std.process.Environ.Map, out: *std.Io.Writer) !linux.pid_t {
     const child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env });
-    try out.print("zui dev: started {s} ({d})\n", .{ argv[0], child.id.? });
+    const pid = child.id.?;
+    errdefer {
+        _ = linux.kill(pid, linux.SIG.KILL);
+        _ = waitExit(io, pid, quit_ms);
+    }
+    try out.print("zui dev: started {s} ({d})\n", .{ argv[0], pid });
     try out.flush();
-    return child.id.?;
+    return pid;
 }
 
 /// The app's exit code once it ended (reaped), else null.
@@ -218,20 +245,26 @@ fn waitChange(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, seen: Print) 
 
 /// Sends `method` to the app `pid` (found among the debug sockets); a
 /// failure only logged: the loop goes on.
-fn tell(gpa: std.mem.Allocator, real: *cli.Real, runtime: []const u8, pid: linux.pid_t, method: []const u8, text: ?[]const u8) void {
+/// `method` told to the app `pid`'s debug server; whether it took it
+/// (a release build's server is read-only, or not there at all).
+fn tell(gpa: std.mem.Allocator, real: *cli.Real, runtime: []const u8, pid: linux.pid_t, method: []const u8, text: ?[]const u8) bool {
     var found: [discover.max_found]discover.Found = undefined;
     const got = discover.listing(runtime, &found);
     const app = for (found[0..got.len]) |*f| {
         if (f.pid == pid) break f;
-    } else return;
+    } else return false;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var params: std.Io.Writer.Allocating = .init(arena);
     var js: std.json.Stringify = .{ .writer = &params.writer };
-    js.write(.{ .text = text orelse "" }) catch return;
-    _ = real.call(arena, app.path(), method, params.written(), 2000) catch {};
+    js.write(.{ .text = text orelse "" }) catch return false;
+    const reply = real.call(arena, app.path(), method, params.written(), 2000) catch return false;
+    return reply == .result;
 }
+
+/// How `zui dev` tells the app isn't one it can reach.
+const not_debug = "zui dev: the app didn't take it: run a Debug build (its debug server writable)\n";
 
 const testing = std.testing;
 

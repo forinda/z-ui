@@ -441,8 +441,6 @@ pub const Mode = enum {
     never,
 };
 
-/// Whether `ZUI_DEBUG` in `env` starts a server: set, not empty and not
-/// "0", and `mode` lets it (`debug_build`: a Debug build).
 /// #1148: whether a server `wanted` starts read-only: in a build that
 /// isn't Debug, unless the app allows it (`Mode.allow`) and the
 /// variable says `ZUI_DEBUG=write`.
@@ -479,6 +477,8 @@ test "#1148: a release build's server starts read-only unless ZUI_DEBUG=write" {
     try std.testing.expect(!startsReadOnly(.allow, false, &env));
 }
 
+/// Whether `ZUI_DEBUG` in `env` starts a server: set, not empty and not
+/// "0", and `mode` lets it (`debug_build`: a Debug build).
 pub fn wanted(mode: Mode, debug_build: bool, env: *const std.process.Environ.Map) bool {
     const v = env.get("ZUI_DEBUG") orelse return false;
     if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
@@ -1572,9 +1572,11 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         const x = number(params, "x") orelse return s.invalid(client, id);
         const y = number(params, "y") orelse return s.invalid(client, id);
         const button: Event.MouseButton = if (string(params, "button")) |b| std.meta.stringToEnum(Event.MouseButton, b) orelse return s.invalid(client, id) else .left;
+        // Held with its modifiers (a Shift-click, replayed).
+        const mods = modsOf(params) orelse return s.invalid(client, id);
         window.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
-        window.inject(.{ .pointer_button = .{ .button = button, .pressed = true, .x = x, .y = y } });
-        window.inject(.{ .pointer_button = .{ .button = button, .pressed = false, .x = x, .y = y } });
+        window.inject(.{ .pointer_button = .{ .button = button, .pressed = true, .x = x, .y = y, .mods = mods } });
+        window.inject(.{ .pointer_button = .{ .button = button, .pressed = false, .x = x, .y = y, .mods = mods } });
     } else if (std.mem.eql(u8, m, "type")) {
         const text = string(params, "text") orelse return s.invalid(client, id);
         if (text.len > max_text or !std.unicode.utf8ValidateSlice(text)) return s.invalid(client, id);
@@ -1769,6 +1771,9 @@ fn profileRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.All
         return false;
     }
     if (!std.mem.eql(u8, what, "stop")) return s.invalid(client, id);
+    // Stopping ends a recording someone started: a write too.
+    if (!try s.mayWrite(client, id)) return false;
+    s.wrote(client);
     p.stop();
     var trace: std.Io.Writer.Allocating = .init(arena);
     p.write(&trace.writer) catch return error.OutOfMemory;
@@ -1796,12 +1801,15 @@ fn inspectRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.
     }
     if (x != .v) {
         try s.replyResult(client, id, .{ .on = ins.on });
-        return false;
+        // Pick mode just on: a frame records the nodes to pick from.
+        return on == .v and on.v;
     }
     const px = x.v;
     const py = y.v;
     const node = if (window == 0) ins.nodeAt(px, py) else null;
-    const in = s.input;
+    // Regions and input state are the main window's alone (another's
+    // are swapped in only to build its frames): none for another.
+    const in = if (window == 0) s.input else null;
     const region = if (in) |i| inspect.regionAt(i.regions.items, px, py) else null;
     const sem = inspect.semanticAt(nodes, px, py);
     try s.replyResult(client, id, Inspected{ .on = ins.on, .node = node, .region = region, .semantic = if (sem) |k| &nodes[k] else null, .input = in });

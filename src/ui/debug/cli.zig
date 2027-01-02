@@ -142,6 +142,9 @@ fn Cli(comptime Fwd: type) type {
         o: Opts = .{},
         path: []const u8 = "",
         name: []const u8 = "",
+        /// The target `locateAs` found last: x, y, w, h (`onTop` checks an
+        /// unnamed node over its centre is inside it).
+        found_bounds: ?[4]f64 = null,
 
         const C = @This();
 
@@ -555,7 +558,8 @@ fn Cli(comptime Fwd: type) type {
                 var code: u8 = 0;
                 _ = try c.call(step.method, step.params, &code) orelse return code;
                 sent += 1;
-                try c.settle();
+                const settled = try c.settle();
+                if (settled != 0) return settled;
             }
             if (c.o.json) {
                 try c.out.print("{s}\n", .{try c.json(.{ .file = file, .sent = sent })});
@@ -583,15 +587,33 @@ fn Cli(comptime Fwd: type) type {
             if (point(target)) |p| return p;
             const timeout: i64 = c.o.timeout_ms orelse default_timeout_ms;
             if (timeout <= 0) return c.locate(target, code);
+            // One deadline on the forwarder's clock, where it has one:
+            // each call held to what's left of it.
+            const F = @TypeOf(c.fwd.*);
+            const timed = @hasDecl(F, "nowMs") and @hasField(F, "reply_ms");
+            const deadline: i64 = if (timed) c.fwd.nowMs() + timeout else 0;
+            const reply_before = if (timed) c.fwd.reply_ms else 0;
+            defer if (timed) {
+                c.fwd.reply_ms = reply_before;
+            };
             const tries: usize = @intCast(@max(1, @divTrunc(timeout, retry_ms)));
             var last: ?[2]f64 = null;
             for (0..tries) |i| {
-                const final = i + 1 == tries;
+                var final = i + 1 == tries;
+                if (timed) {
+                    const left = deadline - c.fwd.nowMs();
+                    if (left <= retry_ms) final = true;
+                    c.fwd.reply_ms = @max(1, @min(reply_before, left));
+                }
                 code.* = 0;
                 const at = try c.locateAs(target, code, !final) orelse {
                     if (code.* != 4 or final) return null; // the app gone, or out of time
                     last = null;
-                    try c.settle();
+                    const settled = try c.settle();
+                    if (settled != 0) {
+                        code.* = settled;
+                        return null;
+                    }
                     continue;
                 };
                 if (last) |l| if (l[0] == at[0] and l[1] == at[1]) {
@@ -612,17 +634,23 @@ fn Cli(comptime Fwd: type) type {
                     code.* = 4;
                     return null;
                 }
-                try c.settle();
+                const settled = try c.settle();
+                if (settled != 0) {
+                    code.* = settled;
+                    return null;
+                }
             }
             return null;
         }
 
         /// A frame's wait between looks: `wait_idle`, then the
-        /// forwarder's pause where it has one.
-        fn settle(c: *C) Error!void {
+        /// forwarder's pause where it has one; 0, or the exit code of a
+        /// wait that failed (told already).
+        fn settle(c: *C) Error!u8 {
             var code: u8 = 0;
-            _ = try c.call("wait_idle", "{}", &code);
+            _ = try c.call("wait_idle", "{}", &code) orelse return if (code != 0) code else 1;
             if (@hasDecl(@TypeOf(c.fwd.*), "sleepMs")) c.fwd.sleepMs(retry_ms);
+            return 0;
         }
 
         /// Whether the node at `at` (the topmost, the deepest) is the one
@@ -635,8 +663,15 @@ fn Cli(comptime Fwd: type) type {
             if (sem != .object) return true;
             const label = if (std.mem.indexOfScalar(u8, target, ':')) |colon| if (std.meta.stringToEnum(semantics.Role, target[0..colon]) != null) target[colon + 1 ..] else target else target;
             const l = field(sem, "label", .string) orelse return true;
-            // The node itself, or a child of it with no name of its own.
-            return l.len == 0 or std.mem.eql(u8, l, label);
+            if (std.mem.eql(u8, l, label)) return true;
+            // A child of it with no name of its own: inside its bounds
+            // (an unnamed overlay over it isn't).
+            if (l.len > 0) return false;
+            const b = sem.object.get("bounds") orelse return false;
+            const t = c.found_bounds orelse return false;
+            const bx = numberOf(b, "x");
+            const by = numberOf(b, "y");
+            return bx >= t[0] and by >= t[1] and bx + numberOf(b, "w") <= t[0] + t[2] and by + numberOf(b, "h") <= t[1] + t[3];
         }
 
         fn locateAs(c: *C, target: []const u8, code: *u8, quiet_: bool) Error!?[2]f64 {
@@ -659,6 +694,7 @@ fn Cli(comptime Fwd: type) type {
             var found: ?[2]f64 = null;
             var count: usize = 0;
             var hidden: usize = 0;
+            var disabled = false;
             for (v.array.items) |n| if (c.matches(n, role, label)) {
                 if (!shown(n)) {
                     hidden += 1;
@@ -666,11 +702,22 @@ fn Cli(comptime Fwd: type) type {
                 }
                 count += 1;
                 found = centre(n);
-                if (quiet_ and (field(n.object.get("state") orelse .null, "disabled", .bool) orelse false)) found = null; // not yet enabled
+                if (n.object.get("bounds")) |b| c.found_bounds = .{ numberOf(b, "x"), numberOf(b, "y"), numberOf(b, "w"), numberOf(b, "h") };
+                // Never a disabled one, the last look too.
+                if (field(n.object.get("state") orelse .null, "disabled", .bool) orelse false) {
+                    found = null;
+                    disabled = true;
+                }
             };
             if (count == 1 and found != null) return found;
             code.* = 4;
             if (quiet_) return null;
+            if (count == 1 and disabled) {
+                try c.err.writeAll("zui: ");
+                try writeString(c.err, target);
+                try c.err.writeAll(" is disabled\n");
+                return null;
+            }
             if (count == 0) {
                 try c.err.print("zui: no node in view is {s}{s}", .{ role orelse "", if (role != null) " " else "" });
                 try writeString(c.err, label);
@@ -941,7 +988,7 @@ fn replayStep(arena: std.mem.Allocator, line: []const u8, x: *f64, y: *f64) erro
             y.* = numberOf(p, "y");
         }
         if (!std.mem.eql(u8, typ, "pointer_button") or (field(p, "pressed", .bool) orelse true)) return null;
-        w.write(.{ .x = x.*, .y = y.*, .button = field(p, "button", .string) orelse "left", .window = window }) catch return error.OutOfMemory;
+        w.write(.{ .x = x.*, .y = y.*, .button = field(p, "button", .string) orelse "left", .mods = mods, .window = window }) catch return error.OutOfMemory;
         return .{ .method = "click", .params = out.written() };
     }
     if (std.mem.eql(u8, kind, "scroll")) {
@@ -1330,6 +1377,11 @@ pub const Real = struct {
     /// #1147: a file `replay` reads, at most `max_replay` bytes.
     pub fn load(r: *Real, arena: std.mem.Allocator, path: []const u8) ![]u8 {
         return std.Io.Dir.cwd().readFileAlloc(r.io, path, arena, .limited(max_replay));
+    }
+
+    /// #1147: the clock `tap`'s deadline is on.
+    pub fn nowMs(_: *Real) i64 {
+        return sock.nowMs();
     }
 
     /// #1147: a pause between `tap`'s looks.

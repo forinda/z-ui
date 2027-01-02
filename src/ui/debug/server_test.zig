@@ -1260,6 +1260,12 @@ test "#1143 #1144: read-only refuses counting, the overlay and a profile's start
     try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("on").?.bool);
     try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("widgets").?.bool);
     try testing.expect(!s.ui.counts.on and !s.ui.overlay.damage and !s.ui.overlay.widgets and s.ui.overlay.connected == .read_only and !s.ui.profile.on);
+    // A profile a writable client started isn't stopped by a read-only one.
+    s.ui.profile.start(0);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"profile\",\"params\":{\"action\":\"stop\"}}");
+    try runFields(&s, &app);
+    try testing.expectEqualStrings(Server.read_only_message, (try s.reply(arena)).object.get("error").?.object.get("message").?.string);
+    try testing.expect(s.ui.profile.on);
 }
 
 test "#1144: a profile over a few frames: a Chrome trace of frames and phases, a summary" {
@@ -1306,12 +1312,19 @@ test "#1145: perf answers the audit of the frames kept; a bad budget refused" {
     const arena = arena_state.allocator();
     var app: FieldsApp = .{};
     try runFields(&s, &app);
-    // A budget no frame keeps: every frame is slow.
+    // Frames known to be slow: 50 ms each to build, over a 1 ms budget.
+    for (0..12) |_| s.ui.frame_times.add(.{ .build_ns = 50 * std.time.ns_per_ms, .render_ns = 0, .present_ns = 0 });
     s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"perf\",\"params\":{\"budget_ms\":1}}");
     s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"perf\",\"params\":{\"budget_ms\":0}}");
     try runFields(&s, &app);
     const items = (try s.reply(arena)).object.get("result").?.object.get("items").?.array.items;
-    for (items) |d| try testing.expect(std.mem.startsWith(u8, d.object.get("code").?.string, "ZUI-4"));
+    var slow = false;
+    for (items) |d| {
+        const code = d.object.get("code").?.string;
+        try testing.expect(std.mem.startsWith(u8, code, "ZUI-4"));
+        slow = slow or std.mem.eql(u8, code, "ZUI-4001");
+    }
+    try testing.expect(slow);
     try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
 }
 

@@ -5979,6 +5979,9 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             if (try a.frame(ui.accessibleViews(loop.focused, &views))) a11y_busy.* = true;
         };
         const t3: std.Io.Timestamp = .now(io, .awake);
+        // The inspector's nodes are this frame's, drawn anew or not (a pick
+        // asked of an idle app).
+        if (ui.inspector.on and is_main) ui.inspector.shownFrame();
         if (area != null) { // shown: a frame that changed nothing wasn't
             ui.frames_shown += 1;
             // #1137: another window shows: the splash screens go.
@@ -5987,7 +5990,6 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             };
             ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = f.layout_ns, .reasons = loop.why.with(why.with(reasonsOf(&f))), .window = @backingInt(ui.building), .runs_shaped = @intCast(@min(ui.runs.misses -| runs_before, std.math.maxInt(u32))), .images_averaged = @intCast(@min(ui.images.misses -| images_before, std.math.maxInt(u32))), .filtered = ui.debug != null and filteredList(f.list.commands.items) };
             loop.why = .{};
-            if (ui.inspector.on and is_main) ui.inspector.shownFrame();
             ui.frame_times.add(ui.last_frame);
             if (ui.profile.on) {
                 const p = &ui.profile;
@@ -14912,9 +14914,10 @@ test "#943 review: keys and presses to a password field are never noted, even th
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try testing.expectEqual(0, try testNotes(&server, "key", "backspace", &out));
-    // A press on it neither (a motion goes to no widget: told).
+    // A press on it neither, nor a motion over it (#1139: motions go to
+    // the widget under the pointer).
     try testing.expectEqual(0, try testNotes(&server, "pointer", "\"pressed\":true", &out));
-    try testing.expectEqual(1, try testNotes(&server, "pointer", "pointer_motion", &out));
+    try testing.expectEqual(0, try testNotes(&server, "pointer", "pointer_motion", &out));
 }
 
 const FailingBuild = struct {
