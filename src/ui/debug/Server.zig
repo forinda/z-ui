@@ -202,6 +202,8 @@ diagnostics: ?*const @import("../core/diagnostic.zig").Recent = null,
 /// for `counts` and `overlay`; set by `Ui.run` before each poll.
 counts: ?*Counts = null,
 overlay: ?*Overlay = null,
+/// #1145: the frames' times (`Ui.frame_times`), for `perf`.
+frame_times: ?*const @import("../core/stats.zig").FrameTimes = null,
 /// #1144: the profile (`Ui.profile`), for `profile`; set by `Ui.run`.
 profile: ?*Profile = null,
 /// The overlay changed since `Ui.run` last looked: a frame shows it.
@@ -1421,6 +1423,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     if (std.mem.eql(u8, m, "counts")) return s.countsRequest(client, id, arena, params);
     if (std.mem.eql(u8, m, "overlay")) return s.overlayRequest(client, id, params);
     if (std.mem.eql(u8, m, "profile")) return s.profileRequest(client, id, arena, params);
+    if (std.mem.eql(u8, m, "perf")) return s.perfRequest(client, id, arena, params);
     if (std.mem.eql(u8, m, "diagnostics")) {
         try s.replyResult(client, id, DiagnosticList{ .recent = s.diagnostics });
         return false;
@@ -1697,6 +1700,41 @@ fn profileRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.All
     try s.replyResult(client, id, .{ .summary = p.summary(budget), .trace = Raw{ .json = trace.written() } });
     return false;
 }
+
+/// #1145: `perf {budget_ms?}`: the performance audit of the frames kept,
+/// `{items: [diagnostic JSON]}`.
+fn perfRequest(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    var opts: @import("../core/perf_audit.zig").Options = .{};
+    if (params) |p| if (p.get("budget_ms")) |b| {
+        opts.budget_ms = switch (b) {
+            .integer => |n| @floatFromInt(n),
+            .float => |x| x,
+            else => return s.invalid(client, id),
+        };
+    };
+    if (!(opts.budget_ms >= 1 and opts.budget_ms <= 10_000)) return s.invalid(client, id);
+    const times = s.frame_times orelse return s.fail(client, id, -32000, "no frames in this app");
+    const found = try @import("../core/perf_audit.zig").ofTimes(arena, times, opts);
+    try s.replyResult(client, id, PerfList{ .items = found });
+    return false;
+}
+
+const PerfList = struct {
+    items: []const @import("../core/diagnostic.zig").Diagnostic,
+
+    pub fn jsonStringify(x: PerfList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("items");
+        try w.beginArray();
+        for (x.items) |d| {
+            try w.beginWriteRaw();
+            d.writeJson(w.writer) catch return error.WriteFailed;
+            w.endWriteRaw();
+        }
+        try w.endArray();
+        try w.endObject();
+    }
+};
 
 /// #1143: `overlay {damage?, widgets?}`: what's outlined over each frame
 /// shown; answers the overlay as it is then.

@@ -189,6 +189,11 @@ pub const testing = struct {
     pub const AuditFindings = auditor.Findings;
     pub const AuditFinding = auditor.Finding;
     pub const AuditRule = auditor.Rule;
+    const perf = @import("core/perf_audit.zig");
+    /// A performance audit of frames' times (`core/perf_audit.zig`,
+    /// #1145): `perfAudit(arena, &ui.frame_times, .{})`, diagnostics 4xxx.
+    pub const perfAudit = perf.ofTimes;
+    pub const PerfOptions = perf.Options;
 };
 /// Contrast and gamma for glyph coverage (`Ui.glyphs.contrast`): text as heavy dark on light as light on dark.
 pub const TextContrast = @import("render/TextContrast.zig");
@@ -646,6 +651,7 @@ test {
     _ = @import("core/diagnostic.zig");
     _ = @import("core/counts.zig");
     _ = @import("core/profile.zig");
+    _ = @import("core/perf_audit.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");

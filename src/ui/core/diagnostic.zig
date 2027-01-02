@@ -25,7 +25,7 @@ pub const Level = enum { err, warning, note };
 pub const Impact = enum { minor, moderate, serious, critical };
 
 /// Every code zui raises, by number: 1xxx accessibility, 2xxx styles
-/// and themes, 3xxx development checks.
+/// and themes, 3xxx development checks, 4xxx performance (#1145).
 pub const Code = enum(u16) {
     /// An interactive node with no name (audit `name`).
     unnamed = 1001,
@@ -51,6 +51,16 @@ pub const Code = enum(u16) {
     duplicate_id = 3002,
     /// A builder widget laid out with no room.
     no_room = 3003,
+    /// Frames past their budget (`perf_audit`).
+    slow_frame = 4001,
+    /// Frames built for nothing new.
+    idle_rebuild = 4002,
+    /// Text shaped again nearly every frame.
+    reshaped_text = 4003,
+    /// An image shrunk again nearly every frame.
+    reshrunk_image = 4004,
+    /// A filter or backdrop rendering on one thread, slowly.
+    one_thread = 4005,
     _,
 
     /// What it's about, the rule broken, and the fix in general; its
@@ -78,6 +88,11 @@ pub const Code = enum(u16) {
             .stack_borrow => .{ .summary = "A draw command borrows the stack", .why = "The draw list is read when the frame is rendered, after the function that drew it returned: it reads garbage.", .fix = "Copy what it borrows into the frame's arena: `f.arena.dupe(...)`.", .level = .err, .impact = .critical },
             .duplicate_id => .{ .summary = "Two widgets share one id", .why = "They share their state and focus, and screen readers see one object twice.", .fix = "Give each a key of its own (`.key = i`, the builder's `.set(.key, i)`).", .level = .err, .impact = .serious },
             .no_room => .{ .summary = "A widget is laid out with no room", .why = "It's drawn nowhere and takes no click, with nothing said why.", .fix = "Give it a size (`.width = .grow`, `.fixed(n)`), or its row room to share.", .impact = .serious },
+            .slow_frame => .{ .summary = "Frames take longer than their budget", .why = "The app stutters: input answers late, motion jumps.", .fix = "Look at the slow phase: build (fewer widgets: virtual lists, `beginRetained`), layout, render (smaller damage, fewer filters), present. `zui profile` shows where.", .impact = .serious },
+            .idle_rebuild => .{ .summary = "Frames are built for nothing new", .why = "The whole UI is built, laid out and diffed again with no change: power and battery spent for nothing.", .fix = "Ask for frames only when something moves: `redrawIn` while animating, `zui.State` for values other threads set; look at what wakes the loop.", .impact = .moderate },
+            .reshaped_text => .{ .summary = "Text is shaped again nearly every frame", .why = "Shaping is the build's costliest text step; it's cached only while text stays the same.", .fix = "Keep text that changes (a clock, a counter) short and apart from the rest; don't format fresh text for unchanging labels.", .impact = .moderate },
+            .reshrunk_image => .{ .summary = "An image is shrunk again nearly every frame", .why = "A picture drawn past 2x smaller is averaged once and kept, unless its pixels or size change each frame.", .fix = "Draw it at a steady size, or keep a thumbnail (`media.thumbnail`) at the size shown.", .impact = .moderate },
+            .one_thread => .{ .summary = "A filter or backdrop renders the frame on one thread", .why = "Blurs and backdrops read around themselves, so the frame isn't split across cores.", .fix = "Keep filtered and frosted areas small, or off screens that animate.", .impact = .minor, .level = .note },
             _ => .{ .summary = "Unknown", .why = "", .fix = "" },
         };
     }

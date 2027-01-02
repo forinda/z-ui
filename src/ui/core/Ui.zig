@@ -4102,6 +4102,13 @@ fn tookInput(f: *const Frame) bool {
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
+/// #1145: whether a list holds a filtered or backdrop group (drawn on
+/// one thread, `software.renderThreaded`).
+fn filteredList(cmds: []const DrawList.Command) bool {
+    for (cmds) |cmd| if (cmd == .push_group and (cmd.push_group.filter.len > 0 or cmd.push_group.backdrop.len > 0)) return true;
+    return false;
+}
+
 /// #1142: the reasons a frame's own content says it was built for:
 /// answers and the app's sources it heard.
 fn reasonsOf(f: *const Frame) stats_.Reasons {
@@ -4825,6 +4832,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             d.counts = &ui.counts;
             d.overlay = &ui.overlay;
             d.profile = &ui.profile;
+            d.frame_times = &ui.frame_times;
             d.methods = &ui.methods;
             d.read_only = ui.debug_read_only;
             d.read_only_from = &ui.debug_read_only; // read at each request
@@ -5700,6 +5708,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     if (loop.dirty and window.canDraw()) {
         const hits = ui.glyphs.hits;
         const misses = ui.glyphs.misses;
+        const runs_before = ui.runs.misses;
+        const images_before = ui.images.misses;
         // ponytail: four clock reads a frame even when the core log
         // is off (~100 ns); gate on the log level if that ever shows.
         const px = try window.frame();
@@ -5821,7 +5831,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             if (!ui.splash) for (ui.windows.open.items) |x| if (x.state.splash) {
                 x.close_now = true;
             };
-            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = f.layout_ns, .reasons = loop.why.with(reasonsOf(&f)), .window = @backingInt(ui.building) };
+            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = f.layout_ns, .reasons = loop.why.with(reasonsOf(&f)), .window = @backingInt(ui.building), .runs_shaped = @intCast(@min(ui.runs.misses -| runs_before, std.math.maxInt(u32))), .images_averaged = @intCast(@min(ui.images.misses -| images_before, std.math.maxInt(u32))), .filtered = ui.debug != null and filteredList(f.list.commands.items) };
             loop.why = .{};
             ui.frame_times.add(ui.last_frame);
             if (ui.profile.on) {
@@ -6311,6 +6321,12 @@ pub const FrameTime = struct {
     reasons: stats_.Reasons = .{},
     /// #1142: the window it was for (`WindowId`'s number, 0 the main).
     window: u32 = 0,
+    /// #1145: text runs it shaped (cache misses) and images it averaged
+    /// down (shrunk past 2x, not from the cache).
+    runs_shaped: u32 = 0,
+    images_averaged: u32 = 0,
+    /// #1145: its list holds a filter or backdrop: drawn on one thread.
+    filtered: bool = false,
 
     /// Build, render and present time together, in ns.
     pub fn total(t: FrameTime) u64 {

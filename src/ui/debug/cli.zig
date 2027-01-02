@@ -57,6 +57,7 @@ pub const usage =
     \\  counts [on|off|reset]         builds per node: built, skipped, time
     \\  overlay <damage|widgets|all|off>  outlines over each frame shown
     \\  profile start, profile stop <out.json> [--budget ms]
+    \\  perf [--budget ms]            why the last frames are slow
     \\                                a Chrome trace (Perfetto); past the budget exits 1
     \\  action [-w id] <name>         fires one of its actions
     \\  get <name>, set <name> <value>  its values
@@ -122,7 +123,7 @@ const Opts = struct {
     pos: []const []const u8 = &.{},
 };
 
-const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, profile, action, get, set, methods, call };
+const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, frames, counts, overlay, profile, perf, action, get, set, methods, call };
 
 fn Cli(comptime Fwd: type) type {
     return struct {
@@ -147,7 +148,7 @@ fn Cli(comptime Fwd: type) type {
             const cmd = std.meta.stringToEnum(Command, c.o.pos[0]) orelse return c.usageError("unknown command {s}", .{c.o.pos[0]});
             const rest = c.o.pos[1..];
             const want: [2]usize = switch (cmd) {
-                .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events, .frames, .methods => .{ 0, 0 },
+                .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events, .frames, .perf, .methods => .{ 0, 0 },
                 .call => .{ 1, 2 },
                 .counts => .{ 0, 1 },
                 .overlay => .{ 1, 1 },
@@ -194,6 +195,7 @@ fn Cli(comptime Fwd: type) type {
                 .call => c.callApp(rest[0], (try c.callParams(rest)).?),
                 .counts => c.show("counts", if (rest.len == 0) "{}" else countsParams(rest[0]).?, showPretty),
                 .overlay => c.show("overlay", overlayParams(rest[0]).?, showPretty),
+                .perf => c.show("perf", if (c.o.budget) |b| try c.json(.{ .budget_ms = b }) else "{}", showPretty),
                 .profile => if (rest.len == 1) c.quiet("profile", "{\"action\":\"start\"}") else c.profileStop(rest[1]),
                 .logs, .events, .frames => c.follow(cmd),
             };

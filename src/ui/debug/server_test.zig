@@ -1297,6 +1297,24 @@ test "#1144: a profile over a few frames: a Chrome trace of frames and phases, a
     for (0..3) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
 }
 
+test "#1145: perf answers the audit of the frames kept; a bad budget refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    // A budget no frame keeps: every frame is slow.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"perf\",\"params\":{\"budget_ms\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"perf\",\"params\":{\"budget_ms\":0}}");
+    try runFields(&s, &app);
+    const items = (try s.reply(arena)).object.get("result").?.object.get("items").?.array.items;
+    for (items) |d| try testing.expect(std.mem.startsWith(u8, d.object.get("code").?.string, "ZUI-4"));
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
 test "#943: text typed only for a client asking for it, never in a backlog; nothing routed to a password field" {
     var s: Setup = .{};
     try s.init();
