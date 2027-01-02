@@ -87,17 +87,17 @@ const Host = struct {
     no_view: NoView = .{},
     near: NearMiss = .{},
     bad_update: Pane("update") = .{},
+    count: u8 = 0,
     pub const Msg = union(enum) { other: u8 };
     pub fn update(_: *Host, _: Msg) void {}
 };
 
-fn host(app: *const Host, ui: *zb.Ui(Host)) void {
-    const a: *Host = @constCast(app);
-    if (comptime is("component_no_view")) _ = ui.component(&a.no_view, .no_view);
-    if (comptime is("component_near_miss")) _ = ui.component(&a.near, .near);
-    if (comptime is("component_bad_update")) _ = ui.component(&a.bad_update, .bad_update);
-    if (comptime is("component_unheard")) _ = ui.component(&a.pane, .pane);
-    if (comptime is("component_not_pointer")) _ = ui.component(a.pane, .pane);
+fn host(_: *const Host, ui: *zb.Ui(Host)) void {
+    if (comptime is("component_no_view")) _ = ui.component(.no_view);
+    if (comptime is("component_near_miss")) _ = ui.component(.near);
+    if (comptime is("component_bad_update")) _ = ui.component(.bad_update);
+    if (comptime is("component_unheard")) _ = ui.component(.pane);
+    if (comptime is("component_not_struct")) _ = ui.component(.count);
 }
 
 fn is(comptime name: []const u8) bool {

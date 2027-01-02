@@ -134,12 +134,11 @@ pub const App = struct {
         }
     }
 
-    fn screen(app: *const App, ui: *Ui) void {
-        const a: *App = @constCast(app);
+    fn screen(_: *const App, ui: *Ui) void {
         _ = ui.root().mount(.{ui.row().set(.width, .grow).set(.height, .grow).mount(.{
-            ui.component(&a.sidebar, .sidebar).set(.width, .fixed(180)),
-            ui.component(&a.list, .list).set(.width, .fixed(240)),
-            ui.component(&a.detail, .none),
+            ui.component(.sidebar).set(.width, .fixed(180)),
+            ui.component(.list).set(.width, .fixed(240)),
+            ui.component(.detail),
         })});
     }
 

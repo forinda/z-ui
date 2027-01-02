@@ -16,12 +16,12 @@
 //!     // In the app: a field for it, a message hearing it.
 //!     explorer: Explorer = .{},
 //!     pub const Msg = union(enum) { explorer: Explorer.Event, ... };
-//!     ... ui.component(&app.explorer, .explorer) ...
+//!     ... ui.component(.explorer) ...
 //!
 //! Its `Msg` goes to its own `update` (no prop drilling: the parent never
 //! sees it); what `update` returns, an `Event`, reaches the parent's
-//! `update` as the parent's `Msg` variant of the name it was mounted
-//! with. `Event` may be `void` (a component the parent never hears).
+//! `update` as the parent's `Msg` variant named as the field it's kept
+//! in. `Event` may be `void` (a component the parent never hears).
 //! Optional: `deinit(self, gpa)`, and (#1134) `actions(self) []const
 //! zui.Action`: live while the focus is inside it (the nearest component
 //! around the focus first, then the app's), heard as its `Msg`'s
@@ -123,18 +123,17 @@ fn nearMisses(comptime C: type) void {
     };
 }
 
-/// A parent mounting `C` as `tag`: the parent's `Msg` needs a variant
-/// `tag` carrying `C.Event`, so `C`'s events reach the parent's `update`
-/// as its own. Checked where it's mounted.
-pub fn hear(comptime Parent: type, comptime C: type, comptime tag: @EnumLiteral(), ev: C.Event) Parent.Msg {
-    comptime check(Parent, C, tag);
-    return @unionInit(Parent.Msg, @tagName(tag), ev);
+/// A parent mounting `C` from its field `field`: the parent's `Msg` needs
+/// a variant of that name carrying `C.Event`, so `C`'s events reach the
+/// parent's `update` as its own. Checked where it's mounted.
+pub fn hear(comptime Parent: type, comptime C: type, comptime field: []const u8, ev: C.Event) Parent.Msg {
+    comptime check(Parent, C, field);
+    return @unionInit(Parent.Msg, field, ev);
 }
 
 /// `hear`'s check alone.
-pub fn check(comptime Parent: type, comptime C: type, comptime tag: @EnumLiteral()) void {
+pub fn check(comptime Parent: type, comptime C: type, comptime field: []const u8) void {
     if (C.Event == void) return;
-    const field = @tagName(tag);
     if (!@hasDecl(Parent, "Msg") or @typeInfo(Parent.Msg) != .@"union")
         @compileError(@typeName(Parent) ++ " mounts " ++ @typeName(C) ++ ", whose events it hears: give it pub const Msg = union(enum) { " ++ field ++ ": " ++ @typeName(C) ++ ".Event, ... }");
     if (!@hasField(Parent.Msg, field)) @compileError(@typeName(Parent) ++ ".Msg has no ." ++ field ++ " to hear " ++ @typeName(C) ++ "'s events: add " ++ field ++ ": " ++ @typeName(C) ++ ".Event");

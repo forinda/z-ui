@@ -197,7 +197,7 @@ pub fn build(b: *std.Build) void {
         .{ "component_near_miss", ".Update: did you mean update? A component's names are case-sensitive" },
         .{ "component_bad_update", ".update's parameter 2 is u8, not " },
         .{ "component_unheard", "compile_errors.Host.Msg has no .pane to hear " },
-        .{ "component_not_pointer", "builder: component takes a pointer to the component's state: ui.component(&app.field, .pane)" },
+        .{ "component_not_struct", "builder: compile_errors.Host.count is a u8, not a component" },
     }) |c| {
         if (test_filters.len > 0) break; // a filtered run is about some tests
         const opts = b.addOptions();
