@@ -40,6 +40,11 @@ pub const Query = struct {
     label: ?[]const u8 = null,
     /// Part of the label.
     label_contains: ?[]const u8 = null,
+    /// The whole name it reads as (#1125, `semantics.accessibleName`): its
+    /// label, its labelling node's, or the words inside a cell, a row, a
+    /// button of child widgets. Matched by the finder, which has the tree:
+    /// `matches` alone compares it with the label.
+    name: ?[]const u8 = null,
     /// The whole description.
     description: ?[]const u8 = null,
     /// States the node must have (each true here true there).
@@ -49,6 +54,20 @@ pub const Query = struct {
 
     /// Whether `n` is what `q` asks for.
     pub fn matches(q: Query, n: Node) bool {
+        if (q.name) |name| if (!std.mem.eql(u8, std.mem.trim(u8, n.label, " \t\r\n"), name)) return false;
+        return q.matchesBut(n);
+    }
+
+    /// Whether `nodes[at]` is what `q` asks for, its name worked out in the tree.
+    pub fn matchesIn(q: Query, nodes: []const Node, at: usize) bool {
+        if (q.name) |name| {
+            var buf: [256]u8 = undefined;
+            if (!std.mem.eql(u8, semantics.accessibleName(nodes, at, &buf), name)) return false;
+        }
+        return q.matchesBut(nodes[at]);
+    }
+
+    fn matchesBut(q: Query, n: Node) bool {
         if (q.role) |r| if (n.role != r) return false;
         if (q.label) |l| if (!std.mem.eql(u8, n.label, l)) return false;
         if (q.label_contains) |l| if (std.mem.indexOf(u8, n.label, l) == null) return false;
@@ -73,6 +92,10 @@ pub const Query = struct {
         }
         if (q.label_contains) |l| {
             try w.print("{s}label containing \"{s}\"", .{ sep, l });
+            sep = ", ";
+        }
+        if (q.name) |l| {
+            try w.print("{s}name \"{s}\"", .{ sep, l });
             sep = ", ";
         }
         if (q.description) |d| {
@@ -105,7 +128,7 @@ pub const Finder = struct {
     /// The one node matching `q`; none or several fail, the tree printed.
     pub fn one(fd: Finder, q: Query) error{ NoNode, SeveralNodes }!Node {
         var found: ?Node = null;
-        for (fd.nodes) |n| if (q.matches(n)) {
+        for (fd.nodes, 0..) |n, k| if (q.matchesIn(fd.nodes, k)) {
             if (found != null) {
                 fd.report("several nodes", q);
                 return error.SeveralNodes;
@@ -122,7 +145,7 @@ pub const Finder = struct {
     pub fn all(fd: Finder, gpa: std.mem.Allocator, q: Query) error{OutOfMemory}![]Node {
         var out: std.ArrayList(Node) = .empty;
         errdefer out.deinit(gpa);
-        for (fd.nodes) |n| if (q.matches(n)) try out.append(gpa, n);
+        for (fd.nodes, 0..) |n, k| if (q.matchesIn(fd.nodes, k)) try out.append(gpa, n);
         return out.toOwnedSlice(gpa);
     }
 
@@ -356,4 +379,24 @@ test "#1046 review: a query's level is in what a failure says it looked for" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("level 2", try std.fmt.bufPrint(&buf, "{f}", .{Query{ .level = 2 }}));
     try testing.expectEqualStrings("role heading, level 1", try std.fmt.bufPrint(&buf, "{f}", .{Query{ .role = .heading, .level = 1 }}));
+}
+
+test "#1125: a node is found by the name it reads as: a cell by the words inside it" {
+    const none: @import("../render/DrawList.zig").Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    const nodes = [_]Node{
+        .{ .id = .none, .value = "", .state = .{}, .role = .gridcell, .label = "", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .label, .label = "12 KiB", .bounds = none, .parent = 0, .depth = 1 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .gridcell, .label = "", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .label, .label = "notes.txt", .bounds = none, .parent = 2, .depth = 1 },
+    };
+    const find: Finder = .{ .nodes = &nodes };
+    // By its label there's no such cell: the label is its child's.
+    try testing.expectError(error.NoNode, find.one(.{ .role = .gridcell, .label = "notes.txt" }));
+    const cell = try find.one(.{ .role = .gridcell, .name = "notes.txt" });
+    try testing.expectEqual(nodes[2].depth, cell.depth);
+    // The cell and the label inside it both read as it.
+    const both = try find.all(testing.allocator, .{ .name = "12 KiB" });
+    defer testing.allocator.free(both);
+    try testing.expectEqual(2, both.len);
+    try testing.expectEqual(.gridcell, both[0].role);
 }

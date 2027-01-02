@@ -396,6 +396,67 @@ pub const Tree = struct {
     }
 };
 
+/// Roles named by what's inside them when they carry no label of their
+/// own (WAI-ARIA's "name from content": accname 1.2 § 4.3.2 step 2F).
+pub fn namedByContent(role: Role) bool {
+    return switch (role) {
+        .button, .checkbox, .radio, .toggle_button, .tab, .menuitem, .link, .heading, .tooltip, .list_item, .treeitem, .row, .columnheader, .gridcell => true,
+        else => false,
+    };
+}
+
+/// The name a screen reader reads for `nodes[at]` (WAI-ARIA's accessible
+/// name computation, in part): its own label, else the label of the node it's
+/// `labelled_by`, else, for a role `namedByContent`, the words inside it, each
+/// descendant's label (one with a label of its own speaks for what's inside it)
+/// joined by spaces. White space at either end left out; written into `buf`,
+/// cut on a character when it's full. Nothing allocated. ponytail: the audit
+/// and the finders read it; AT-SPI and UI Automation still send a node's label
+/// alone (screen readers read a cell's children themselves), its name there
+/// once one needs it.
+pub fn accessibleName(nodes: []const Node, at: usize, buf: []u8) []const u8 {
+    const n = nodes[at];
+    const own = std.mem.trim(u8, n.label, blank);
+    if (own.len > 0) return own;
+    if (n.labelled_by != .none) for (nodes) |m| if (m.id == n.labelled_by) {
+        const by = std.mem.trim(u8, m.label, blank);
+        if (by.len > 0) return by;
+        break;
+    };
+    if (!namedByContent(n.role)) return "";
+    var len: usize = 0;
+    var k = at + 1;
+    while (k < nodes.len and nodes[k].depth > n.depth) {
+        const m = nodes[k];
+        const words = std.mem.trim(u8, m.label, blank);
+        if (words.len == 0) {
+            k += 1;
+            continue;
+        }
+        const sep: usize = @intFromBool(len > 0);
+        if (len + sep >= buf.len) break;
+        if (sep == 1) buf[len] = ' ';
+        const room = buf.len - len - sep;
+        const take = if (words.len <= room) words.len else cutOnChar(words, room);
+        @memcpy(buf[len + sep ..][0..take], words[0..take]);
+        len += sep + take;
+        if (take < words.len) break;
+        // What's inside a node that says something is what it says.
+        k += 1;
+        while (k < nodes.len and nodes[k].depth > m.depth) k += 1;
+    }
+    return buf[0..len];
+}
+
+const blank = " \t\r\n";
+
+/// The longest start of `s` within `max` bytes ending on a character.
+fn cutOnChar(s: []const u8, max: usize) usize {
+    var end = max;
+    while (end > 0 and end < s.len and (s[end] & 0xc0) == 0x80) end -= 1;
+    return end;
+}
+
 /// Prints `nodes` one per line, two spaces of indent per depth level:
 /// role, label and value (quoted and escaped, so any text stays on one
 /// line; valid UTF-8 stays readable, other bytes become \xNN), the
@@ -513,4 +574,46 @@ test "#1046: a heading's level prints after its role; 0 or past 6 is level 2, ot
     try write(t.nodes.items[0..1], &w);
     try write(t.nodes.items[3..4], &w);
     try testing.expectEqualStrings("heading[3] \"Account\" @0,0 10x10\nlabel \"C\" @0,0 10x10\n", w.buffered());
+}
+
+test "#1125: a node's name is its label, else its labelling node's, else for a role named by its contents the words inside it" {
+    const none: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    const by: Id = @fromBackingInt(@intCast(7));
+    const nodes = [_]Node{
+        .{ .id = .none, .value = "", .state = .{}, .role = .gridcell, .label = "", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .label, .label = " 12 ", .bounds = none, .parent = 0, .depth = 1 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .group, .label = "", .bounds = none, .parent = 0, .depth = 1 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .label, .label = "KiB", .bounds = none, .parent = 2, .depth = 2 },
+        // A button inside says its label, not its own insides again.
+        .{ .id = .none, .value = "", .state = .{}, .role = .button, .label = "Open", .bounds = none, .parent = 0, .depth = 1 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .label, .label = "Open", .bounds = none, .parent = 4, .depth = 2 },
+        // The next cell: nothing inside it says anything.
+        .{ .id = .none, .value = "", .state = .{}, .role = .gridcell, .label = "", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .image, .label = "", .bounds = none, .parent = 6, .depth = 1 },
+        // A group isn't named by its contents.
+        .{ .id = .none, .value = "", .state = .{}, .role = .group, .label = "", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .label, .label = "inside", .bounds = none, .parent = 8, .depth = 1 },
+        .{ .id = by, .value = "", .state = .{}, .role = .label, .label = "Size", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .slider, .label = "", .labelled_by = by, .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .heading, .label = "  Own  ", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .heading, .label = "", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .label, .label = "Wrapped", .bounds = none, .parent = 13, .depth = 1 },
+    };
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("12 KiB Open", accessibleName(&nodes, 0, &buf));
+    try std.testing.expectEqualStrings("", accessibleName(&nodes, 6, &buf));
+    try std.testing.expectEqualStrings("", accessibleName(&nodes, 8, &buf));
+    try std.testing.expectEqualStrings("Size", accessibleName(&nodes, 11, &buf));
+    try std.testing.expectEqualStrings("Own", accessibleName(&nodes, 12, &buf));
+    try std.testing.expectEqualStrings("Wrapped", accessibleName(&nodes, 13, &buf));
+    // Cut on a character when it doesn't fit: "12 K", not the start of a word's bytes.
+    var small: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("12 K", accessibleName(&nodes, 0, &small));
+    const wide = [_]Node{
+        .{ .id = .none, .value = "", .state = .{}, .role = .gridcell, .label = "", .bounds = none, .parent = null, .depth = 0 },
+        .{ .id = .none, .value = "", .state = .{}, .role = .label, .label = "éé", .bounds = none, .parent = 0, .depth = 1 },
+    };
+    var three: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("é", accessibleName(&wide, 0, &three));
+    try std.testing.expect(namedByContent(.gridcell) and namedByContent(.button) and !namedByContent(.group) and !namedByContent(.text_input));
 }
