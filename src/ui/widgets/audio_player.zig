@@ -57,6 +57,8 @@ pub const AudioView = struct {
     at_s: f64 = 0,
     playing: bool = false,
     ended: bool = false,
+    /// A streamed one stopped partway by an error (a read, a decode), not its end: `play` tries again from there.
+    failed: bool = false,
     /// 0..1, as the volume slider shows it.
     volume: f32 = 1,
     /// #993: how fast it's read (a video's rate), its pitch with it.
@@ -98,6 +100,7 @@ pub const AudioView = struct {
     /// Plays from where it is (the start again once ended); false with no sound output.
     pub fn play(v: *AudioView) bool {
         if (v.playing) return true;
+        v.failed = false;
         if (v.ended) {
             v.ended = false;
             v.at_s = 0;
@@ -176,8 +179,14 @@ pub const AudioView = struct {
                 st.voice = null;
                 v.voice = null;
                 v.playing = false;
-                v.ended = true;
-                v.at_s = if (v.length_s > 0) v.length_s else st.position();
+                if (st.failedPartway()) {
+                    // Stopped where it was heard: not the end, and said so.
+                    v.failed = true;
+                    v.at_s = st.position();
+                } else {
+                    v.ended = true;
+                    v.at_s = if (v.length_s > 0) v.length_s else st.position();
+                }
             }
             return;
         }
@@ -225,6 +234,8 @@ pub fn audioPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     try f.pushId(id);
     defer f.popId();
     const no_output = view.audio.status() == .unavailable;
+    // A streamed one decoded off the frame's thread where there's an Io (#1120 review).
+    if (view.streamed) |st| if (f.io) |io| st.useIo(io);
     view.follow();
     if (opts.autoplay and !view.playing and !view.ended and view.voice == null and view.at_s == 0 and !f.reduceMotion() and !no_output) {
         // Once: a pause after it leaves a voice.
@@ -242,7 +253,8 @@ pub fn audioPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
             .left => view.seek(view.position() - step_s),
             .right => view.seek(view.position() + step_s),
             .home => view.seek(0),
-            .end => view.seek(view.length_s),
+            // A length not known (a chain's earlier song the stream couldn't measure): no end to go to.
+            .end => if (view.length_s > 0) view.seek(view.length_s),
             .up => view.setVolume(view.volume + volume_step, false),
             .down => view.setVolume(view.volume - volume_step, view.muted),
             .m => if (!k.repeat) view.setVolume(view.volume, !view.muted),
@@ -252,7 +264,7 @@ pub fn audioPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     view.follow();
 
     const now = view.position();
-    const state_text: []const u8 = if (no_output) "No sound output" else if (view.ended) "Ended" else if (view.playing) "Playing" else "Paused";
+    const state_text: []const u8 = if (no_output) "No sound output" else if (view.failed) "Can't play" else if (view.ended) "Ended" else if (view.playing) "Playing" else "Paused";
     try f.beginNode(.{
         .id = id,
         .role = .group,
@@ -310,7 +322,7 @@ pub fn audioPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         const bar: Rect = .{ .x = x, .y = row.y, .w = end - x, .h = ch };
         try drawOverview(f, bar, view);
         var at: f32 = @floatCast(view.position());
-        if (try slider.slider(f, src, bar, "Seek", &at, 0, @floatCast(view.length_s), .{ .key = 4, .step = step_s, .value_text = timeText })) {
+        if (try slider.slider(f, src, bar, "Seek", &at, 0, @floatCast(view.length_s), .{ .key = 4, .step = step_s, .value_text = timeText, .disabled = view.length_s <= 0 })) {
             view.seek(at);
             f.redraw = true;
         }
@@ -634,4 +646,58 @@ test "#1094: out of memory building the player leaves nothing behind" {
         }
     };
     try testing.checkAllAllocationFailures(t_ui.no_growth, Run.run, .{samples});
+}
+
+test "#1120 review: a streamed song whose file is cut short stops where it was heard, said so, not as ended" {
+    const gpa = testing.allocator;
+    const stream_mod = @import("../media/opus/stream.zig");
+    const source = @import("../media/source.zig");
+    const bytes = @embedFile("../media/testdata/opus_stream/long.opus");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f.opus", .data = bytes });
+    const file = try source.File.open(gpa, testing.io, tmp.dir, "f.opus", .{ .block_size = 4096, .budget = 8192 });
+    defer file.close();
+    const st = try stream_mod.Stream.open(gpa, .{ .file = file });
+    defer st.close();
+    var a = audio.Audio.init(gpa, .{ .backend = .manual });
+    defer a.deinit();
+    a.start();
+    const sd = try Streamed.init(gpa, &a, st, .{});
+    defer sd.deinit();
+    var v = AudioView.initStreamed(&a, sd);
+    defer v.deinit();
+    try testing.expect(v.play());
+    var out: [960 * 2]f32 = undefined;
+    for (0..50) |_| {
+        v.follow();
+        a.render(&out);
+    }
+    // The file shrinks under it: what's decoded ahead plays, then it stops.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f.opus", .data = bytes[0 .. bytes.len / 3] });
+    var rounds: usize = 0;
+    while (v.playing and rounds < 2000) : (rounds += 1) {
+        v.follow();
+        a.render(&out);
+    }
+    try testing.expect(!v.playing);
+    try testing.expect(v.failed);
+    try testing.expect(!v.ended);
+    try testing.expect(v.at_s < v.length_s - 1);
+}
+
+test "#1120 review: with no length known the seek bar is off and End goes nowhere" {
+    var s: Fixture = undefined;
+    try s.init(5);
+    defer s.deinit();
+    // What a chain's song the stream couldn't measure looks like to the player.
+    s.view.length_s = 0;
+    s.view.at_s = 3;
+    try s.frame(.{});
+    try testing.expect(s.node(.slider, "Seek").?.state.disabled);
+    t_ui.click(&s.t.ui, 470, 2); // the player's own region: focus
+    try s.frame(.{});
+    t_ui.key(&s.t.ui, .end);
+    try s.frame(.{});
+    try testing.expectEqual(@as(f64, 3), s.view.position());
 }

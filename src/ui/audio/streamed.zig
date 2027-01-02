@@ -208,7 +208,9 @@ pub const Streamed = struct {
         s.gpa.destroy(s);
     }
 
-    /// From now on decoded in tasks on `io`; no memory for it: decoded by `update` as before.
+    /// From now on decoded in tasks on `io`; no memory for it: decoded by `update` as before. The stream is the
+    /// task's then: its `tags` change as a chain reaches its next song, so read them only while no task runs
+    /// (paused, before `play`). The audio player calls it with its frame's Io.
     pub fn useIo(s: *Streamed, io: std.Io) void {
         if (s.sync != null) return;
         const sy = s.gpa.create(Sync) catch return;
@@ -249,6 +251,8 @@ pub const Streamed = struct {
                 // What it had queued was heard up to where the server stopped playing it, on the output as it
                 // was at the pause; the silence given since comes after.
                 const h = s.heardAfter(r.played);
+                // Then the mix the server was given while it was paused (none of it ours), and the silence since.
+                s.noteGap(@min(r.played, s.latencyFrames()));
                 s.noteGap(s.pending_gap);
                 s.pending_gap = 0;
                 if (!r.dropped or h == s.taken) {
@@ -299,6 +303,7 @@ pub const Streamed = struct {
         s.written = 0;
         s.taken = 0;
         s.done = false;
+        s.failed = false;
         s.drained = false;
         s.paused = false;
         s.floor = 0;
@@ -436,6 +441,14 @@ pub const Streamed = struct {
             }
             s.written += n;
         }
+    }
+
+    /// Whether the stream stopped for an error (a read, a decode) rather than at its end: playback ended
+    /// partway. A seek tries again.
+    pub fn failedPartway(s: *Streamed) bool {
+        s.hold();
+        defer s.release();
+        return s.failed;
     }
 
     fn finish(s: *Streamed, gen: u64, failed: bool) void {
@@ -894,4 +907,23 @@ test "#1120 review: silence given between the resume and its recovery doesn't mo
     try testing.expectApproxEqAbs(@as(f64, 0.9), p.s.position(), 1e-9);
     try testing.expectEqual(@as(u64, 0), p.s.pending_gap);
     try p.expectFrom(43200);
+}
+
+test "#1120 review: the mix given while paused counts in the output: a later drop goes back to what was heard, not further" {
+    var p: Played = .{};
+    try p.init();
+    defer p.deinit();
+    const v = try p.a.play(p.other, .{ .loop = true });
+    p.s.pause();
+    p.mix(5); // 50 ms of the other voice's mix after ours
+    try testing.expect(p.s.play(1)); // no drop: on from what was taken
+    p.mix(1); // 10 ms more of ours
+    p.s.pause();
+    p.a.stop(v);
+    _ = p.a.lookForTest(false, false); // dropped
+    try testing.expect(p.s.play(1));
+    // The server held 100 ms: 10 ms of ours, 50 of the other's before it, and 40 of ours before that,
+    // the queue heard to 0.96 s.
+    try testing.expectApproxEqAbs(@as(f64, 0.96), p.s.position(), 1e-9);
+    try p.expectFrom(46080);
 }
