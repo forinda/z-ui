@@ -36,22 +36,26 @@ pub const Meta = struct {
 /// Longest a validator is kept (longer: not kept, so the URL is fetched
 /// whole next time).
 pub const max_validator = 256;
-const version = "zui-asset 1";
+const version = "zui-asset 2";
 
 /// What a response says about keeping it, at `now_s` (seconds since 1970).
 pub fn metaOf(etag: ?[]const u8, modified: ?[]const u8, cache_control: ?[]const u8, now_s: i64) Meta {
     var m: Meta = .{ .etag = clean(etag), .modified = clean(modified) };
+    var no_cache = false;
     var it = std.mem.tokenizeAny(u8, cache_control orelse "", ", \t");
     while (it.next()) |d| {
-        if (std.ascii.eqlIgnoreCase(d, "no-store")) m.store = false;
-        if (std.ascii.eqlIgnoreCase(d, "no-cache")) m.fresh_until = 0;
-        if (d.len > 8 and std.ascii.eqlIgnoreCase(d[0..8], "max-age=")) {
-            const s = std.fmt.parseInt(u32, d[8..], 10) catch continue; // a bad one: none
+        // A directive by its exact name (`no-cache="field"` too); an
+        // extension's quoted value is never one.
+        const name = d[0 .. std.mem.indexOfScalar(u8, d, '=') orelse d.len];
+        if (std.ascii.eqlIgnoreCase(name, "no-store")) m.store = false;
+        if (std.ascii.eqlIgnoreCase(name, "no-cache")) no_cache = true;
+        if (std.ascii.eqlIgnoreCase(name, "max-age") and name.len < d.len) {
+            const s = std.fmt.parseInt(u32, d[name.len + 1 ..], 10) catch continue; // a bad one: none
             m.fresh_until = now_s +| s;
         }
     }
     // `no-cache` wins wherever it is in the list.
-    if (std.ascii.findIgnoreCase(cache_control orelse "", "no-cache") != null) m.fresh_until = 0;
+    if (no_cache) m.fresh_until = 0;
     return m;
 }
 
@@ -92,15 +96,18 @@ pub fn read(gpa: std.mem.Allocator, io: Io, dir: []const u8, url: []const u8, ma
     const readIn = @import("Assets.zig").readIn;
     const text = (try readIn(gpa, io, d, &(k ++ ".meta".*), 4 * max_validator)) orelse return null;
     errdefer gpa.free(text);
-    const meta = parse(text) orelse {
+    const parsed = parse(text) orelse {
         gpa.free(text);
         return null;
     };
+    const meta = parsed.meta;
     const body = (try readIn(gpa, io, d, &(k ++ ".body".*), max +| 1)) orelse {
         gpa.free(text);
         return null;
     };
-    if (body.len > max) {
+    // A body and meta of different responses (a write cut between the
+    // two, two writers at once): a miss.
+    if (body.len > max or !std.mem.eql(u8, &bodyHash(body), &parsed.hash)) {
         gpa.free(body);
         gpa.free(text);
         return null;
@@ -108,15 +115,24 @@ pub fn read(gpa: std.mem.Allocator, io: Io, dir: []const u8, url: []const u8, ma
     return .{ .body = body, .meta = meta, .text = text };
 }
 
+/// The body's SHA-256 in hex: its meta names the body it goes with.
+fn bodyHash(body: []const u8) [64]u8 {
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(body, &d, .{});
+    return std.fmt.bytesToHex(d, .lower);
+}
+
 /// A meta file's lines, or null when they aren't what `write` writes.
-fn parse(text: []const u8) ?Meta {
+fn parse(text: []const u8) ?struct { meta: Meta, hash: [64]u8 } {
     var it = std.mem.splitScalar(u8, text, '\n');
     if (!std.mem.eql(u8, it.next() orelse return null, version)) return null;
     const etag = it.next() orelse return null;
     const modified = it.next() orelse return null;
     const fresh = std.fmt.parseInt(i64, it.next() orelse return null, 10) catch return null;
+    const hash = it.next() orelse return null;
+    if (hash.len != 64) return null;
     if (clean(etag).len != etag.len or clean(modified).len != modified.len) return null;
-    return .{ .etag = etag, .modified = modified, .fresh_until = fresh };
+    return .{ .meta = .{ .etag = etag, .modified = modified, .fresh_until = fresh }, .hash = hash[0..64].* };
 }
 
 /// Keeps `body` and `meta` for `url` in `dir` (made, 0700, if missing);
@@ -133,7 +149,7 @@ fn writeOrFail(gpa: std.mem.Allocator, io: Io, dir: []const u8, url: []const u8,
     var d = try @import("../platform/paths.zig").createOpen(io, dir);
     defer d.close(io);
     const k = key(url);
-    const text = try std.fmt.allocPrint(gpa, version ++ "\n{s}\n{s}\n{d}\n", .{ clean(meta.etag), clean(meta.modified), meta.fresh_until });
+    const text = try std.fmt.allocPrint(gpa, version ++ "\n{s}\n{s}\n{d}\n{s}\n", .{ clean(meta.etag), clean(meta.modified), meta.fresh_until, &bodyHash(body) });
     defer gpa.free(text);
     try atomic(io, d, &(k ++ ".body".*), body);
     try atomic(io, d, &(k ++ ".meta".*), text);
@@ -167,6 +183,7 @@ test "#1130 asset cache: max-age gives a time it's fresh until; no-cache asks ev
     try testing.expect(m.store);
     try testing.expectEqual(0, metaOf(null, null, "max-age=60, no-cache", 1000).fresh_until);
     try testing.expectEqual(0, metaOf(null, null, "max-age=oops", 1000).fresh_until);
+    try testing.expectEqual(1060, metaOf(null, null, "max-age=60, x-note=\"no-cache\"", 1000).fresh_until);
     try testing.expect(!metaOf(null, null, "no-store", 0).store);
     try testing.expectEqualStrings("", metaOf("\"a\nb\"", null, null, 0).etag);
     const long: [max_validator + 1]u8 = @splat('x');
@@ -190,25 +207,29 @@ test "#1130 asset cache: a body and its meta kept and read back; another URL a m
     // Private to the user.
     var st: std.os.linux.Statx = undefined;
     var pb: [300]u8 = undefined;
-    const body_path = try std.fmt.bufPrintZ(&pb, "{s}/{s}.body", .{ dir, key(url) });
+    const body_path = try std.fmt.bufPrintSentinel(&pb, "{s}/{s}.body", .{ dir, key(url) }, 0);
     try testing.expectEqual(0, std.os.linux.statx(std.os.linux.AT.FDCWD, body_path, 0, .{ .MODE = true }, &st));
     try testing.expectEqual(0o600, st.mode & 0o777);
-    const dir_z = try std.fmt.bufPrintZ(&pb, "{s}", .{dir});
+    const dir_z = try std.fmt.bufPrintSentinel(&pb, "{s}", .{dir}, 0);
     try testing.expectEqual(0, std.os.linux.statx(std.os.linux.AT.FDCWD, dir_z, 0, .{ .MODE = true }, &st));
     try testing.expectEqual(0o700, st.mode & 0o777);
     try testing.expect((try read(testing.allocator, testing.io, dir, url, 3)) == null);
     // Nothing kept for no-store.
     write(testing.allocator, testing.io, dir, "https://example.org/c", "x", .{ .store = false });
     try testing.expect((try read(testing.allocator, testing.io, dir, "https://example.org/c", 64)) == null);
-    // A meta file that isn't ours: a miss.
     var sub = try tmp.dir.openDir(testing.io, "assets", .{});
     defer sub.close(testing.io);
+    // A body another response's meta doesn't name: a miss.
+    try sub.writeFile(testing.io, .{ .sub_path = &(key(url) ++ ".body".*), .data = "newer" });
+    try testing.expect((try read(testing.allocator, testing.io, dir, url, 64)) == null);
+    // A meta file that isn't ours: a miss.
     try sub.writeFile(testing.io, .{ .sub_path = &(key(url) ++ ".meta".*), .data = "zui-asset 1\n\"v1\"\n" });
     try testing.expect((try read(testing.allocator, testing.io, dir, url, 64)) == null);
 }
 
 test "#1130 asset cache: every prefix of a meta file reads or misses, never fails" {
-    const whole = version ++ "\n\"v\"\nWed\n12\n";
+    const hash: [64]u8 = @splat('a');
+    const whole = version ++ "\n\"v\"\nWed\n12\n" ++ hash ++ "\n";
     for (0..whole.len + 1) |n| _ = parse(whole[0..n]);
     try testing.expect(parse(whole) != null);
 }

@@ -40,7 +40,7 @@ pub const MediaPlayer = struct {
     /// The video the view plays: its own copy, freed after the view.
     video: ?*video.Video = null,
     /// The media the view was made for (`Media.id`).
-    media_id: u64 = 0,
+    media_id: ?u64 = null,
 
     pub const View = union(enum) {
         none,
@@ -69,7 +69,7 @@ pub const MediaPlayer = struct {
             p.gpa.destroy(v);
         }
         p.video = null;
-        p.media_id = 0;
+        p.media_id = null;
     }
 
     /// Its own copy of `v`, for the view to play.
@@ -118,7 +118,7 @@ pub fn mediaPlayer(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
             return .{ .shown = .nothing };
         },
         .ready => |m| {
-            if (m.id != p.media_id) {
+            if (p.media_id == null or m.id != p.media_id.?) {
                 p.release();
                 switch (m.value) {
                     .video => |*v| {
@@ -223,7 +223,7 @@ test "#1131: a video asset plays in the video player; loading is busy; a failure
     try testing.expect(s.mp.view == .video);
     // The same media again: the same view.
     try s.frame(.{ .ready = &m });
-    try testing.expectEqual(m.id, s.mp.media_id);
+    try testing.expectEqual(@as(?u64, m.id), s.mp.media_id);
     try s.frame(.{ .failed = .{ .err = error.HttpStatus, .status = 404 } });
     try testing.expectEqual(.nothing, s.last.shown);
     try testing.expect(s.mp.view == .none);

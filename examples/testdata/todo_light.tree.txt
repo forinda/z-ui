@@ -1,4 +1,4 @@
-heading[1] "Tasks" @12,12 58x25
+heading[1] "Tasks" @12,12 456x25
 text_input "What needs doing?" = "Call the bank" @12,49 372x25
 button "Add" @388,49 80x25
 checkbox "Buy milk" @12,86 456x25

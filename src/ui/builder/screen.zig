@@ -396,10 +396,14 @@ fn valuePtr(comptime T: type, comptime v: T) *const anyopaque {
     }.x);
 }
 
+fn styleEmpty(v: anytype) bool {
+    return if (@hasDecl(@TypeOf(v), "isEmpty")) v.isEmpty() else false;
+}
+
 /// Props a file doesn't hold: a style (a theme's work, and more types
 /// than std.zon's checks take), a label's highlight spans, a tab's icons.
 fn left_out(comptime name: []const u8) bool {
-    for ([_][]const u8{ "highlight", "icons", "spans", "shortcuts", "at", "pixels", "badge", "suffix", "icon", "actions", "select", "folds", "swatches", "min", "max", "today", "names", "spin", "asset", "media", "fallback" }) |o| if (std.mem.eql(u8, name, o)) return true;
+    for ([_][]const u8{ "highlight", "icons", "spans", "shortcuts", "at", "pixels", "badge", "suffix", "icon", "actions", "select", "folds", "swatches", "min", "max", "today", "names", "spin", "asset", "media", "fallback", "features" }) |o| if (std.mem.eql(u8, name, o)) return true;
     return false;
 }
 
@@ -506,7 +510,12 @@ fn make(comptime App: type, ui: *builder.Ui(App), app: *const App, slots: anytyp
             };
             const info = @typeInfo(Props(k)).@"struct";
             inline for (info.field_names) |name| {
-                if (comptime @hasField(@TypeOf(fp), name) and !std.mem.eql(u8, name, "asset")) node = node.set(@field(std.meta.FieldEnum(Props(k)), name), toProp(ui, @field(fp, name)));
+                if (comptime @hasField(@TypeOf(fp), name) and !std.mem.eql(u8, name, "asset")) {
+                    const v = toProp(ui, @field(fp, name));
+                    // An empty style leaves the kind's default (`.kinds`) in place.
+                    const keep = comptime std.mem.eql(u8, name, "style");
+                    if (!keep or !styleEmpty(v)) node = node.set(@field(std.meta.FieldEnum(Props(k)), name), v);
+                }
             }
             if (comptime @hasDecl(App, "Msg")) inline for (@typeInfo(builder.Event(k)).@"enum".field_names) |e| {
                 if (@field(fp, "on_" ++ e)) |m| node = node.on(@field(builder.Event(k), e), m);
@@ -654,7 +663,7 @@ pub const Problem = struct {
 /// more than `layout.max_tracks` tracks a side, `TooLarge`; nested past
 /// `max_depth` `TooDeep`, past `max_nodes` `TooManyNodes`.
 pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, problem: ?*Problem) LoadError!Loaded(App) {
-    @setEvalBranchQuota(100_000); // std.zon's checks of the screen's type
+    @setEvalBranchQuota(1_000_000); // std.zon's checks of the screen's type
     if (bytes.len > max_bytes) return error.TooLarge;
     var l: Loaded(App) = .{ .arena = .init(gpa), .screen = undefined };
     var kept = false;
@@ -784,7 +793,7 @@ fn known(v: anytype, comptime inf_ok: bool) bool {
 /// Writes `screen` as a file, fields in a fixed order, those at their
 /// defaults left out: what `load` reads back.
 pub fn write(screen: anytype, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    @setEvalBranchQuota(100_000); // std.zon's checks of the screen's type
+    @setEvalBranchQuota(1_000_000); // std.zon's checks of the screen's type
     // Recursive: as deep as it is (`load` bounds it).
     // ponytail: a loaded screen near `max_bytes` may write out past it
     // (floats as all their digits); a tool writing screens that size

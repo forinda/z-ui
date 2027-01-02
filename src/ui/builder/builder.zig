@@ -635,6 +635,9 @@ pub fn Ui(comptime App: type) type {
         beside_label: ?Rect = null,
         /// The first error a call hit.
         failed: ?anyerror = null,
+        /// Where its dialogs' ids start: the screen's, or a mounted
+        /// component's own path (two mounted copies, two dialogs).
+        base: u64 = root_path,
         /// A dock's or dock layout's panel being placed (`buildOne`'s
         /// `fill`): left at its fit height, it grows to the panel's (#1017).
         filling: ?*const Any = null,
@@ -1106,7 +1109,7 @@ pub fn Ui(comptime App: type) type {
             n.any.text = title;
             n.any.flag = ui.ptr(bool, "dialog", open);
             // Its state by the field it's bound to, wherever it's mounted.
-            n.any.path = std.hash.Wyhash.hash(root_path, @tagName(open));
+            n.any.path = std.hash.Wyhash.hash(ui.base, @tagName(open));
             return n;
         }
 
@@ -1961,17 +1964,19 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
-        /// #1133: mounts `c`, a component (`component.zig`: a struct with
-        /// `name`, `Msg`, `Event`, `update` and `view`), growing unless
-        /// sized: its `view` built in its rect, its widgets' ids under
-        /// this node's, its messages to its own `update`, and the events
-        /// that returns to `App.update` as `App.Msg`'s `tag` (checked at
-        /// compile time). Its state is `c.*`, the app's field: two
-        /// components of one type are two fields, kept apart.
-        pub fn component(ui: *Self, c: anytype, comptime tag: @EnumLiteral()) Of(.component) {
-            const P = @typeInfo(@TypeOf(c));
-            if (P != .pointer or P.pointer.size != .one or P.pointer.attrs.@"const") @compileError("builder: component takes a pointer to the component's state: ui.component(&app.field, ." ++ @tagName(tag) ++ ")");
-            const C = P.pointer.child;
+        /// #1133: mounts the component in the app's field `field` (its type
+        /// a struct with `name`, `Msg`, `Event`, `update` and `view`,
+        /// `component.zig`), growing unless sized: its `view` built in its
+        /// rect, its widgets' ids under this node's, its messages to its
+        /// own `update`, and the events that returns to `App.update` as
+        /// `App.Msg`'s variant of the same name (checked at compile time;
+        /// none needed when its `Event` is `void`). Two components of one
+        /// type are two fields, kept apart.
+        pub fn component(ui: *Self, comptime which: Field) Of(.component) {
+            const tag = @tagName(which);
+            const c = &@field(ui.app, tag);
+            const C = @TypeOf(c.*);
+            if (@typeInfo(C) != .@"struct") @compileError("builder: " ++ @typeName(App) ++ "." ++ tag ++ " is a " ++ @typeName(C) ++ ", not a component");
             const K = comp_contract.Component(C, Ui);
             comptime comp_contract.check(App, C, tag);
             if (C.Event != void and !sends) @compileError("builder: " ++ @typeName(App) ++ " hears " ++ @typeName(C) ++ "'s events: declare App.Msg and App.update");
@@ -1984,7 +1989,7 @@ pub fn Ui(comptime App: type) type {
                     fn build(ctx: *anyopaque, parent: *Self, r: Rect, path: u64) anyerror!void {
                         const state: *C = @ptrCast(@alignCast(ctx));
                         const f = parent.f;
-                        var sub: Ui(C) = .{ .f = f, .app = state };
+                        var sub: Ui(C) = .{ .f = f, .app = state, .base = path };
                         const top = C.view(state, &sub);
                         if (sub.failed) |e| return e;
                         if (top.any.dead) return;
@@ -2018,6 +2023,8 @@ pub fn Ui(comptime App: type) type {
                         }.lt);
                         for (sub.sent.items) |m| {
                             const ev = try K.update(state, m.msg);
+                            // Heard: a message sent once (a detach) isn't again.
+                            if (m.ack) |k| k.heard.* = k.value;
                             if (comptime C.Event != void and sends) if (ev) |e| try parent.sent.append(f.arena, .{ .at = m.at, .msg = comp_contract.hear(App, C, tag, e) });
                         }
                     }
@@ -2047,9 +2054,6 @@ pub fn Ui(comptime App: type) type {
                     fn build(ctx: *anyopaque, u: *Self, r: Rect, path: u64) anyerror!void {
                         const router: *T = @ptrCast(@alignCast(ctx));
                         const f = u.f;
-                        router.flush();
-                        router.sync();
-                        if (f.close_requested and router.canLeaveAll()) f.closeWindow();
                         var v = try w.beginNavigationView(f, @src(), r, &router.nav, .{ .key = path });
                         const top_depth = router.nav.len -| 1;
                         // Pages under the top keep their state while covered.
@@ -2103,6 +2107,11 @@ pub fn Ui(comptime App: type) type {
                             st.detail = true;
                             st.gen = router.generation;
                         }
+                        // Every layout: the router in step, a close let
+                        // through once every route lets go.
+                        router.flush();
+                        router.sync();
+                        if (f.close_requested and router.canLeaveAll()) f.closeWindow();
                         const narrow = r.w < p.fold_width * f.scale;
                         const side_path = childPath(path, null, .navigation_split, 1);
                         const detail_path = childPath(path, null, .navigation_split, 2);
@@ -2116,18 +2125,27 @@ pub fn Ui(comptime App: type) type {
                             return;
                         }
                         if (!st.detail) return buildSide(u, sidebar_fn, side_path, r);
-                        // Folded, the detail shown: at its root a Back of its
+                        // Folded, the detail shown: at its at_root a Back of its
                         // own to the sidebar (the router has none to pop).
-                        if (router.nav.len <= 1) {
+                        const at_root = router.nav.len <= 1;
+                        const focused_in = w.navigationWithin(f, if (f.input) |in| in.focused else .none, r);
+                        var back = false;
+                        if (at_root) {
                             const bar_h = w.controlHeight(f);
                             const bx = if (f.direction == .rtl) r.x + r.w - bar_h else r.x;
-                            var back = try w.iconButton(f, @src(), .{ .x = bx, .y = r.y, .w = bar_h, .h = bar_h }, @import("../icons/lucide.zig").chevron_left, "Back", .{ .key = path, .directional = true });
-                            for (f.events) |e| if (e == .key and e.key.pressed and !e.key.repeat and ((e.key.sym == .escape and !f.escape_taken) or (e.key.sym == .left and e.key.mods.alt))) {
+                            back = try w.iconButton(f, @src(), .{ .x = bx, .y = r.y, .w = bar_h, .h = bar_h }, @import("../icons/lucide.zig").chevron_left, "Back", .{ .key = path, .directional = true });
+                            if (focused_in) for (f.events) |e| if (e == .key and e.key.pressed and !e.key.repeat and e.key.sym == .left and e.key.mods.alt) {
                                 back = true;
                             };
-                            if (back) st.detail = false;
                         }
                         try buildDetail(u, router, detail_path, r);
+                        // Escape after the detail's own widgets: a popup
+                        // inside takes it first.
+                        if (at_root and focused_in and !f.escape_taken) for (f.events) |e| if (e == .key and e.key.pressed and !e.key.repeat and e.key.sym == .escape) {
+                            back = true;
+                            f.escape_taken = true;
+                        };
+                        if (back) st.detail = false;
                     }
 
                     fn buildSide(u: *Self, make: *const fn (*const App, *Self) Node, at: u64, r: Rect) anyerror!void {
@@ -2211,24 +2229,57 @@ pub fn Ui(comptime App: type) type {
             return true;
         }
 
+        const OtherDown = struct { down: bool = false };
+
+        /// Whether the pointer at `p` is on what `a` built at `r`: the
+        /// topmost region of last frame there (clips, transforms and
+        /// overlays as the primary button's routing sees them) is one of
+        /// `r`'s. Never inert or disabled.
+        fn pointOurs(f: *Frame, a: *Any, r: Rect, p: @import("../platform/event.zig").Event.Point) bool {
+            if (f.inert) return false;
+            switch (a.kind) {
+                inline else => |k| if (comptime @hasField(Props(k), "disabled")) {
+                    if (Of(k).propsOf(a).disabled) return false;
+                },
+            }
+            const inside = struct {
+                fn in(q: Rect, x: f32, y: f32) bool {
+                    return x >= q.x and y >= q.y and x < q.x + q.w and y < q.y + q.h;
+                }
+            }.in;
+            if (!inside(r, p.x, p.y)) return false;
+            const in = f.input orelse return true;
+            var i = in.regions.items.len;
+            while (i > 0) {
+                i -= 1;
+                const reg = in.regions.items[i];
+                if (reg.sense.within or !reg.hits(p)) continue;
+                return inside(r, reg.rect.x + reg.rect.w / 2, reg.rect.y + reg.rect.h / 2);
+            }
+            return true;
+        }
+
         /// #1138: a secondary or middle click over `a` (`onWith`'s
-        /// `.button`): pressed and let go inside `r`.
+        /// `.button`): pressed and let go on it, frames apart or not.
         fn otherClicks(ui: *Self, a: *Any, r: Rect) !void {
             const f = ui.f;
             inline for (0..2) |i| if (a.on[i]) |m| if (m.button != .primary) if (a.msgs[i]) |msg| {
                 // Kept alive while built, so `.once` holds.
                 if (m.once) _ = try onceState(f, a, i);
                 const want: @import("../platform/event.zig").Event.MouseButton = if (m.button == .secondary) .right else .middle;
-                var down = false;
-                for (f.events, 0..) |e, at| if (e == .pointer_button and e.pointer_button.button == want) {
-                    const b = e.pointer_button;
-                    const inside = b.x >= r.x and b.y >= r.y and b.x < r.x + r.w and b.y < r.y + r.h;
-                    if (b.pressed) down = inside else if (down and inside) {
-                        down = false;
-                        if (!ui.modsFit(m, at)) continue;
-                        if (m.once and !try ui.firstTime(a, i)) continue;
-                        try ui.send(msg, at);
-                    }
+                const st = try f.state(OtherDown, f.id(@src(), a.path ^ (i + 0x646f776e)));
+                for (f.events, 0..) |e, at| switch (e) {
+                    .pointer_button => |b| if (b.button == want) {
+                        const ours = pointOurs(f, a, r, .{ .x = b.x, .y = b.y });
+                        if (b.pressed) st.down = ours else if (st.down) {
+                            st.down = false;
+                            if (!ours or !ui.modsFit(m, at)) continue;
+                            if (m.once and !try ui.firstTime(a, i)) continue;
+                            try ui.send(msg, at);
+                        }
+                    },
+                    .pointer_leave => st.down = false,
+                    else => {},
                 };
             };
         }
@@ -2603,6 +2654,12 @@ pub fn Ui(comptime App: type) type {
         fn buildRow(ui: *Self, g: anytype, a: *Any) !void {
             const f = ui.f;
             const from = f.semantics.nodes.items.len;
+            const y0 = g.y;
+            // `.once` kept while built, as `buildKind` keeps it.
+            inline for (0..2) |i| if (a.on[i]) |m| if (m.once and m.button == .primary) {
+                _ = try onceState(f, a, i);
+            };
+            defer if (g.y > y0) ui.otherClicks(a, .{ .x = g.rect.x, .y = y0, .w = g.rect.w, .h = g.y - y0 }) catch |e| ui.fail(e);
             switch (a.kind) {
                 inline .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => |k| {
                     const p = Of(k).propsOf(a);
@@ -2659,10 +2716,17 @@ pub fn Ui(comptime App: type) type {
             inline for (0..2) |i| if (a.on[i]) |m| if (m.once and m.button == .primary) {
                 _ = try onceState(f, a, i);
             };
-            if (builtin.mode == .debug and (r.w < 1 or r.h < 1)) switch (a.kind) {
+            // A window the user made tiny leaves widgets no room: that's
+            // its size, not the screen's doing.
+            const roomy = f.client.w >= 200 * f.scale and f.client.h >= 100 * f.scale;
+            if (builtin.mode == .debug and roomy and (r.w < 1 or r.h < 1)) switch (a.kind) {
                 // #1141: a widget its parent left no room: drawn nowhere,
                 // taking no click, with nothing said of why.
                 .row, .column, .grid, .dialog, .separator, .custom, .component, .navigation, .navigation_split => {},
+                // No room of their own by design: dialogs and toasts over
+                // the window, a hidden menu bar, a summary with nothing to
+                // say, a bar not revealed.
+                .about_dialog, .preferences_dialog, .shortcuts_dialog, .palette, .toasts, .menu_bar, .form_errors, .info_bar => {},
                 .label => if (a.text.len > 0) f.devWarn(.no_room, a.path, a.text, "a label {d}x{d} px", .{ r.w, r.h }),
                 else => f.devWarn(.no_room, a.path, a.text, "a {t} {d}x{d} px", .{ a.kind, r.w, r.h }),
             };
@@ -2743,9 +2807,11 @@ pub fn Ui(comptime App: type) type {
                             const shown = @min(a.index.?.*, a.labels.len -| 1);
                             // #1134: the pages not shown keep their widgets'
                             // state (scroll, selection) until shown again.
-                            for (a.kids.items, 0..) |kid, i| if (kid != page) try f.retain(pageScope(a.path, i));
+                            // A keyed page by its key, as its widgets' ids: a
+                            // reorder keeps its state.
+                            for (a.kids.items, 0..) |kid, i| if (kid != page) try f.retain(pageScope(a.path, if (keyOf(kid)) |pk| pk ^ (1 << 63) else i));
                             const at = std.mem.indexOfScalar(*Any, a.kids.items, page).?;
-                            try f.beginRetained(pageScope(a.path, at));
+                            try f.beginRetained(pageScope(a.path, if (keyOf(page)) |pk| pk ^ (1 << 63) else at));
                             defer f.endRetained();
                             try f.beginNode(.{ .id = panel_id, .role = .tab_panel, .label = if (shown < a.labels.len) a.labels[shown] else "", .bounds = l.rect(page.node) });
                             defer f.endNode();
@@ -3074,6 +3140,8 @@ pub fn Ui(comptime App: type) type {
                             if (res.pressed) try ui.sendOn(a, 0, eventAt(f, from, .activate));
                         },
                         .context_menu => {
+                            if (p.clip) try beginClip(f, r, 0);
+                            defer if (p.clip) endClip(f);
                             for (a.kids.items) |kid| {
                                 if (kid.kind == .dialog) continue; // built last
                                 try ui.build(l, kid);
@@ -3500,7 +3568,7 @@ const Counter = struct {
         }
     }
     fn screen(app: *const Counter, ui: *Ui(Counter)) void {
-        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .xl).mount(.{
+        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .xl).set(.cross_align, .start).mount(.{
             ui.label(ui.fmt("Clicked {d} times.", .{app.clicks})).set(.role, .title),
             ui.button("Click me").set(.kind, .primary).on(.click, .clicked),
         });
@@ -6146,11 +6214,10 @@ const Host1133 = struct {
             .right => |e| try app.heard.append(testing.allocator, e.reached + 100),
         }
     }
-    fn screen(app: *const Host1133, ui: *Ui(Host1133)) void {
-        const a: *Host1133 = @constCast(app);
+    fn screen(_: *const Host1133, ui: *Ui(Host1133)) void {
         _ = ui.root().mount(.{ui.row().set(.width, .grow).set(.height, .grow).mount(.{
-            ui.component(&a.left, .left),
-            ui.component(&a.right, .right),
+            ui.component(.left),
+            ui.component(.right),
         })});
     }
 };
@@ -6216,12 +6283,11 @@ const Scoped1134 = struct {
     pub fn update(app: *Scoped1134, msg: Msg) void {
         if (msg == .action) app.app_heard += 1;
     }
-    fn screen(app: *const Scoped1134, ui: *Ui(Scoped1134)) void {
-        const s: *Scoped1134 = @constCast(app);
+    fn screen(_: *const Scoped1134, ui: *Ui(Scoped1134)) void {
         ui.actions(&app_actions);
         _ = ui.root().mount(.{
             ui.button("Outside").on(.click, .noop),
-            ui.row().set(.height, .fixed(60)).mount(.{ ui.component(&s.a, .none), ui.component(&s.b, .none) }),
+            ui.row().set(.height, .fixed(60)).mount(.{ ui.component(.a), ui.component(.b) }),
         });
     }
 };

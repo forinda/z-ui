@@ -51,6 +51,9 @@ pub const App = struct {
     /// Gallery, Listen, Watch.
     tab: usize = 0,
     following: bool = false,
+    /// Where the players' sound goes (`builder.mediaPlayer` reads it);
+    /// none: they say so.
+    audio: ?*zui.Audio = null,
     /// The media players' state (`builder.mediaPlayer`).
     sound: ?zui.widgets.MediaPlayer = null,
     video: ?zui.widgets.MediaPlayer = null,
@@ -141,9 +144,26 @@ pub fn main(init: std.process.Init) !void {
     var styles = try zui.Styles.load(gpa, styles_file, null);
     defer styles.deinit();
     ui.styles = &styles;
-    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "gallery", null);
+    const env = init.environ_map;
+    var window = try zui.Window.openFromEnv(gpa, env, "gallery", null);
     defer window.close();
-    var app: App = .{ .gpa = gpa };
+    // The sound server's thread wakes the window as it comes and goes.
+    const wake = struct {
+        fn wake(ctx: *anyopaque) void {
+            zui.Ui.wake(@ptrCast(@alignCast(ctx)));
+        }
+    }.wake;
+    var audio: zui.Audio = .init(gpa, .{ .name = "Gallery", .app_id = "org.forinda.zui.Gallery", .on_status = .{ .ctx = &ui, .call = wake }, .env = .{
+        .pulse_server = env.get("PULSE_SERVER"),
+        .pulse_runtime_path = env.get("PULSE_RUNTIME_PATH"),
+        .xdg_runtime_dir = env.get("XDG_RUNTIME_DIR"),
+        .pulse_cookie = env.get("PULSE_COOKIE"),
+        .xdg_config_home = env.get("XDG_CONFIG_HOME"),
+        .home = env.get("HOME"),
+    } });
+    audio.start();
+    defer audio.deinit(); // after the players (deferred later, freed first)
+    var app: App = .{ .gpa = gpa, .audio = &audio };
     defer app.deinit();
     try ui.run(init.io, &window, &app, App.build);
 }
@@ -240,7 +260,10 @@ test "gallery: a tile hovered lights its caption; Follow toggles; Listen shows t
     var s: Setup = undefined;
     try s.init();
     defer s.deinit();
-    var app: App = .{ .gpa = gpa, .sources = local };
+    var audio: zui.Audio = .init(gpa, .{ .backend = .manual });
+    defer audio.deinit();
+    audio.start();
+    var app: App = .{ .gpa = gpa, .sources = local, .audio = &audio };
     defer app.deinit();
     try s.warm(&app);
     var w1: zui.headless.Window = try .open(gpa, 720, 760, 1);
@@ -282,5 +305,7 @@ test "gallery: a tile hovered lights its caption; Follow toggles; Listen shows t
     var w5: zui.headless.Window = try .open(gpa, 720, 760, 1);
     defer w5.close();
     try s.run(&w5, &app);
-    _ = try zui.testing.Finder.of(&s.ui).one(.{ .label = "Rain" });
+    // Loaded and playable: the sound's own player, its Play button.
+    try testing.expect(app.sound.?.view == .sound);
+    _ = try zui.testing.Finder.of(&s.ui).one(.{ .role = .button, .label = "Play" });
 }

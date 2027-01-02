@@ -641,7 +641,12 @@ fn answered(a: *Assets, e: *Entry, result: Net.Error!Net.Response) bool {
         } };
         return true;
     };
-    if (resp.status == 304 and e.media != null) return false; // the kept copy is current
+    if (resp.status == 304) {
+        if (e.media != null) return false; // the kept copy is current
+        // Evicted meanwhile: asked again, with no validators now.
+        r.queued = true;
+        return false;
+    }
     if (!resp.ok()) {
         log.info("asset {f}: the server answered {d}", .{ Redacted{ .name = e.name }, resp.status });
         if (e.media != null) return false;
@@ -924,6 +929,13 @@ fn fileIo(a: *Assets) Io {
 /// Takes the jobs that landed into their assets, keeping within the
 /// budget; whether any did (a frame is built for them).
 pub fn poll(a: *Assets) bool {
+    return a.pollAt(a.now_ms);
+}
+
+/// `poll` at the loop's clock `now_ms`: requests it starts (queued ones,
+/// a cache's misses) timed from now, not the last frame that read one.
+pub fn pollAt(a: *Assets, now_ms: u64) bool {
+    a.now_ms = @max(a.now_ms, now_ms);
     a.freeRetired();
     var changed = a.take(null);
     changed = a.takeAnswers() or changed;

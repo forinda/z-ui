@@ -74,7 +74,10 @@ pub fn startScreen(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 
     // The actions, a row of buttons; the first focused as it first shows.
     const First = struct { shown: bool = false };
-    const first = try f.state(First, id);
+    const first = f.state(First, id) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateTypeMismatch => unreachable, // a key of its own
+    };
     var bx = x;
     const ch = common.controlHeight(f);
     for (opts.actions, 0..) |a, i| {
@@ -122,7 +125,8 @@ fn section(f: *Ui.Frame, id: @import("../core/id.zig").Id, heading: []const u8, 
         if (common.activated(f, rid, in)) chosen.* = i;
         const radius = @round(f.theme.radii.md * s);
         try f.draw(.{ .rect = .{ .bounds = r, .color = try common.hoverFill(f, rid, in), .radius = .all(radius) } });
-        try f.describe(.{ .id = rid, .role = .list_item, .label = e.name, .description = e.detail, .bounds = r });
+        try f.describe(.{ .id = rid, .role = .list_item, .label = e.name, .bounds = r });
+        if (e.detail.len > 0) try f.describeBy(rid, e.detail);
         // Its name over where it is.
         const pad = @round(f.theme.spacing.md * s);
         const line = @round(row_h / 2);

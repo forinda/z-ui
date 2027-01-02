@@ -501,6 +501,10 @@ counts: counts_.Counts,
 /// #1149: where `zui dev`'s restart state goes (`ZUI_DEBUG=dev`), owned;
 /// empty when not started so.
 dev_state_path: []u8 = &.{},
+/// #1149: the focus `zui dev` saved, given once a frame built a region of
+/// it (none has any before the first); dropped after `dev_focus_frames`.
+dev_focus: ?Id = null,
+dev_focus_frames: u8 = 0,
 /// #1146: the inspector's pick mode (the debug server's `inspect`).
 inspector: inspect_.Inspector,
 /// #1144: the profile being taken (`Profile.start`, the debug server's
@@ -965,6 +969,10 @@ const PerWindow = struct {
     debug_focus: Id = .none,
     debug_focus_found: bool = false,
     reads: reactive.Reads,
+    /// #1138: each window's input method its own.
+    composing: bool = false,
+    /// #1143: each window's buffers cleared of the overlay on their own.
+    overlay_clear: u8 = 0,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa), .reads = .{ .gpa = gpa } };
@@ -3838,7 +3846,7 @@ fn restoreDev(ui: *Ui, io: std.Io) void {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, ui.dev_state_path, ui.gpa, .limited(dev_state.max_bytes)) catch return;
     defer ui.gpa.free(bytes);
     const st = dev_state.parse(bytes);
-    if (st.focus) |id| ui.input.focused = id;
+    ui.dev_focus = st.focus;
     for (st.scroll_ids[0..st.len], st.scrolls[0..st.len]) |id, xy| {
         const sc = ui.store.get(scroll_.Scroll, id) catch continue;
         sc.x = xy[0];
@@ -4943,7 +4951,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Assets that landed: any window may draw them (#880). A stepped
         // clock waits for what started, so it lands in this turn.
         if (!@hasField(W, "wake_fd") and !@hasField(W, "wake_event")) ui.assets.settle();
-        if (ui.assets.poll()) {
+        if (ui.assets.pollAt(@intCast(@max(ui.clock_ms, 0)))) {
             main.touch();
             ui.markOthers(null);
         }
@@ -5860,6 +5868,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
         var acted = tookInput(&f);
+        // Why: every build's answers, before a rebuild without them.
+        var why = reasonsOf(&f);
         // Events held back for frames of their own (one click a frame,
         // #534): built now, routed where the widgets were shown, and
         // only the last shown, with the first window request asked.
@@ -5869,6 +5879,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             quit = f.close_window;
             acted = acted or tookInput(&f);
+            why = why.with(reasonsOf(&f));
             if (held_request == null) held_request = f.window_request;
             if (f.foreign_activate) |id| held_activate = id;
         }
@@ -5917,7 +5928,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         ui.drawn_glyphs = glyphs_now;
         const overlaid = ui.overlay.on();
         const area = try ui.damage.next(ui.gpa, f.list.commands.items, px.buffer, px.width, px.height, .{
-            .force = window.needsCommit() or glyphs_changed or ui.overlay_clear > 0,
+            .force = window.needsCommit() or glyphs_changed or overlaid or ui.overlay_clear > 0,
             .fonts = ui.glyphs.fonts.items,
         });
         // #1143: under an overlay the whole frame is drawn and shown (the
@@ -5974,7 +5985,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             if (!ui.splash) for (ui.windows.open.items) |x| if (x.state.splash) {
                 x.close_now = true;
             };
-            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = f.layout_ns, .reasons = loop.why.with(reasonsOf(&f)), .window = @backingInt(ui.building), .runs_shaped = @intCast(@min(ui.runs.misses -| runs_before, std.math.maxInt(u32))), .images_averaged = @intCast(@min(ui.images.misses -| images_before, std.math.maxInt(u32))), .filtered = ui.debug != null and filteredList(f.list.commands.items) };
+            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3), .layout_ns = f.layout_ns, .reasons = loop.why.with(why.with(reasonsOf(&f))), .window = @backingInt(ui.building), .runs_shaped = @intCast(@min(ui.runs.misses -| runs_before, std.math.maxInt(u32))), .images_averaged = @intCast(@min(ui.images.misses -| images_before, std.math.maxInt(u32))), .filtered = ui.debug != null and filteredList(f.list.commands.items) };
             loop.why = .{};
             if (ui.inspector.on and is_main) ui.inspector.shownFrame();
             ui.frame_times.add(ui.last_frame);
@@ -6643,6 +6654,15 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     if (!ui.hold_events) ui.input.split = rest;
     ui.input.now_ms = ui.clock_ms;
     ui.input.beginFrame(targets, events, before, scale_before, scale, held);
+    if (ui.dev_focus) |id| {
+        for (ui.input.regions.items) |reg| if (reg.id == id) {
+            ui.input.focused = id;
+            ui.dev_focus = null;
+            break;
+        };
+        ui.dev_focus_frames += 1;
+        if (ui.dev_focus_frames > 4) ui.dev_focus = null;
+    }
     // Drags from other apps start and end as the platform says.
     ui.drags.over = false;
     ui.drags.chosen = null;

@@ -308,12 +308,14 @@ pub const Keyframes = struct {
     /// At most this many stops are read (`ponytail:` a track is short).
     pub const max_stops = 16;
 
-    /// The value where it rests: the last stop's once played, the first's
-    /// when it repeats forever (and before it starts).
+    /// The value where it rests: where it ends once played (an
+    /// alternate one's even count of cycles back at the first stop), the
+    /// first's when it repeats forever (and before it starts).
     pub fn rest(k: Keyframes) f32 {
         const n = @min(k.stops.len, max_stops);
         if (n == 0) return 0;
-        return if (k.iterations == 0) k.stops[0].value else k.stops[n - 1].value;
+        const back = k.iterations == 0 or (k.alternate and @mod(k.iterations, 2) == 0);
+        return if (back) k.stops[0].value else k.stops[n - 1].value;
     }
 
     /// Its value `elapsed_ms` after it began, and whether it's still
@@ -432,6 +434,9 @@ test "#1155: keyframes through their stops, repeated, alternate, delayed; determ
     try testing.expectApproxEqAbs(@as(f32, 7.5), alt.at(125).value, 1e-4);
     try testing.expectEqual(@as(f32, 0), alt.at(300).value);
     try testing.expectEqual(@as(f32, 1), presets.pulse.rest());
+    // An alternate track of two cycles rests where `at` ends: back at 0.
+    const there_and_back: Keyframes = .{ .stops = &.{ .{ .at = 0, .value = 0 }, .{ .at = 1, .value = 10 } }, .ms = 100, .iterations = 2, .alternate = true };
+    try testing.expectEqual(there_and_back.at(1000).value, there_and_back.rest());
     try testing.expect(presets.pulse.at(1_000_000).moving);
     const none: Keyframes = .{ .stops = &.{}, .ms = 100 };
     try testing.expectEqual(@as(f32, 0), none.at(10).value);

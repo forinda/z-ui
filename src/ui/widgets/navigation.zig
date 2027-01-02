@@ -173,7 +173,7 @@ pub const NavigationView = struct {
 
 /// Whether `id` had a region last frame within `rect` (overlapping it:
 /// a page still sliding in is partly out).
-fn within(f: *const Ui.Frame, id: Id, rect: Rect) bool {
+pub fn within(f: *const Ui.Frame, id: Id, rect: Rect) bool {
     const in = f.input orelse return false;
     if (id == .none) return false;
     for (in.regions.items) |reg| if (reg.id == id) {
