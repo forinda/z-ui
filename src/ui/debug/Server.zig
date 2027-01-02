@@ -16,8 +16,8 @@
 //! - `type {text}`: text events, as a keyboard or input method sends.
 //! - `key {key, mods?}`: a key press and release (`zui.Key` names;
 //!   `mods` of "ctrl", "shift", "alt", "super"). No text comes with it.
-//! - `scroll {x, y, dx?, dy?}`: pointer moves there, then a scroll by
-//!   (dx, dy) pixels.
+//! - `scroll {x, y, dx?, dy?, mods?}`: pointer moves there, then a scroll
+//!   by (dx, dy) pixels with `mods` held, as `key`'s (Ctrl+wheel zooms).
 //! - `audit` → the next frame's accessibility findings
 //!   (`zui.testing.audit`, #684): `[{rule, criterion, role, label,
 //!   bounds, detail}]`, an empty array when it found nothing.
@@ -1474,14 +1474,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     } else if (std.mem.eql(u8, m, "key")) {
         const name = string(params, "key") orelse return s.invalid(client, id);
         const k = std.meta.stringToEnum(keys.Key, name) orelse return s.invalid(client, id);
-        var mods: keys.Mods = .{};
-        if (params) |p| if (p.get("mods")) |list| {
-            if (list != .array) return s.invalid(client, id);
-            for (list.array.items) |v| {
-                if (v != .string) return s.invalid(client, id);
-                if (std.mem.eql(u8, v.string, "ctrl")) mods.ctrl = true else if (std.mem.eql(u8, v.string, "shift")) mods.shift = true else if (std.mem.eql(u8, v.string, "alt")) mods.alt = true else if (std.mem.eql(u8, v.string, "super")) mods.super = true else return s.invalid(client, id);
-            }
-        };
+        const mods = modsOf(params) orelse return s.invalid(client, id);
         window.inject(.{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = true } });
         window.inject(.{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = false } });
     } else if (std.mem.eql(u8, m, "scroll")) {
@@ -1489,8 +1482,9 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         const y = number(params, "y") orelse return s.invalid(client, id);
         const dx = if (has(params, "dx")) number(params, "dx") orelse return s.invalid(client, id) else 0;
         const dy = if (has(params, "dy")) number(params, "dy") orelse return s.invalid(client, id) else 0;
+        const mods = modsOf(params) orelse return s.invalid(client, id);
         window.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
-        window.inject(.{ .scroll = .{ .x = dx, .y = dy, .source = .continuous } });
+        window.inject(.{ .scroll = .{ .x = dx, .y = dy, .source = .continuous, .mods = mods } });
     } else {
         try s.replyError(client, id, -32601, "method not found");
         return false;
@@ -1498,6 +1492,20 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     s.wrote(client);
     try s.replyResult(client, id, true);
     return true;
+}
+
+/// `params.mods`, `key`'s and `scroll`'s: an array of "ctrl", "shift",
+/// "alt", "super"; none held when absent; null when it's anything else.
+fn modsOf(params: ?std.json.ObjectMap) ?keys.Mods {
+    var mods: keys.Mods = .{};
+    const p = params orelse return mods;
+    const list = p.get("mods") orelse return mods;
+    if (list != .array) return null;
+    for (list.array.items) |v| {
+        if (v != .string) return null;
+        if (std.mem.eql(u8, v.string, "ctrl")) mods.ctrl = true else if (std.mem.eql(u8, v.string, "shift")) mods.shift = true else if (std.mem.eql(u8, v.string, "alt")) mods.alt = true else if (std.mem.eql(u8, v.string, "super")) mods.super = true else return null;
+    }
+    return mods;
 }
 
 /// An app's method (#1027): its params checked, its handler run on this

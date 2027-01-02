@@ -20,6 +20,8 @@ const App = struct {
     typed_len: usize = 0,
     keys: u32 = 0,
     scrolls: u32 = 0,
+    /// The modifiers the last scroll came with.
+    scroll_mods: @import("../platform/key.zig").Mods = .{},
     /// Always another frame, each different: never idle.
     animate: bool = false,
     tick: u8 = 0,
@@ -43,7 +45,10 @@ const App = struct {
             .key => |k| if (k.pressed and k.sym == .enter and k.mods.ctrl) {
                 app.keys += 1;
             },
-            .scroll => app.scrolls += 1,
+            .scroll => |sc| {
+                app.scrolls += 1;
+                app.scroll_mods = sc.mods;
+            },
             else => {},
         };
         try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .color = .hex(0xff0000 | @as(u24, app.tick)) } });
@@ -333,6 +338,27 @@ test "screenshot and wait_idle are answered while the window can't draw (hidden)
     try testing.expect((try s.reply(arena)).object.get("result").?.object.get("png") != null);
     try testing.expectEqual(3, (try s.reply(arena)).object.get("id").?.integer);
     try testing.expectEqual(1, s.app.keys);
+}
+
+test "scroll carries modifiers, as key does: Ctrl+wheel reaches the app with Ctrl held; a name it doesn't know is refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try s.run();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"scroll\",\"params\":{\"x\":2,\"y\":2,\"dy\":-30,\"mods\":[\"ctrl\",\"shift\"]}}");
+    try s.run();
+    try testing.expect((try s.reply(arena)).object.get("result") != null);
+    try testing.expectEqual(1, s.app.scrolls);
+    try testing.expect(s.app.scroll_mods.ctrl and s.app.scroll_mods.shift and !s.app.scroll_mods.alt);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"scroll\",\"params\":{\"x\":2,\"y\":2,\"dy\":5,\"mods\":[\"hyper\"]}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"scroll\",\"params\":{\"x\":2,\"y\":2,\"dy\":5,\"mods\":\"ctrl\"}}");
+    try s.run();
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(1, s.app.scrolls);
 }
 
 test "bad scroll amounts are refused" {

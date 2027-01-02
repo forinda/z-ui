@@ -275,6 +275,22 @@ test "#945 scroll: a target and dy, dx after" {
     }
 }
 
+test "scroll -m: modifiers held as it scrolls (Ctrl+wheel); one it doesn't know a usage error" {
+    var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{} };
+    defer fake.deinit();
+    {
+        var r = runIn(&fake, &one, &.{ "scroll", "-m", "ctrl+shift", "1,2", "-40" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try testing.expectEqualStrings("{\"x\":1,\"y\":2,\"dx\":0,\"dy\":-40,\"mods\":[\"ctrl\",\"shift\"]}", fake.only("scroll").?.params);
+    }
+    {
+        var r = runIn(&fake, &one, &.{ "scroll", "-m", "hyper", "1,2", "-40" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 2), r.code);
+    }
+}
+
 test "#945 key, type, action, wait: their params" {
     var fake: Fake = .{ .gpa = testing.allocator };
     defer fake.deinit();
