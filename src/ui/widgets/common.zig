@@ -255,8 +255,7 @@ pub const Styled = struct {
 /// widget says of itself.
 /// Held is held and over it: a press dragged off shows it no more.
 pub fn stateOf(f: *const Ui.Frame, i: Interaction, disabled: bool, checked: bool) Style.State {
-    const g = f.groupState();
-    return .{ .hover = i.hovered and !disabled, .pressed = i.active and i.hovered and !disabled, .focused = i.focused and f.focusVisible(), .disabled = disabled, .checked = checked, .group_hover = g.hover and !disabled, .group_focus = g.focus_within and !disabled };
+    return .{ .hover = i.hovered and !disabled, .pressed = i.active and i.hovered and !disabled, .focused = i.focused and f.focusVisible(), .disabled = disabled, .checked = checked };
 }
 
 /// Starts a widget's style (#952, #953): `style` in state `st`
@@ -305,7 +304,14 @@ pub fn beginPart(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State
     return begin(f, id, rect, own, st);
 }
 
-fn begin(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State) error{OutOfMemory}!Styled {
+fn begin(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st_given: Style.State) error{OutOfMemory}!Styled {
+    // #1154: the group it's built in, whatever state the widget worked out.
+    var st = st_given;
+    const g = f.groupState();
+    if (!st.disabled) {
+        st.group_hover = st.group_hover or g.hover;
+        st.group_focus = st.group_focus or g.focus_within;
+    }
     var r = style.resolve(st);
     var easing = false;
     if (style.transition) |tr| if (id != .none) {

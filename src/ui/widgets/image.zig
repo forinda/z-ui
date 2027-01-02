@@ -16,6 +16,7 @@
 //! Spec: https://www.w3.org/TR/css-images-3/#the-object-fit
 
 const std = @import("std");
+const path = @import("../render/path.zig");
 const Ui = @import("../core/Ui.zig");
 const DrawList = @import("../render/DrawList.zig");
 const Rect = DrawList.Rect;
@@ -34,6 +35,9 @@ pub const Fit = enum { contain, cover, fill };
 pub const Options = struct {
     fit: Fit = .contain,
     filter: DrawList.Filter = .linear,
+    /// #1157: corners rounded by this (logical px; half the side a
+    /// circle: an avatar): the picture clipped to them.
+    radius: f32 = 0,
     /// What it shows, for the semantic tree; empty for decoration.
     label: []const u8 = "",
     /// Tells apart animations built by the same call (in a loop).
@@ -75,6 +79,16 @@ pub fn image(f: *Ui.Frame, rect: Rect, px: Pixels, opts: Options) error{OutOfMem
     if (px.width == 0 or px.height == 0 or px.pixels.len / px.width < px.height) return;
     const to = fitted(rect, @floatFromInt(px.width), @floatFromInt(px.height), opts.fit);
     const cmd: DrawList.Command = .{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = opts.filter } };
+    const r = if (opts.radius > 0 and std.math.isFinite(opts.radius)) @min(opts.radius * f.scale, @min(rect.w, rect.h) / 2) else 0;
+    if (r > 0) {
+        // Clipped to the rounded box (the cover's overflow with it).
+        const buf = try f.arena.create([18]path.Segment);
+        const clip: path.Path = .{ .segments = path.roundedRect(buf, rect, .all(r)), .paint = .{ .solid = .hex(0xffffff) } };
+        try f.draw(.{ .push_group = .{ .bounds = rect, .clip = clip } });
+        try f.draw(cmd);
+        try f.draw(.pop_group);
+        return;
+    }
     if (opts.fit == .cover) {
         try f.draw(.{ .push_clip = rect });
         try f.draw(cmd);
@@ -83,6 +97,24 @@ pub fn image(f: *Ui.Frame, rect: Rect, px: Pixels, opts: Options) error{OutOfMem
 }
 
 const testing = std.testing;
+
+test "#1157: a rounded picture is clipped to its rounded box; a radius past half the side a circle" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const px: [8]u32 = @splat(0xffffffff);
+    const img: Pixels = .{ .pixels = &px, .width = 4, .height = 2 };
+    const rect: Rect = .{ .x = 0, .y = 0, .w = 40, .h = 40 };
+    var f = try ui.begin(100, 100, 1);
+    try image(&f, rect, img, .{ .fit = .cover, .radius = 100 });
+    const c = f.list.commands.items;
+    try testing.expectEqual(rect, c[0].push_group.bounds);
+    try testing.expect(c[0].push_group.clip != null);
+    try testing.expect(c[1] == .image);
+    try testing.expect(c[2] == .pop_group);
+    f = try ui.begin(100, 100, 1);
+    try image(&f, rect, img, .{ .radius = std.math.nan(f32) });
+    try testing.expect(f.list.commands.items[0] == .image);
+}
 
 test "contain fits the whole image, centered; fill stretches it; cover fills and clips" {
     var ui = Ui.init(testing.allocator);

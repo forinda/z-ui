@@ -46,6 +46,7 @@ const comp_contract = @import("component.zig");
 const Ui_ = @import("../core/Ui.zig");
 const Frame = Ui_.Frame;
 const layout = @import("../core/layout.zig");
+const vpath = @import("../render/path.zig");
 
 /// `l.solve(r)`, its time added to the frame's `layout_ns` (#1142)
 /// while `run`'s Io is there to read the clock.
@@ -273,6 +274,10 @@ pub const Container = struct {
     padding: Padding = .{},
     gap: Space = .{ .pixels = 0 },
     cut: bool = false,
+    /// #1157: what's inside drawn and pointed at only within it (CSS's
+    /// `overflow: hidden`): a panel's rounded box (its radius), a row's or
+    /// column's rect. An avatar's square picture in a round ring.
+    clip: bool = false,
 };
 
 /// #1136: a split navigation's own.
@@ -2488,6 +2493,26 @@ pub fn Ui(comptime App: type) type {
             }
         }
 
+        /// #1157: a container's inside clipped to `r` with corners `radius`
+        /// (pixels): drawn through a group clipped by the rounded box, the
+        /// pointer by an input clip.
+        fn beginClip(f: *Frame, r: @import("../render/DrawList.zig").Rect, radius: f32) !void {
+            const buf = try f.arena.create([18]vpath.Segment);
+            const rr = @max(0, @min(radius, @min(r.w, r.h) / 2));
+            try f.draw(.{ .push_group = .{ .bounds = r, .clip = .{ .segments = vpath.roundedRect(buf, r, .all(rr)), .paint = .{ .solid = .hex(0xffffff) } } } });
+            f.pushInputClip(r) catch |e| {
+                try f.draw(.pop_group);
+                return e;
+            };
+        }
+
+        fn endClip(f: *Frame) void {
+            f.popInputClip();
+            f.draw(.pop_group) catch {
+                f.out_of_memory = true;
+            };
+        }
+
         fn isRow(k: Kind) bool {
             return switch (k) {
                 .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => true,
@@ -2658,6 +2683,8 @@ pub fn Ui(comptime App: type) type {
                                     }
                                 }.lt);
                             }
+                            if (p.clip) try beginClip(f, r, 0);
+                            defer if (p.clip) endClip(f);
                             for (kids) |kid| {
                                 if (kid.kind == .dialog) continue; // built last
                                 const kr = l.rect(kid.node);
@@ -2896,7 +2923,11 @@ pub fn Ui(comptime App: type) type {
                             const v = try w.beginPanel(f, r, o);
                             // Its inside failing: its node and style closed.
                             errdefer v.end();
+                            // Within the box it drew (its style's radius, pushed).
+                            if (p.clip) try beginClip(f, r, f.theme.radii.md * f.scale);
+                            errdefer if (p.clip) endClip(f);
                             _ = try ui.buildRoom(a, a.kids.items, v.rect, false);
+                            if (p.clip) endClip(f);
                             v.end();
                         },
                         .split => {
@@ -3397,7 +3428,7 @@ fn drawPicture(f: *Frame, r: Rect, st: Asset, p: anytype, path: u64) !void {
         },
         .ready => |m| {
             const fit: w.Fit = if (@hasField(P, "fit")) p.fit else .contain;
-            const opts: w.ImageOptions = .{ .fit = fit, .label = label_, .key = path, .filter = if (@hasField(P, "filter")) p.filter else .linear };
+            const opts: w.ImageOptions = .{ .fit = fit, .label = label_, .key = path, .filter = if (@hasField(P, "filter")) p.filter else .linear, .radius = if (@hasField(P, "radius")) p.radius else 0 };
             switch (m.value) {
                 .image => |img| try w.image(f, r, .{ .pixels = img.pixels, .width = img.width, .height = img.height }, opts),
                 .animation => |*an| try w.animation(f, @src(), r, an, opts),
@@ -6461,4 +6492,34 @@ test "#1138: .onWith holds a message to its modifiers, exact or at least; a righ
         try f.end();
     }
     try testing.expectEqual(1, app.first);
+}
+
+test "builder #1157: a container's clip: its inside drawn in a group clipped to its box and pointed at only within it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const App = struct {
+        pub const Msg = enum { hit };
+        hits: u32 = 0,
+        pub fn update(app: *@This(), msg: Msg) void {
+            _ = msg;
+            app.hits += 1;
+        }
+        fn screen(_: *const @This(), ui: *Ui(@This())) void {
+            _ = ui.root().mount(.{
+                ui.column().set(.clip, true).set(.width, .fixed(40)).set(.height, .fixed(20)).mount(.{
+                    ui.button("Wide").set(.width, .fixed(120)).set(.height, .fixed(20)).on(.click, .hit),
+                }),
+            });
+        }
+    };
+    var app: App = .{};
+    var f = try t.frame(200, 100, 1);
+    try render(&f, &app, App.screen);
+    var groups: usize = 0;
+    for (f.list.commands.items) |c| groups += @intFromBool(c == .push_group and c.push_group.clip != null);
+    try testing.expect(groups >= 1);
+    const in = f.input.?;
+    for (in.next.items) |r| try testing.expect(r.rect.x + r.rect.w <= 40 + 0.5);
+    try f.end();
 }

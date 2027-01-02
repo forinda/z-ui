@@ -1,0 +1,40 @@
+group "" @16,16 688x279
+  group "" @32,152 72x72
+    image "Avatar" @35,155 66x66
+  heading[1] "Ada Lovelace" @120,196 497x25
+  label "@ada · Analytical engines" @120,221 497x15
+  button "Follow" @625,204 67x25
+  heading[2] "128" @122,248 33x21
+  label "Posts" @118,269 42x14
+  heading[2] "4.2k" @342,248 37x21
+  label "Followers" @322,269 76x14
+  heading[2] "310" @565,248 33x21
+  label "Following" @544,269 75x14
+radio_group "Show" @16,307 688x25
+  radio "Gallery" [checked] @16,307 229x25
+  radio "Listen" @245,307 230x25
+  radio "Watch" @475,307 229x25
+group "" @16,344 224x179
+  image "Showcase" @16,344 224x140
+  group "" @16,486 224x37
+    label "Showcase" @28,496 200x17
+group "" @248,344 224x179
+  image "Widgets" @248,344 224x140
+  group "" @248,486 224x37
+    label "Widgets" @260,496 200x17
+group "" @480,344 224x179
+  image "Tasks" @480,344 224x140
+  group "" @480,486 224x37
+    label "Tasks" @492,496 200x17
+group "" @16,531 224x179
+  image "Dark theme" @16,531 224x140
+  group "" @16,673 224x37
+    label "Dark theme" @28,683 200x17
+group "" @248,531 224x179
+  image "Styles" @248,531 224x140
+  group "" @248,673 224x37
+    label "Styles" @260,683 200x17
+group "" @480,531 224x179
+  image "Custom" @480,531 224x140
+  group "" @480,673 224x37
+    label "Custom" @492,683 200x17

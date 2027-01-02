@@ -1,0 +1,58 @@
+// The gallery's look (#1157): colour tokens in OKLCH (#1150), named
+// styles composed by name (#1152), a default per widget kind, a group's
+// hover and focus shown on the caption inside it (#1154), and layers and
+// conic paint from the renderer (#1156). No theme of its own: the
+// window's, light or dark, high contrast too; every paint under text is
+// a translucent tint over it. Nothing about the look is in code.
+.{
+    .tokens = .{
+        .brand = "oklch(0.6 0.16 270)",
+        .rose = "oklch(0.62 0.18 340)",
+        .glow = "oklch(0.6 0.16 270 / 0.14)",
+        .tint = "oklch(0.6 0.16 270 / 0.2)",
+    },
+    .kinds = .{
+        .button = .{ .radius = 18 },
+    },
+    .styles = .{
+        .card = .{
+            .radius = 16,
+            .padding = 0,
+            .layers = .{.{ .linear = .{ .angle = 160, .space = .oklab, .stops = .{
+                .{ .offset = 0, .color = "$glow" },
+                .{ .offset = 1, .color = "#00000000" },
+            } } }},
+            .shadows = .{
+                .{ .y = 4, .blur = 8, .color = "#00000040" },
+                .{ .y = 12, .blur = 24, .color = "#00000026" },
+            },
+        },
+        .raised = .{
+            .states = .{ .hover = .{
+                .transform = .{ .translate = .{ 0, -2 } },
+                .shadows = .{.{ .y = 12, .blur = 28, .color = "#0000004d" }},
+            } },
+        },
+        .ring = .{
+            .radius = 40,
+            .padding = 3,
+            .border = .{ .width = 3, .paint = .{ .conic = .{ .space = .oklab, .stops = .{
+                .{ .offset = 0, .color = "$brand" },
+                .{ .offset = 0.5, .color = "$rose" },
+                .{ .offset = 1, .color = "$brand" },
+            } } } },
+        },
+        .tile = .{ .radius = 12, .padding = 0 },
+        .caption = .{
+            .radius = 8,
+            .states = .{
+                .group_hover = .{ .background = .{ .solid = "$tint" }, .border = .{ .width = 1, .paint = .{ .solid = "$brand" } } },
+                .group_focus = .{ .background = .{ .solid = "$tint" }, .border = .{ .width = 1, .paint = .{ .solid = "$brand" } } },
+            },
+        },
+        .primary = .{
+            .border = .{ .width = 1, .paint = .{ .solid = "$brand" } },
+            .states = .{ .pressed = .{ .transform = .{ .scale = .{ 0.96, 0.96 } } } },
+        },
+    },
+}
