@@ -97,12 +97,13 @@ pub const Inspector = struct {
     }
 };
 
-/// The topmost region holding `(x, y)` (the last added: drawn on top).
+/// The topmost region at `(x, y)`, window pixels (the last added: drawn
+/// on top), its clip and transform as input sees them (`Region.hits`).
 pub fn regionAt(regions: []const input.Region, x: f32, y: f32) ?input.Region {
     var i = regions.len;
     while (i > 0) {
         i -= 1;
-        if (holds(regions[i].rect, x, y)) return regions[i];
+        if (regions[i].hits(.{ .x = x, .y = y })) return regions[i];
     }
     return null;
 }

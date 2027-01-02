@@ -234,8 +234,20 @@ pub fn writeSarif(w: *std.Io.Writer, ds: []const Diagnostic) std.Io.Writer.Error
             try s.beginArray();
             try s.beginObject();
             if (d.where.source.len > 0) {
+                // `file:line`: the file the artifact, the line its region.
+                var file = d.where.source;
+                var line: ?u32 = null;
+                if (std.mem.lastIndexOfScalar(u8, file, ':')) |colon| if (std.fmt.parseInt(u32, file[colon + 1 ..], 10)) |n| {
+                    if (n > 0 and colon > 0) {
+                        line = n;
+                        file = file[0..colon];
+                    }
+                } else |_| {};
                 try s.objectField("physicalLocation");
-                try s.write(.{ .artifactLocation = .{ .uri = d.where.source } });
+                if (line) |n|
+                    try s.write(.{ .artifactLocation = .{ .uri = file }, .region = .{ .startLine = n } })
+                else
+                    try s.write(.{ .artifactLocation = .{ .uri = file } });
             }
             if (d.where.node.len > 0) {
                 try s.objectField("logicalLocations");

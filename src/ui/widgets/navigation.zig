@@ -96,6 +96,10 @@ pub const Navigation = struct {
     /// #1135: the page shown won't be left (a `zui.Router` route's
     /// `canLeave`): `pop` does nothing, the back button is disabled.
     locked: bool = false,
+    /// #1135: `locked` is a router's guard, worked out for the page
+    /// shown: after a pop it holds until the router's `sync` asks the
+    /// new top (two Backs in one frame never pass a guard unasked).
+    guarded: bool = false,
 
     /// A stack holding the page `page` titled `heading`. Panics on a
     /// name or title past `max_name`/`max_title` (comptime-known, as a
@@ -126,6 +130,7 @@ pub const Navigation = struct {
         n.back = true;
         n.refocus = n.entries[n.len].from;
         n.changes +%= 1;
+        if (n.guarded) n.locked = true;
     }
 
     /// The page shown, or null for an empty stack.

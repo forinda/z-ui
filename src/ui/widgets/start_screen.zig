@@ -27,6 +27,8 @@ pub const Entry = struct {
     detail: []const u8 = "",
 };
 
+/// What `startScreen` shows: its title and line, the actions, the pinned
+/// places and recent files.
 pub const Options = struct {
     key: u64 = 0,
     /// The app's name, a title; and a line under it.
@@ -50,48 +52,95 @@ pub const Result = struct {
     recent: ?usize = null,
 };
 
+/// The start screen in `rect` (pixels, the frame's scale), centred, at
+/// most `Options.max_width` wide, scrolling when taller than `rect`:
+/// the first enabled action takes the focus as it first shows (Enter
+/// starts it); what was chosen by its index in `opts`' lists, a
+/// pressed action also fired through `Frame.fire`.
 pub fn startScreen(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, opts: Options) error{OutOfMemory}!Result {
     var out: Result = .{};
     const id = f.id(src, opts.key);
     const s = f.scale;
     const gap = @round(f.theme.spacing.md * s);
     const row_h = @round(common.controlHeight(f) * 1.6);
-    const width = @min(rect.w - 2 * gap, @round(opts.max_width * s));
+    const bar = @round(8 * s);
+    const width = @max(0, @min(rect.w - 2 * gap - bar, @round(opts.max_width * s)));
     const x = rect.x + @round((rect.w - width) / 2);
-    var y = rect.y + @round(f.theme.spacing.xxl * s);
+    const title_h = @round(f.theme.text_sizes.title * s * 1.5);
+    const line_h = @round(f.theme.text_sizes.body * s * 1.6);
+    const ch = common.controlHeight(f);
+
+    // The actions laid out first: a row, wrapped where it passes the
+    // width.
+    const places = try f.arena.alloc([2]f32, opts.actions.len);
+    var bx: f32 = 0;
+    var by: f32 = 0;
+    for (opts.actions, places) |a, *pl| {
+        const bw = @min(width, (try button.content(f, a.label)).max_width);
+        if (bx > 0 and bx + bw > width) {
+            bx = 0;
+            by += ch + gap;
+        }
+        pl.* = .{ bx, by };
+        bx += bw + gap;
+    }
+    const actions_h: f32 = if (opts.actions.len > 0) by + ch + 2 * gap else 0;
+    const top = @round(f.theme.spacing.xxl * s);
+    const sub_h: f32 = if (opts.subtitle.len > 0) line_h else 0;
+    const section_h = struct {
+        fn h(n: usize, lh: f32, rh: f32) f32 {
+            return lh + @as(f32, @floatFromInt(n)) * rh;
+        }
+    }.h;
+    const pinned_h: f32 = if (opts.pinned.len > 0) section_h(opts.pinned.len, line_h, row_h) + gap else 0;
+    const recent_h: f32 = if (opts.recent.len > 0) section_h(opts.recent.len, line_h, row_h) else 2 * line_h;
+    const content_h = top + title_h + sub_h + gap + actions_h + pinned_h + recent_h + gap;
+
+    // Taller than its room, it scrolls.
+    const sid = f.id(@src(), 0);
+    const sc = f.state(@import("../core/scroll.zig").Scroll, sid) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateTypeMismatch => unreachable, // a key of its own
+    };
+    const bounds: @import("../core/scroll.zig").Scroll.Bounds = .{ .hit = rect, .view = rect, .content_w = rect.w, .content_h = content_h, .step = 3 * row_h, .bar = bar };
+    try sc.update(f, sid, bounds);
+    const regions = if (f.input) |inp| inp.next.items.len else 0;
     try f.beginNode(.{ .id = id, .role = .region, .label = opts.title, .bounds = rect });
     defer f.endNode();
+    try sc.begin(f, rect);
+    var y = rect.y + top - @as(f32, @floatCast(sc.y));
 
-    const title_h = @round(f.theme.text_sizes.title * s * 1.5);
     try label.label(f, .{ .x = x, .y = y, .w = width, .h = title_h }, opts.title, .{ .role = .title });
     y += title_h;
     if (opts.subtitle.len > 0) {
-        const h = @round(f.theme.text_sizes.body * s * 1.6);
-        try label.label(f, .{ .x = x, .y = y, .w = width, .h = h }, opts.subtitle, .{ .role = .caption });
-        y += h;
+        try label.label(f, .{ .x = x, .y = y, .w = width, .h = line_h }, opts.subtitle, .{ .role = .caption });
+        y += line_h;
     }
     y += gap;
 
-    // The actions, a row of buttons; the first focused as it first shows.
+    // The first enabled action focused as it first shows.
     const First = struct { shown: bool = false };
     const first = f.state(First, id) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StateTypeMismatch => unreachable, // a key of its own
     };
-    var bx = x;
-    const ch = common.controlHeight(f);
-    for (opts.actions, 0..) |a, i| {
-        const bw = (try button.content(f, a.label)).max_width;
+    var focus_given = first.shown;
+    // Its buttons' ids by its own: two start screens apart.
+    const key_base = @backingInt(id);
+    for (opts.actions, places, 0..) |a, pl, i| {
+        const bw = @min(width, (try button.content(f, a.label)).max_width);
         const b_src = @src();
-        if (i == 0 and !first.shown) f.focus(f.id(b_src, i ^ opts.key));
-        if (try button.button(f, b_src, .{ .x = bx, .y = y, .w = bw, .h = ch }, a.label, .{ .key = i ^ opts.key, .kind = if (i == 0) .primary else .normal, .disabled = !a.enabled })) {
+        if (!focus_given and a.enabled) {
+            f.focus(f.id(b_src, key_base ^ i));
+            focus_given = true;
+        }
+        if (try button.button(f, b_src, .{ .x = x + pl[0], .y = y + pl[1], .w = bw, .h = ch }, a.label, .{ .key = key_base ^ i, .kind = if (i == 0) .primary else .normal, .disabled = !a.enabled })) {
             out.action = i;
             try f.fire(a.name);
         }
-        bx += bw + gap;
     }
     first.shown = true;
-    if (opts.actions.len > 0) y += ch + 2 * gap;
+    y += actions_h;
 
     if (opts.pinned.len > 0) {
         y = try section(f, id, "Pinned", opts.pinned, x, y, width, row_h, &out.pinned);
@@ -100,10 +149,22 @@ pub fn startScreen(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (opts.recent.len > 0) {
         _ = try section(f, id, "Recent", opts.recent, x, y, width, row_h, &out.recent);
     } else {
-        const h = @round(f.theme.text_sizes.body * s * 1.6);
-        try label.label(f, .{ .x = x, .y = y, .w = width, .h = h }, "Recent", .{ .role = .heading });
-        try label.label(f, .{ .x = x, .y = y + h, .w = width, .h = h }, opts.empty, .{ .role = .caption });
+        try label.label(f, .{ .x = x, .y = y, .w = width, .h = line_h }, "Recent", .{ .role = .heading });
+        try label.label(f, .{ .x = x, .y = y + line_h, .w = width, .h = line_h }, opts.empty, .{ .role = .caption });
     }
+    // A row the focus comes to scrolled into view, before the view's end
+    // cuts what's out of it.
+    if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |r| if (r.id == inp.focused) {
+        const up: f64 = r.rect.y - rect.y;
+        const below: f64 = r.rect.y + r.rect.h - (rect.y + rect.h);
+        const ny = if (up < 0) sc.y + up else if (below > 0) sc.y + @min(below, up) else sc.y;
+        if (ny != sc.y) {
+            sc.y = std.math.clamp(ny, 0, @max(0, content_h - rect.h));
+            f.redraw = true;
+        }
+    };
+    try sc.end(f);
+    try sc.bars(f, sid, bounds, f.theme.scrollbar());
     return out;
 }
 
@@ -149,25 +210,30 @@ fn find(f: *const Ui.Frame, role: @import("../core/semantics.zig").Role, name: [
     return null;
 }
 
+/// One start screen (one source place), whatever frame shows it.
+fn show(f: *Ui.Frame, area: Rect, opts: Options) !Result {
+    return startScreen(f, @src(), area, opts);
+}
+
 test "#1137: the start screen: its first action focused as it shows, recent files a list a key chooses from, none said so" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
     const area: Rect = .{ .x = 0, .y = 0, .w = 640, .h = 420 };
     var f = try t.frame(640, 420, 1);
-    _ = try startScreen(&f, @src(), area, .{ .title = "Notes", .subtitle = "Write things down", .actions = &actions, .recent = &recent });
+    _ = try show(&f, area, .{ .title = "Notes", .subtitle = "Write things down", .actions = &actions, .recent = &recent });
     try testing.expect(find(&f, .list_item, "notes.md") != null);
     try testing.expectEqualStrings("~/Documents", find(&f, .list_item, "notes.md").?.description);
     try f.end();
     // Its first action has the focus: Enter presses it.
     t_ui.key(&t.ui, .enter);
     f = try t.frame(640, 420, 1);
-    const r = try startScreen(&f, @src(), area, .{ .title = "Notes", .actions = &actions, .recent = &recent });
+    const r = try show(&f, area, .{ .title = "Notes", .actions = &actions, .recent = &recent });
     try testing.expectEqual(0, r.action.?);
     try f.end();
     // No recent files: said.
     f = try t.frame(640, 420, 1);
-    _ = try startScreen(&f, @src(), area, .{ .title = "Notes", .actions = &actions });
+    _ = try show(&f, area, .{ .title = "Notes", .actions = &actions });
     try testing.expect(find(&f, .label, "No recent files") != null);
     try f.end();
 }

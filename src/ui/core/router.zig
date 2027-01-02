@@ -73,6 +73,8 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         /// that last drew them).
         gone: [max]Route = undefined,
         gone_len: usize = 0,
+        /// Past `gone`'s room, popped routes kept until `flush` too.
+        more_gone: std.ArrayList(Route) = .empty,
         /// The navigation view's stack, kept in step.
         nav: navigation.Navigation = .{},
         /// Counts every change of the routes (#1136: a split view opens
@@ -91,6 +93,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         /// Frees every route.
         pub fn deinit(s: *Self) void {
             s.flush();
+            s.more_gone.deinit(s.gpa);
             for (s.routes[0..s.len]) |*r| R.deinit(r, s.gpa);
             s.len = 0;
         }
@@ -168,7 +171,11 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         pub fn follow(s: *Self, f: *const Ui.Frame) void {
             if (comptime !@hasDecl(Route, "fromUri")) return;
             for (f.activations) |a| for (a.files) |uri| if (Route.fromUri(uri)) |r| {
-                s.push(f, r) catch return;
+                s.push(f, r) catch {
+                    var c = r; // not kept: freed
+                    R.deinit(&c, s.gpa);
+                    return;
+                };
             };
         }
 
@@ -179,6 +186,8 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
         pub fn flush(s: *Self) void {
             for (s.gone[0..s.gone_len]) |*r| R.deinit(r, s.gpa);
             s.gone_len = 0;
+            for (s.more_gone.items) |*r| R.deinit(r, s.gpa);
+            s.more_gone.clearRetainingCapacity();
         }
 
         /// After the navigation view: its pops into the routes. Before:
@@ -190,6 +199,7 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
                 s.generation +%= 1;
             }
             s.nav.locked = !R.canLeave(&s.routes[s.len - 1]);
+            s.nav.guarded = true;
             s.titles();
         }
 
@@ -197,10 +207,12 @@ pub fn Router(comptime Route: type, comptime max: usize) type {
             if (s.gone_len < max) {
                 s.gone[s.gone_len] = r;
                 s.gone_len += 1;
-            } else {
+            } else s.more_gone.append(s.gpa, r) catch {
+                // ponytail: out of memory, freed now; a frame still drawing
+                // it would read freed text.
                 var copy = r;
                 R.deinit(&copy, s.gpa);
-            }
+            };
         }
 
         /// The navigation stack's titles from the routes'.
@@ -299,4 +311,23 @@ test "#1135: a pop the navigation view made (Back, Escape) reaches the routes; d
     r.follow(&f);
     try testing.expectEqual(2, r.len);
     try testing.expect(r.top().* == .editor);
+}
+
+test "#1135 review: two Backs in one frame pass a dirty editor under a clean page never" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(100, 100, 1);
+    defer f.end() catch {};
+    var r: Router(TestRoute, 4) = .init(testing.allocator, .{ .projects = .{} });
+    defer r.deinit();
+    try r.push(&f, .{ .editor = .{ .dirty = true } });
+    try r.push(&f, .{ .editor = .{} });
+    r.sync();
+    r.nav.pop(); // Back
+    r.nav.pop(); // and Escape, the same frame
+    r.sync();
+    try testing.expectEqual(2, r.len); // the dirty one stays
+    try testing.expect(r.nav.locked);
 }

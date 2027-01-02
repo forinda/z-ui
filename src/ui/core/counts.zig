@@ -96,7 +96,7 @@ pub const Counts = struct {
             const t = cut(text, max_text);
             e.text_len = @intCast(t.len);
             @memcpy(e.text[0..t.len], t);
-            e.skipped = c.frames -| 1; // frames counted before it came
+            e.skipped = 0; // frames before it came aren't its
         } else if (e.seen + 1 < c.frames) {
             e.skipped += c.frames - e.seen - 1;
         }

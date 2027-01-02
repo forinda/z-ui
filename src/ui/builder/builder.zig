@@ -2054,6 +2054,12 @@ pub fn Ui(comptime App: type) type {
                     fn build(ctx: *anyopaque, u: *Self, r: Rect, path: u64) anyerror!void {
                         const router: *T = @ptrCast(@alignCast(ctx));
                         const f = u.f;
+                        // The routes a message pushed since in step (the
+                        // guard of the one shown), a close let through
+                        // once every route lets go.
+                        router.flush();
+                        router.sync();
+                        if (f.close_requested and router.canLeaveAll()) f.closeWindow();
                         var v = try w.beginNavigationView(f, @src(), r, &router.nav, .{ .key = path });
                         const top_depth = router.nav.len -| 1;
                         // Pages under the top keep their state while covered.
@@ -6413,6 +6419,10 @@ test "#1135: a navigation node over a router: a page pushed by a message, Back r
     try testing.expect(back.state.disabled);
     try f.end();
     app.router.top().form.dirty = false;
+    // A frame with Back enabled, then its click.
+    f = try t.frame(400, 300, 1);
+    try render(&f, &app, Nav1135.screen);
+    try f.end();
     t_ui.click(&t.ui, center(back.bounds)[0], center(back.bounds)[1]);
     for (0..2) |_| {
         f = try t.frame(400, 300, 1);

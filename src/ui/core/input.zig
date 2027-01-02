@@ -211,6 +211,8 @@ pub const Input = struct {
         drag: Id = .none,
         long: Id = .none,
         decided: enum { none, drag, long } = .none,
+        /// The frame's scale `at` is in: rebased as the scale changes.
+        scale: f32 = 1,
     } = .{},
     /// The drag under way (`Sense.drag`), and the pointer's place.
     dragging: Id = .none,
@@ -244,6 +246,16 @@ pub const Input = struct {
     /// the rest); none for others.
     /// While `held`, last frame's regions are dropped and the ones
     /// routed against before are kept (`split`).
+    /// #1139: a press held still `long_press_ms`: the long press.
+    fn takeLongPress(in: *Input) void {
+        if (in.active != .none and in.gesture.decided == .none and in.gesture.long != .none and in.now_ms - in.gesture.ms >= long_press_ms) {
+            in.gesture.decided = .long;
+            if (in.active != in.gesture.long) in.cancelled = in.active;
+            in.active = in.gesture.long;
+            in.long_pressed = in.gesture.long;
+        }
+    }
+
     pub fn beginFrame(in: *Input, targets: []Id, events: []const Event, pointer_before: ?Event.Point, scale_before: f32, scale: f32, held: bool) void {
         std.debug.assert(targets.len == events.len);
         if (!held) {
@@ -275,6 +287,9 @@ pub const Input = struct {
             // the focus away from (a modal over it): cancelled.
             if (in.active != .none and (!in.has(in.active) or !in.inTrap(in.active))) in.cancelPress();
             if (!in.has(in.active)) in.active = .none;
+            // Candidates whose widgets went claim nothing.
+            if (!in.has(in.gesture.drag)) in.gesture.drag = .none;
+            if (!in.has(in.gesture.long)) in.gesture.long = .none;
             if (!in.has(in.focused)) in.focused = .none;
             if (in.focused != .none and !in.inTrap(in.focused)) in.focused = .none;
         }
@@ -314,7 +329,7 @@ pub const Input = struct {
                         in.active = in.topmost(at, .click);
                         // #1139: who may claim it, by moving or holding.
                         const factor0 = if (pointer_scale != 0) scale / pointer_scale else 1;
-                        in.gesture = .{ .at = .{ .x = b.x * factor0, .y = b.y * factor0 }, .ms = in.now_ms, .drag = in.topmost(at, .drag), .long = in.topmost(at, .long_press) };
+                        in.gesture = .{ .at = .{ .x = b.x * factor0, .y = b.y * factor0 }, .ms = in.now_ms, .drag = in.topmost(at, .drag), .long = in.topmost(at, .long_press), .scale = scale };
                         if (in.active == .none) in.active = if (in.gesture.drag != .none) in.gesture.drag else in.gesture.long;
                         in.pressed = in.active;
                         target.* = in.active;
@@ -332,9 +347,14 @@ pub const Input = struct {
                             in.focusPressed(n);
                         }
                     } else {
+                        // Held past the long press before this frame saw
+                        // it: the long press, not a click.
+                        in.takeLongPress();
                         const claimed = in.gesture.decided != .none;
                         if (!claimed and in.active != .none and in.topmost(at, .click) == in.active) in.clicked = in.active;
                         if (in.dragging != .none) {
+                            const factor = if (pointer_scale != 0) scale / pointer_scale else 1;
+                            in.drag_to = .{ .x = b.x * factor, .y = b.y * factor };
                             in.drag_ended = in.dragging;
                             in.dragging = .none;
                         }
@@ -346,13 +366,22 @@ pub const Input = struct {
                 // one under it (`Frame.samples`); past the threshold a
                 // press is a drag.
                 .pointer_motion => |m| {
-                    target.* = if (in.active != .none) in.active else in.topmost(at, null);
+                    // The press's origin in this frame's scale.
+                    if (in.gesture.scale != scale and in.gesture.scale > 0) {
+                        const k = scale / in.gesture.scale;
+                        in.gesture.at = .{ .x = in.gesture.at.x * k, .y = in.gesture.at.y * k };
+                        in.drag_from = .{ .x = in.drag_from.x * k, .y = in.drag_from.y * k };
+                        in.gesture.scale = scale;
+                    }
+                    const factor = if (pointer_scale != 0) scale / pointer_scale else 1;
+                    const dx = m.x * factor - in.gesture.at.x;
+                    const dy = m.y * factor - in.gesture.at.y;
+                    const t = drag_threshold * scale;
+                    const moved = dx * dx + dy * dy > t * t;
+                    // Moved away, it's no long press.
+                    if (moved and in.gesture.decided == .none) in.gesture.long = .none;
                     if (in.active != .none and in.gesture.decided == .none and in.gesture.drag != .none) {
-                        const factor = if (pointer_scale != 0) scale / pointer_scale else 1;
-                        const dx = m.x * factor - in.gesture.at.x;
-                        const dy = m.y * factor - in.gesture.at.y;
-                        const t = drag_threshold * scale;
-                        if (dx * dx + dy * dy > t * t) {
+                        if (moved) {
                             in.gesture.decided = .drag;
                             if (in.active != in.gesture.drag) in.cancelled = in.active;
                             in.active = in.gesture.drag;
@@ -361,10 +390,11 @@ pub const Input = struct {
                             in.drag_from = in.gesture.at;
                         }
                     }
-                    if (in.dragging != .none) {
-                        const factor = if (pointer_scale != 0) scale / pointer_scale else 1;
-                        in.drag_to = .{ .x = m.x * factor, .y = m.y * factor };
-                    }
+                    if (in.dragging != .none) in.drag_to = .{ .x = m.x * factor, .y = m.y * factor };
+                    // To the widget that holds the press after it (the
+                    // sample that started a drag is the drag's), else the
+                    // one under it.
+                    target.* = if (in.active != .none) in.active else in.topmost(at, null);
                 },
                 .scroll => target.* = in.topmost(at, .scroll),
                 // The compositor ended the press elsewhere (a grab broke):
@@ -386,12 +416,7 @@ pub const Input = struct {
             }
         }
         // #1139: held still long enough, a long press.
-        if (in.active != .none and in.gesture.decided == .none and in.gesture.long != .none and in.now_ms - in.gesture.ms >= long_press_ms) {
-            in.gesture.decided = .long;
-            if (in.active != in.gesture.long) in.cancelled = in.active;
-            in.active = in.gesture.long;
-            in.long_pressed = in.gesture.long;
-        }
+        in.takeLongPress();
         const at = in.inRegions(pointer, pointer_scale);
         in.hovered = in.topmost(at, null);
         if (in.active != .none and in.hovered != in.active) in.hovered = .none;
@@ -818,7 +843,8 @@ test "each scroll goes to the innermost scroll region under the pointer then" {
         .pointer_leave,
         wheel, // nowhere
     }, .{ .x = 15, .y = 15 });
-    try testing.expectEqualSlices(Id, &.{ inner.id, .none, outer.id, .none, .none }, targets);
+    // A motion to the widget under it (#1139: `Frame.samples`).
+    try testing.expectEqualSlices(Id, &.{ inner.id, button.id, outer.id, .none, .none }, targets);
 }
 
 test "a scale change mid-frame keeps routing where the pointer was" {
@@ -996,7 +1022,8 @@ test "an overlay stops scrolls and focus from reaching what's beneath it" {
         .{ .pointer_motion = .{ .x = 20, .y = 70 } },
         wheel, // beside the popup: the view
     }, .{ .x = 60, .y = 20 });
-    try testing.expectEqualSlices(Id, &.{ .none, .none, .none, .none, outer.id }, targets);
+    // Motions to the widget under them (#1139); scrolls stopped.
+    try testing.expectEqualSlices(Id, &.{ .none, in_popup.id, .none, outer.id, outer.id }, targets);
     // Pressing the popup over the field doesn't focus the field.
     _ = try step(&in, arena.allocator(), &regions, &.{ press(75, 5), release(75, 5) }, null);
     try testing.expectEqual(Id.none, in.focused);
@@ -1179,6 +1206,34 @@ test "#1139: a draggable row under a button: a press let go clicks the button; o
     // A press on the row itself (nothing clicks there) drags too.
     _ = try step(&in, arena, &regions, &.{ press(20, 20), .{ .pointer_motion = .{ .x = 40, .y = 20 } } }, null);
     try testing.expect(in.interaction(row.id).drag != null);
+}
+
+test "#1139 review: a long press due as the release comes is the long press; moved away, none; a drag ends where let go" {
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const item: Region = .{ .id = testId(30), .rect = .{ .x = 0, .y = 0, .w = 400, .h = 40 }, .sense = .{ .click = true, .long_press = true } };
+    _ = try step(&in, arena, &.{item}, &.{}, null);
+    in.now_ms = 1000;
+    _ = try step(&in, arena, &.{item}, &.{press(10, 10)}, null);
+    in.now_ms = 1000 + long_press_ms;
+    _ = try step(&in, arena, &.{item}, &.{release(10, 10)}, null);
+    try testing.expect(in.interaction(item.id).long_pressed);
+    try testing.expect(!in.interaction(item.id).clicked);
+    // Moved far and held: no long press.
+    in.now_ms = 5000;
+    _ = try step(&in, arena, &.{item}, &.{ press(10, 10), .{ .pointer_motion = .{ .x = 300, .y = 10 } } }, null);
+    in.now_ms = 5000 + long_press_ms;
+    _ = try step(&in, arena, &.{item}, &.{}, null);
+    try testing.expect(!in.interaction(item.id).long_pressed);
+    _ = try step(&in, arena, &.{item}, &.{release(300, 10)}, null);
+    // A drag ends at the release's place.
+    const row: Region = .{ .id = testId(31), .rect = .{ .x = 0, .y = 0, .w = 400, .h = 40 }, .sense = .{ .drag = true } };
+    _ = try step(&in, arena, &.{row}, &.{}, null);
+    _ = try step(&in, arena, &.{row}, &.{ press(10, 10), .{ .pointer_motion = .{ .x = 40, .y = 20 } }, release(50, 20) }, null);
+    try testing.expectEqual(50, in.interaction(row.id).drag.?.to.x);
 }
 
 test "#1139: a press held still is a long press; a press whose widget goes is cancelled; motion samples go to the widget held" {

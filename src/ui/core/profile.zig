@@ -29,6 +29,8 @@ pub const Span = struct {
     /// Length in ns; a counter's value.
     dur_ns: u64,
 
+    /// What a span is: a frame, one of its phases, a builder node, or
+    /// a counter's reading.
     pub const Cat = enum { frame, phase, node, counter };
 };
 
@@ -48,10 +50,12 @@ pub const Profile = struct {
     /// When it started, ns on the awake clock.
     started_ns: i96 = 0,
 
+    /// A profile not started; `gpa` holds its spans until `deinit`.
     pub fn init(gpa: std.mem.Allocator) Profile {
         return .{ .gpa = gpa };
     }
 
+    /// Frees its spans.
     pub fn deinit(p: *Profile) void {
         p.spans.deinit(p.gpa);
     }

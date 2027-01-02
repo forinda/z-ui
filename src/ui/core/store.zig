@@ -68,7 +68,7 @@ pub const Store = struct {
     /// isn't built; nested in the one open.
     pub fn pushTag(s: *Store, t: u64) error{OutOfMemory}!void {
         const outer = if (s.tags.items.len > 0) s.tags.items[s.tags.items.len - 1] else 0;
-        if (s.parents.count() >= max_scopes and !s.parents.contains(t)) s.parents.clearRetainingCapacity();
+        if (s.parents.count() >= max_scopes and !s.parents.contains(t)) try s.prune();
         try s.parents.put(s.gpa, t, outer);
         try s.tags.append(s.gpa, t);
     }
@@ -83,6 +83,26 @@ pub const Store = struct {
     pub fn keep(s: *Store, t: u64) error{OutOfMemory}!void {
         if (s.kept.count() >= max_kept) return;
         try s.kept.put(s.gpa, t, {});
+    }
+
+    /// Drops the scope links nothing needs: those no kept state's scope,
+    /// nor any of its enclosing ones, is (the ancestry retained state
+    /// asks stays).
+    fn prune(s: *Store) error{OutOfMemory}!void {
+        var need: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer need.deinit(s.gpa);
+        var it = s.entries.valueIterator();
+        while (it.next()) |e| {
+            var t = e.tag;
+            var steps: usize = 0;
+            while (t != 0 and steps < 32) : (steps += 1) {
+                if ((try need.getOrPut(s.gpa, t)).found_existing) break;
+                t = s.parents.get(t) orelse break;
+            }
+        }
+        for (s.tags.items) |t| try need.put(s.gpa, t, {}); // the ones open
+        var pit = s.parents.iterator();
+        while (pit.next()) |kv| if (!need.contains(kv.key_ptr.*)) s.parents.removeByPtr(kv.key_ptr);
     }
 
     fn isKept(s: *const Store, tag: u64) bool {
