@@ -550,6 +550,26 @@ pub fn Event(comptime k: Kind) type {
     };
 }
 
+/// #1138: what `onWith` holds an event's message to.
+pub const On = struct {
+    /// The pointer button that clicks: `secondary` (right) and `middle`
+    /// are caught over the node by the builder (a button's own click is
+    /// the primary's).
+    button: enum { primary, secondary, middle } = .primary,
+    /// The modifiers held with the event (its key's or its click's);
+    /// null, any.
+    mods: ?@import("../platform/key.zig").Mods = null,
+    /// `exact`: those and no other (Shift, Ctrl, Alt, Super; locks
+    /// aside); `at_least`: those, others too.
+    match: enum { exact, at_least } = .exact,
+    /// Modifiers never compared (`exact` with Shift ignored).
+    ignore: @import("../platform/key.zig").Mods = .{},
+    /// Sent the first time only, while the node stays built.
+    once: bool = false,
+    // ponytail: no `.self_only`: builder events don't bubble (each comes
+    // from its own widget), so every `.on` is already its node's own.
+};
+
 /// A builder for screens of `App`: `const Ui = zui.builder.Ui(App);`.
 /// `App.Msg` (any type, usually a tagged union) is what `on` sends, to
 /// `App.update(*App, Msg) void` (or `!void`) after the frame's widgets;
@@ -635,6 +655,8 @@ pub fn Ui(comptime App: type) type {
             /// An enum binding's: its choice written back from `index`.
             write_back: ?*const fn (a: *const Any) void = null,
             msgs: [2]?Msg = .{ null, null },
+            /// #1138: `onWith`'s options for each message.
+            on: [2]?On = .{ null, null },
             kids: std.ArrayList(*Any) = .empty,
             custom: ?Custom = null,
             /// A component's (#1133): its state and how it's built.
@@ -711,6 +733,20 @@ pub fn Ui(comptime App: type) type {
                     if (!has_msg) @compileError("builder: declare App.Msg and App.update to send messages");
                     if (!n.any.dead) n.any.msgs[@backingInt(e)] = msg;
                     return n;
+                }
+
+                /// #1138: `on`, held to `m`: a button, modifiers (exact or
+                /// at least, some ignored), the first time only. Checked
+                /// at compile time: a button other than the primary for a
+                /// click only, `ignore` and `match` with `mods`.
+                pub fn onWith(n: This, comptime e: Event(k), msg: Msg, comptime m: On) This {
+                    comptime {
+                        if (m.button != .primary and !std.mem.eql(u8, @tagName(e), "click")) @compileError("builder: .button is a click's; a " ++ @tagName(k) ++ "'s ." ++ @tagName(e) ++ " has none");
+                        if (m.mods == null and (m.match != .exact or @as(u8, @bitCast(m.ignore)) != 0)) @compileError("builder: .match and .ignore say how .mods is compared: give .mods");
+                    }
+                    const out = n.on(e, msg);
+                    if (!n.any.dead) n.any.on[@backingInt(e)] = m;
+                    return out;
                 }
 
                 /// Sends `App.Msg`'s `tag` with the row's index when a row
@@ -1400,7 +1436,7 @@ pub fn Ui(comptime App: type) type {
                             try w.toggle(f, @src(), r, a.text, v, .{ .key = a.path })
                         else
                             try w.checkbox(f, @src(), r, a.text, v, .{ .key = a.path });
-                        if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        if (changed) try ui.sendOn(a, 0, eventAt(f, from, .activate));
                         return;
                     };
                     const src = @src();
@@ -1453,7 +1489,7 @@ pub fn Ui(comptime App: type) type {
                         var b = fld;
                         b.field = inner;
                         try fm.endField(f, b);
-                        if (changed) try ui.send(a.msgs[0], eventAt(f, from, act));
+                        if (changed) try ui.sendOn(a, 0, eventAt(f, from, act));
                         return;
                     } else if (T == PlainTime) {
                         changed = try w.timeField(f, src, c, fld.value, .{ .key = key, .label = a.text });
@@ -1468,8 +1504,8 @@ pub fn Ui(comptime App: type) type {
                         // Said as it appears (a busy button alone isn't).
                         try f.describe(.{ .role = .status, .label = try std.fmt.allocPrint(f.arena, "{s}…", .{if (p.checking.len > 0) p.checking else "Checking"}), .bounds = at });
                     }
-                    if (changed) try ui.send(a.msgs[0], eventAt(f, from, act));
-                    if (submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
+                    if (changed) try ui.sendOn(a, 0, eventAt(f, from, act));
+                    if (submitted) try ui.sendOn(a, 1, eventAt(f, from, .submit));
                 }
             };
         }
@@ -2094,6 +2130,71 @@ pub fn Ui(comptime App: type) type {
             };
         }
 
+        /// #1138: `a`'s message `i` at event `at`, held to its `onWith`.
+        fn sendOn(ui: *Self, a: *Any, comptime i: usize, at: usize) !void {
+            const msg = a.msgs[i] orelse return;
+            const m = a.on[i] orelse return ui.send(msg, at);
+            if (m.button != .primary) return; // the builder's own catch (`otherClicks`)
+            if (!ui.modsFit(m, at)) return;
+            if (m.once and !try ui.firstTime(a, i)) return;
+            return ui.send(msg, at);
+        }
+
+        fn modsFit(ui: *Self, m: On, at: usize) bool {
+            const want = m.mods orelse return true;
+            const f = ui.f;
+            const have = if (at < f.events.len) switch (f.events[at]) {
+                .key => |k| k.mods,
+                .pointer_button => |b| b.mods,
+                else => @import("../platform/key.zig").Mods{},
+            } else @import("../platform/key.zig").Mods{};
+            const mask: u8 = 0b1111 & ~@as(u8, @bitCast(m.ignore));
+            const h = @as(u8, @bitCast(have)) & mask;
+            const w_ = @as(u8, @bitCast(want)) & mask;
+            return switch (m.match) {
+                .exact => h == w_,
+                .at_least => h & w_ == w_,
+            };
+        }
+
+        const OnceState = struct { sent: bool = false };
+
+        /// `.once`'s state for `a`'s message `i`: one id, one type.
+        fn onceState(f: *Frame, a: *const Any, i: usize) !*OnceState {
+            return f.state(OnceState, f.id(@src(), a.path ^ (i + 0x6f6e6365)));
+        }
+
+        /// Whether `a`'s message `i` wasn't sent yet while it's built
+        /// (kept in its widget state); marks it sent.
+        fn firstTime(ui: *Self, a: *Any, comptime i: usize) !bool {
+            const st = try onceState(ui.f, a, i);
+            if (st.sent) return false;
+            st.sent = true;
+            return true;
+        }
+
+        /// #1138: a secondary or middle click over `a` (`onWith`'s
+        /// `.button`): pressed and let go inside `r`.
+        fn otherClicks(ui: *Self, a: *Any, r: Rect) !void {
+            const f = ui.f;
+            inline for (0..2) |i| if (a.on[i]) |m| if (m.button != .primary) if (a.msgs[i]) |msg| {
+                // Kept alive while built, so `.once` holds.
+                if (m.once) _ = try onceState(f, a, i);
+                const want: @import("../platform/event.zig").Event.MouseButton = if (m.button == .secondary) .right else .middle;
+                var down = false;
+                for (f.events, 0..) |e, at| if (e == .pointer_button and e.pointer_button.button == want) {
+                    const b = e.pointer_button;
+                    const inside = b.x >= r.x and b.y >= r.y and b.x < r.x + r.w and b.y < r.y + r.h;
+                    if (b.pressed) down = inside else if (down and inside) {
+                        down = false;
+                        if (!ui.modsFit(m, at)) continue;
+                        if (m.once and !try ui.firstTime(a, i)) continue;
+                        try ui.send(msg, at);
+                    }
+                };
+            };
+        }
+
         fn send(ui: *Self, msg: ?Msg, at: usize) !void {
             if (msg) |m| try ui.sent.append(ui.f.arena, .{ .at = at, .msg = m });
         }
@@ -2452,7 +2553,7 @@ pub fn Ui(comptime App: type) type {
                         .spin_row => .{ .any, try g.spinRow(src, a.text, a.number.?, p.spin, o) },
                         else => unreachable,
                     };
-                    if (did) try ui.send(a.msgs[0], eventAt(f, from, act));
+                    if (did) try ui.sendOn(a, 0, eventAt(f, from, act));
                 },
                 else => return error.NotARow,
             }
@@ -2475,6 +2576,11 @@ pub fn Ui(comptime App: type) type {
             const f = ui.f;
             if (a.kind == .dialog and a.node == .none) return; // built last
             const r = l.rect(a.node);
+            try ui.otherClicks(a, r);
+            // `.once` kept while built (its state asked every frame).
+            inline for (0..2) |i| if (a.on[i]) |m| if (m.once and m.button == .primary) {
+                _ = try onceState(f, a, i);
+            };
             if (builtin.mode == .debug and (r.w < 1 or r.h < 1)) switch (a.kind) {
                 // #1141: a widget its parent left no room: drawn nowhere,
                 // taking no click, with nothing said of why.
@@ -2515,7 +2621,7 @@ pub fn Ui(comptime App: type) type {
                             // An icon alone: its name as a tooltip too.
                             if (k == .icon_button) try w.tooltip(f, @src(), r, a.text, .{ .key = a.path, .widget = f.id(src, a.path) });
                             if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .label = p.badge_label });
-                            if (clicked) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                            if (clicked) try ui.sendOn(a, 0, eventAt(f, from, .activate));
                         },
                         .checkbox, .@"switch" => {
                             const src = @src();
@@ -2526,18 +2632,18 @@ pub fn Ui(comptime App: type) type {
                             const from = f.semantics.nodes.items.len;
                             const changed = if (k == .checkbox) try w.checkbox(f, src, r, a.text, &v, o) else try w.toggle(f, src, r, a.text, &v, o);
                             if (a.flag) |b| b.* = v;
-                            if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                            if (changed) try ui.sendOn(a, 0, eventAt(f, from, .activate));
                         },
                         .segmented => {
                             const from = f.semantics.nodes.items.len;
                             if (try w.segmented(f, @src(), r, a.labels, a.index.?, optsOf(w.SegmentedOptions, p, a.path)))
-                                try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                                try ui.sendOn(a, 0, eventAt(f, from, .choose));
                         },
                         .text_field => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             const res = try w.textInput(f, @src(), r, ui.app.gpa, a.list.?, optsOf(w.TextInputOptions, p, a.path));
-                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .edit));
-                            if (res.submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
+                            if (res.changed) try ui.sendOn(a, 0, eventAt(f, from, .edit));
+                            if (res.submitted) try ui.sendOn(a, 1, eventAt(f, from, .submit));
                         },
                         .tabs => {
                             const src = @src();
@@ -2546,7 +2652,7 @@ pub fn Ui(comptime App: type) type {
                             if (a.kids.items.len > 0) o.panel = panel_id; // only a panel that's built
                             const from = f.semantics.nodes.items.len;
                             if (try w.tabs(f, src, l.rect(a.strip), a.labels, a.index.?, o))
-                                try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                                try ui.sendOn(a, 0, eventAt(f, from, .choose));
                             if (a.kids.items.len == 0) return;
                             // The page laid out is the one chosen before the strip's input.
                             const page = for (a.kids.items) |kid| {
@@ -2601,7 +2707,7 @@ pub fn Ui(comptime App: type) type {
                             }
                             f.endFocusGroup();
                             if (a.write_back) |back| back(a);
-                            if (changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (changed) try ui.sendOn(a, 0, eventAt(f, from, .choose));
                         },
                         .toggle_button => {
                             const src = @src();
@@ -2611,29 +2717,29 @@ pub fn Ui(comptime App: type) type {
                             const changed = try w.toggleButton(f, src, r, a.text, &v, optsOf(w.ToggleOptions, p, a.path));
                             if (a.flag) |b| b.* = v;
                             if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .label = p.badge_label, .on_accent = v });
-                            if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                            if (changed) try ui.sendOn(a, 0, eventAt(f, from, .activate));
                         },
                         .toggle_group => {
                             if (a.flags.?.len != a.labels.len) return error.TogglesWithoutValues;
                             const from = f.semantics.nodes.items.len;
                             if (try w.toggleGroup(f, @src(), r, a.labels, a.flags.?, optsOf(w.SegmentedOptions, p, a.path)))
-                                try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                                try ui.sendOn(a, 0, eventAt(f, from, .activate));
                         },
                         .slider => {
                             const from = f.semantics.nodes.items.len;
                             if (try w.slider(f, @src(), r, a.text, a.real.?, p.min, p.max, optsOf(w.SliderOptions, p, a.path)))
-                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                                try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .number_field => {
                             const from = f.semantics.nodes.items.len;
                             if (try w.numberField(f, @src(), r, a.number.?, optsOf(w.NumberOptions, p, a.path)))
-                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                                try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .search_field => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             const res = try w.searchField(f, @src(), r, ui.app.gpa, a.list.?, optsOf(w.SearchFieldOptions, p, a.path));
-                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .edit));
-                            if (res.submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
+                            if (res.changed) try ui.sendOn(a, 0, eventAt(f, from, .edit));
+                            if (res.submitted) try ui.sendOn(a, 1, eventAt(f, from, .submit));
                         },
                         .progress => try w.progress(f, r, p.value, optsOf(w.ProgressOptions, p, 0)),
                         .progress_ring => try w.progressRing(f, r, p.value, optsOf(w.ProgressOptions, p, 0)),
@@ -2645,7 +2751,7 @@ pub fn Ui(comptime App: type) type {
                             const res = try w.richLabel(f, @src(), r, a.text, p.spans, optsOf(w.RichLabelOptions, p, a.path));
                             if (res.activated.len > 0) {
                                 if (a.msgs[0] != null) {
-                                    try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                                    try ui.sendOn(a, 0, eventAt(f, from, .activate));
                                 } else for (res.activated) |i| if (i < p.spans.len) if (p.spans[i].link) |uri| {
                                     // Not opened (no portal, not a web link): nothing to do but say so.
                                     _ = f.openUri(uri) catch |err| switch (err) {
@@ -2743,7 +2849,7 @@ pub fn Ui(comptime App: type) type {
                             const was = a.real.?.*;
                             const panes = try w.split(f, @src(), r, p.dir, a.real.?, optsOf(w.SplitOptions, p, a.path));
                             for (a.kids.items, panes) |kid, pane| _ = try ui.buildRoom(a, &.{kid}, pane, false);
-                            if (a.real.?.* != was) try ui.send(a.msgs[0], eventAt(f, from, .any));
+                            if (a.real.?.* != was) try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .expander => {
                             const ch = w.controlHeight(f);
@@ -2754,7 +2860,7 @@ pub fn Ui(comptime App: type) type {
                             const e = try w.beginExpander(f, @src(), r, a.text, a.flag.?, .{ .key = a.path, .content_height = l2.rect(t2).h });
                             if (e.content) |c| _ = try ui.buildRoom(a, a.kids.items, .{ .x = c.x, .y = c.y, .w = c.w, .h = @max(c.h, r.h - ch) }, true);
                             try e.end();
-                            if (a.flag.?.* != was) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                            if (a.flag.?.* != was) try ui.sendOn(a, 0, eventAt(f, from, .activate));
                         },
                         .view_stack => {
                             const src = @src();
@@ -2771,7 +2877,7 @@ pub fn Ui(comptime App: type) type {
                                     for (pages, 0..) |pg, i| if (std.mem.eql(u8, pg.name, shown)) {
                                         a.index.?.* = i;
                                     };
-                                    try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                                    try ui.sendOn(a, 0, eventAt(f, from, .choose));
                                 }
                                 rest = .{ .x = r.x, .y = r.y + ch, .w = r.w, .h = @max(0, r.h - ch) };
                             };
@@ -2785,7 +2891,7 @@ pub fn Ui(comptime App: type) type {
                         },
                         .info_bar => {
                             const res = try w.infoBar(f, comptime infoSrc(), r, a.text, a.flag.?, optsOf(w.InfoBarOptions, p, a.path));
-                            if (res.closed) try ui.send(a.msgs[0], escapeAt(f));
+                            if (res.closed) try ui.sendOn(a, 0, escapeAt(f));
                         },
                         .status_bar => try w.statusBar(f, r, p.left, p.right),
                         .preferences_group => {
@@ -2809,7 +2915,7 @@ pub fn Ui(comptime App: type) type {
                                 return e;
                             };
                             const res = try lst.end();
-                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (res.changed) try ui.sendOn(a, 0, eventAt(f, from, .choose));
                             if (res.activated) |i| if (a.at_msg) |m| try ui.send(m(i), eventAt(f, from, .submit));
                             if (res.moved) |mv| if (a.move_msg) |m| try ui.send(m(mv), eventAt(f, from, .choose));
                         },
@@ -2821,8 +2927,8 @@ pub fn Ui(comptime App: type) type {
                                 return e;
                             };
                             const res = try tbl.end();
-                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
-                            if (res.sorted) try ui.send(a.msgs[1], eventAt(f, from, .activate));
+                            if (res.changed) try ui.sendOn(a, 0, eventAt(f, from, .choose));
+                            if (res.sorted) try ui.sendOn(a, 1, eventAt(f, from, .activate));
                             if (res.activated) |i| if (a.at_msg) |m| try ui.send(m(i), eventAt(f, from, .submit));
                         },
                         .tab_bar => {
@@ -2831,7 +2937,7 @@ pub fn Ui(comptime App: type) type {
                             o.closable = p.closable;
                             o.reorder = p.reorder;
                             const res = try w.tabBar(f, @src(), r, a.labels, a.index.?, o);
-                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (res.changed) try ui.sendOn(a, 0, eventAt(f, from, .choose));
                             if (a.at_msg) |m| for (res.closed) |i| try ui.send(m(i), eventAt(f, from, .any));
                             if (res.moved) |mv| if (a.move_msg) |m| try ui.send(m(mv), eventAt(f, from, .any));
                         },
@@ -2879,7 +2985,7 @@ pub fn Ui(comptime App: type) type {
                         .split_button => {
                             const from = f.semantics.nodes.items.len;
                             const res = try w.splitButton(f, @src(), r, a.text, itemsAt(w.MenuItem, a), optsOf(w.MenuButtonOptions, p, a.path));
-                            if (res.pressed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                            if (res.pressed) try ui.sendOn(a, 0, eventAt(f, from, .activate));
                         },
                         .context_menu => {
                             for (a.kids.items) |kid| {
@@ -2897,7 +3003,7 @@ pub fn Ui(comptime App: type) type {
                         },
                         .about_dialog => {
                             const res = try w.aboutDialog(f, @src(), a.flag.?, @as(*const w.About, @ptrCast(@alignCast(a.items.?))).*, .{ .key = a.path });
-                            if (res.website) try ui.send(a.msgs[0], f.events.len);
+                            if (res.website) try ui.sendOn(a, 0, f.events.len);
                         },
                         .preferences_dialog => if (comptime @hasField(App, "gpa")) {
                             const pages = itemsAt(w.PreferencesPage, a);
@@ -2914,50 +3020,50 @@ pub fn Ui(comptime App: type) type {
                         .combobox => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             if ((try w.combobox(f, @src(), r, ui.app.gpa, a.list.?, a.labels, optsOf(w.ComboboxOptions, p, a.path))).changed)
-                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                                try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .multi_select => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             const picked: *std.ArrayList(std.ArrayList(u8)) = @ptrCast(@alignCast(a.bound.?));
                             if ((try w.multiSelect(f, @src(), r, ui.app.gpa, picked, a.list.?, a.labels, optsOf(w.ComboboxOptions, p, a.path))).changed)
-                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                                try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .dropdown => {
                             const from = f.semantics.nodes.items.len;
                             if (try w.dropdown(f, @src(), r, a.labels, a.index.?, optsOf(w.MenuOptions, p, a.path)))
-                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                                try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .date_field => {
                             const from = f.semantics.nodes.items.len;
                             var o = optsOf(w.DateOptions, p, a.path);
                             o.field = ui.in_field;
                             if ((try w.dateField(f, @src(), r, @ptrCast(@alignCast(a.bound.?)), o)).changed)
-                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                                try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .time_field => {
                             const from = f.semantics.nodes.items.len;
                             if (try w.timeField(f, @src(), r, @ptrCast(@alignCast(a.bound.?)), optsOf(w.TimeOptions, p, a.path)))
-                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                                try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .calendar => {
                             const from = f.semantics.nodes.items.len;
                             if ((try w.calendar(f, @src(), r, @ptrCast(@alignCast(a.bound.?)), optsOf(w.DateOptions, p, a.path))).changed)
-                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                                try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .color_button, .color_picker => {
                             const from = f.semantics.nodes.items.len;
                             const v: *Color = @ptrCast(@alignCast(a.bound.?));
                             const o = optsOf(w.ColorPickerOptions, p, a.path);
                             const res = if (k == .color_button) try w.colorButton(f, @src(), r, v, o) else try w.colorPicker(f, @src(), r, v, o);
-                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .any));
+                            if (res.changed) try ui.sendOn(a, 0, eventAt(f, from, .any));
                         },
                         .text_area => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             var o = optsOf(w.TextAreaOptions, p, a.path);
                             if (a.bound) |h| o.history = @ptrCast(@alignCast(h));
                             const res = try w.textArea(f, @src(), r, ui.app.gpa, a.list.?, o);
-                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .edit));
-                            if (res.submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
+                            if (res.changed) try ui.sendOn(a, 0, eventAt(f, from, .edit));
+                            if (res.submitted) try ui.sendOn(a, 1, eventAt(f, from, .submit));
                         },
                     }
                 },
@@ -2999,7 +3105,7 @@ pub fn Ui(comptime App: type) type {
                 try dlg.end();
             }
             p.* = saved;
-            if (was and !a.flag.?.*) try ui.send(a.msgs[0], escapeAt(f));
+            if (was and !a.flag.?.*) try ui.sendOn(a, 0, escapeAt(f));
         }
     };
 }
@@ -6187,4 +6293,74 @@ test "#1136: a split navigation side by side when wide; folded when narrow, the 
     try render(&f, &app, Split1136.screen);
     try testing.expect(nodeOf(&f, .button, "Go to Work") != null);
     try f.end();
+}
+
+const Mods1138 = struct {
+    plain: u32 = 0,
+    shifted: u32 = 0,
+    right: u32 = 0,
+    first: u32 = 0,
+    pub const Msg = enum { plain, shifted, right, first };
+    pub fn update(app: *Mods1138, msg: Msg) void {
+        switch (msg) {
+            .plain => app.plain += 1,
+            .shifted => app.shifted += 1,
+            .right => app.right += 1,
+            .first => app.first += 1,
+        }
+    }
+    fn screen(_: *const Mods1138, ui: *Ui(Mods1138)) void {
+        _ = ui.root().mount(.{
+            ui.button("Plain").onWith(.click, .plain, .{ .mods = .{} }),
+            ui.button("Shifted").onWith(.click, .shifted, .{ .mods = .{ .shift = true }, .match = .at_least }),
+            ui.button("Menu").onWith(.click, .right, .{ .button = .secondary }),
+            ui.button("Once").onWith(.click, .first, .{ .once = true }),
+        });
+    }
+};
+
+fn clickMods(ui: *Ui_, x: f32, y: f32, b: @import("../platform/event.zig").Event.MouseButton, mods: @import("../platform/key.zig").Mods) void {
+    ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = b, .pressed = true, .x = x, .y = y, .mods = mods } });
+    ui.addEvent(.{ .pointer_button = .{ .button = b, .pressed = false, .x = x, .y = y, .mods = mods } });
+}
+
+test "#1138: .onWith holds a message to its modifiers, exact or at least; a right click over a button; once only" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Mods1138 = .{};
+    var f = try t.frame(300, 300, 1);
+    try render(&f, &app, Mods1138.screen);
+    const plain = center((nodeOf(&f, .button, "Plain") orelse return error.No).bounds);
+    const shifted = center((nodeOf(&f, .button, "Shifted") orelse return error.No).bounds);
+    const menu = center((nodeOf(&f, .button, "Menu") orelse return error.No).bounds);
+    const once = center((nodeOf(&f, .button, "Once") orelse return error.No).bounds);
+    try f.end();
+    // A Shift+click on each of the first two: Plain (exact, none) not
+    // sent, Shifted (at least Shift) sent. Clicks in later frames alone.
+    const shift: @import("../platform/key.zig").Mods = .{ .shift = true, .ctrl = true };
+    for ([_][2]f32{ plain, shifted }) |c| {
+        clickMods(&t.ui, c[0], c[1], .left, shift);
+        f = try t.frame(300, 300, 1);
+        try render(&f, &app, Mods1138.screen);
+        try f.end();
+    }
+    try testing.expectEqual(0, app.plain);
+    try testing.expectEqual(1, app.shifted);
+    // A left click on Menu sends nothing; a right one does.
+    for ([_]@import("../platform/event.zig").Event.MouseButton{ .left, .right }) |b| {
+        clickMods(&t.ui, menu[0], menu[1], b, .{});
+        f = try t.frame(300, 300, 1);
+        try render(&f, &app, Mods1138.screen);
+        try f.end();
+    }
+    try testing.expectEqual(1, app.right);
+    for (0..3) |_| {
+        t_ui.click(&t.ui, once[0], once[1]);
+        f = try t.frame(300, 300, 1);
+        try render(&f, &app, Mods1138.screen);
+        try f.end();
+    }
+    try testing.expectEqual(1, app.first);
 }

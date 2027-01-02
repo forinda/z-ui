@@ -191,6 +191,8 @@ pub fn build(b: *std.Build) void {
         .{ "index_on_dock", "builder: a dock sends no index" },
         .{ "dock_layout_mount", "builder: a dock_layout has no children" },
         .{ "strip_actions_on_layout", "builder: a dock_layout has no strip actions" },
+        .{ "on_button_not_click", "builder: .button is a click's; a checkbox's .change has none" },
+        .{ "on_ignore_without_mods", "builder: .match and .ignore say how .mods is compared: give .mods" },
         .{ "component_no_view", "is not a component: it has no view. Add pub fn view(self: *const compile_errors.NoView" },
         .{ "component_near_miss", ".Update: did you mean update? A component's names are case-sensitive" },
         .{ "component_bad_update", ".update's parameter 2 is u8, not " },

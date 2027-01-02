@@ -584,6 +584,9 @@ zoom: f32 = 1,
 /// (`WindowOptions.zoom`), else null: the main window's. Set it for that
 /// window from its frames.
 window_zoom: ?f32 = null,
+/// #1138: an input method's preedit was showing as the last frame
+/// ended: shortcuts wait until it's done.
+composing: bool = false,
 /// #1137: the window whose frame is being built is a splash screen
 /// (`WindowOptions.splash`): no title bar or borders of zui's.
 splash: bool = false,
@@ -1423,6 +1426,9 @@ pub const Frame = struct {
     /// `action.dispatch` ran: this frame's shortcuts and activations
     /// were heard.
     dispatched: bool = false,
+    /// #1138: an input method was composing as the frame began
+    /// (`Ui.composing`): shortcuts don't fire while it does.
+    composing: bool = false,
     /// #1134: key events a scope's actions took (`action.dispatchWithin`):
     /// the app's `dispatch` passes them by, so the nearest scope wins.
     taken_keys: std.ArrayList(usize) = .empty,
@@ -6261,6 +6267,14 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     ui.reads.clear();
     _ = ui.auditTheme();
     ui.frames_begun += 1;
+    // #1138: an input method composing as the frame begins; its events
+    // say when it starts and stops (a frame built again hears the same).
+    const composing = ui.composing;
+    if (!ui.hold_events) for (events) |e| switch (e) {
+        .preedit => |pe| ui.composing = pe.len > 0,
+        .text => ui.composing = false,
+        else => {},
+    };
     return .{
         .arena = arena,
         .serial = ui.frames_begun,
@@ -6277,6 +6291,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .edit_caps = ui.edit_caps,
         .local_zone = if (ui.local_zone) |*l| &l.zone else &time.Zone.utc,
         .events = events,
+        .composing = composing,
         .debug = if (ui.hold_events) null else ui.debug,
         .fired = debug_fired,
         .debug_fired = debug_fired.items.len > 0,
